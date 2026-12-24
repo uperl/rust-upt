@@ -129,7 +129,7 @@ every SPEC — prerequisites included — is looked up there; tarballs come from
 has no checksums, so downloads are unverified in this mode). `mirror-base-url`
 may be `http(s)://`, a `file:///absolute/path` for a mirror on local disk, or
 `ftp://` (anonymous unless the URL carries credentials; `ftps` is not
-supported).
+supported). A redirect from `https://` to `http://` is refused.
 
 The `[cpan]` config section supplies the defaults; `--source <metacpan|mirror>`,
 `--metacpan-base-url <url>` and `--mirror-base-url <url>` override

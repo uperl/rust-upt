@@ -522,7 +522,12 @@ fn http_client_builder() -> reqwest::ClientBuilder {
     let policy = Policy::custom(|attempt| {
         let secure = attempt.previous().iter().any(|url| url.scheme() == "https");
         if secure && attempt.url().scheme() != "https" {
-            let message = format!("refusing an insecure redirect to {}", attempt.url());
+            // Not the whole URL, which can contain a password or a signature.
+            let host = attempt.url().host_str().unwrap_or_default();
+            let message = format!(
+                "refusing an insecure redirect to {} on {host}",
+                attempt.url().scheme()
+            );
             return attempt.error(message);
         }
         // This limits how many there can be.
@@ -1575,10 +1580,21 @@ mod tests {
         let client = Client::builder().http_client(http).build().unwrap();
 
         let plain = serve(None, vec![FOUND.to_string()]);
-        let insecure = redirect(&format!("http://127.0.0.1:{plain}/x"));
+        let secret = "user:hush@127.0.0.1";
+        let insecure = redirect(&format!("http://{secret}:{plain}/hush?sig=hush#hush"));
         let port = serve(tls.clone(), vec![insecure.clone()]);
         let direct = fetch(&client, &format!("https://localhost:{port}/x")).await;
         let err = format!("{:#}", direct.unwrap_err());
+        assert!(
+            err.contains("refusing an insecure redirect to http on 127.0.0.1"),
+            "{err}"
+        );
+        assert!(!err.contains("hush"), "{err}");
+
+        // Archives are fetched like that, and so is the index.
+        let port = serve(tls.clone(), vec![insecure.clone()]);
+        let index = load_mirror_index(&client, &format!("https://localhost:{port}/")).await;
+        let err = format!("{:#}", index.err().unwrap());
         assert!(err.contains("refusing an insecure redirect"), "{err}");
 
         // Nor after another redirect.
@@ -1589,7 +1605,22 @@ mod tests {
         );
         let indirect = fetch(&client, &format!("https://localhost:{port}/x")).await;
         let err = format!("{:#}", indirect.unwrap_err());
-        assert!(err.contains("refusing an insecure redirect"), "{err}");
+        assert!(
+            err.contains("refusing an insecure redirect to http on 127.0.0.1"),
+            "{err}"
+        );
+        assert!(!err.contains("hush"), "{err}");
+
+        // Nor does any other error show where a redirect led.
+        let cut = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe";
+        for response in ["", cut] {
+            let last = serve(tls.clone(), vec![response.to_string()]);
+            let next = redirect(&format!("https://localhost:{last}/hush?sig=hush"));
+            let port = serve(tls.clone(), vec![next]);
+            let failed = fetch(&client, &format!("https://localhost:{port}/x")).await;
+            let err = format!("{:#}", failed.unwrap_err());
+            assert!(!err.contains("hush"), "{err}");
+        }
 
         // Other redirects still work, such as to a download server or to https.
         let last = serve(tls.clone(), vec![FOUND.to_string()]);

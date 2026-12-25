@@ -84,6 +84,7 @@ use metacpan_api_modern::Client;
 use metacpan_api_modern::reqwest::Url;
 use metacpan_api_modern::types::{DownloadUrl, Release};
 use reqwest::multipart::{Form, Part};
+use reqwest::redirect::Policy;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -316,8 +317,11 @@ fn install(cx: &crate::Cx, args: InstallArgs) -> Result<i32> {
         .context("starting the async runtime")?;
 
     runtime.block_on(async move {
+        let http = http_client_builder()
+            .build()
+            .context("building the HTTP client")?;
         let mut client = Client::builder()
-            .user_agent(USER_AGENT)
+            .http_client(http)
             .base_url(resolved.metacpan_base_url.clone());
         if let Some(dir) = cx.cache_dir.clone() {
             client = client.cache_dir(dir.join("metacpan"));
@@ -509,6 +513,29 @@ async fn upload_to_pause(
     }
 
     Ok(())
+}
+
+/// The HTTP client that `install` uses for everything. A redirect cannot take it
+/// from `https` to `http`: what a mirror serves has no checksum to verify, so the
+/// connection is all that protects it.
+fn http_client_builder() -> reqwest::ClientBuilder {
+    let policy = Policy::custom(|attempt| {
+        let secure = attempt.previous().iter().any(|url| url.scheme() == "https");
+        if secure && attempt.url().scheme() != "https" {
+            // Not the whole URL, which can contain a password or a signature.
+            let host = attempt.url().host_str().unwrap_or_default();
+            let message = format!(
+                "refusing an insecure redirect to {} on {host}",
+                attempt.url().scheme()
+            );
+            return attempt.error(message);
+        }
+        // This limits how many there can be.
+        Policy::default().redirect(attempt)
+    });
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(policy)
 }
 
 /// Fetch and parse `<mirror>/modules/02packages.details.txt.gz`.
@@ -1477,6 +1504,7 @@ mod tests {
     use super::*;
     use clap::Parser;
     use cpan_distribution_build::PhaseDependencies;
+    use std::sync::Arc;
 
     fn parse(args: &[&str]) -> Cli {
         let argv: Vec<&str> = std::iter::once("upt cpan")
@@ -1490,6 +1518,118 @@ mod tests {
             Command::Install(args) => args,
             Command::Upload(_) => panic!("expected an `install` command"),
         }
+    }
+
+    /// Serves one response after another, to one connection each, and returns the
+    /// server's port. With a TLS configuration, it speaks HTTPS.
+    fn serve(tls: Option<Arc<rustls::ServerConfig>>, responses: Vec<String>) -> u16 {
+        fn answer(stream: impl Read + Write, response: &str) {
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            // The request ends with an empty line. A client can also give up.
+            while stream.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = stream.get_mut().write_all(response.as_bytes());
+            let _ = stream.get_mut().flush();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (tcp, _) = listener.accept().unwrap();
+                match &tls {
+                    Some(config) => {
+                        let tls = rustls::ServerConnection::new(config.clone()).unwrap();
+                        answer(rustls::StreamOwned::new(tls, tcp), &response);
+                    }
+                    None => answer(tcp, &response),
+                }
+            }
+        });
+        port
+    }
+
+    fn redirect(url: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    const FOUND: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+
+    #[tokio::test]
+    async fn https_is_not_redirected_to_http() {
+        let certified = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        let der = certified.cert.der().clone();
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key)
+            .unwrap();
+        let tls = Some(Arc::new(tls));
+        let http = http_client_builder()
+            .add_root_certificate(reqwest::Certificate::from_der(&der).unwrap())
+            .build()
+            .unwrap();
+        let client = Client::builder().http_client(http).build().unwrap();
+
+        let plain = serve(None, vec![FOUND.to_string()]);
+        let secret = "user:hush@127.0.0.1";
+        let insecure = redirect(&format!("http://{secret}:{plain}/hush?sig=hush#hush"));
+        let port = serve(tls.clone(), vec![insecure.clone()]);
+        let direct = fetch(&client, &format!("https://localhost:{port}/x")).await;
+        let err = format!("{:#}", direct.unwrap_err());
+        assert!(
+            err.contains("refusing an insecure redirect to http on 127.0.0.1"),
+            "{err}"
+        );
+        assert!(!err.contains("hush"), "{err}");
+
+        // Archives are fetched like that, and so is the index.
+        let port = serve(tls.clone(), vec![insecure.clone()]);
+        let index = load_mirror_index(&client, &format!("https://localhost:{port}/")).await;
+        let err = format!("{:#}", index.err().unwrap());
+        assert!(err.contains("refusing an insecure redirect"), "{err}");
+
+        // Nor after another redirect.
+        let first = serve(tls.clone(), vec![insecure]);
+        let port = serve(
+            tls.clone(),
+            vec![redirect(&format!("https://localhost:{first}/x"))],
+        );
+        let indirect = fetch(&client, &format!("https://localhost:{port}/x")).await;
+        let err = format!("{:#}", indirect.unwrap_err());
+        assert!(
+            err.contains("refusing an insecure redirect to http on 127.0.0.1"),
+            "{err}"
+        );
+        assert!(!err.contains("hush"), "{err}");
+
+        // Nor does any other error show where a redirect led.
+        let cut = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe";
+        for response in ["", cut] {
+            let last = serve(tls.clone(), vec![response.to_string()]);
+            let next = redirect(&format!("https://localhost:{last}/hush?sig=hush"));
+            let port = serve(tls.clone(), vec![next]);
+            let failed = fetch(&client, &format!("https://localhost:{port}/x")).await;
+            let err = format!("{:#}", failed.unwrap_err());
+            assert!(!err.contains("hush"), "{err}");
+        }
+
+        // Other redirects still work, such as to a download server or to https.
+        let last = serve(tls.clone(), vec![FOUND.to_string()]);
+        let port = serve(tls, vec![redirect(&format!("https://localhost:{last}/x"))]);
+        let url = format!("https://localhost:{port}/x");
+        assert_eq!(fetch(&client, &url).await.unwrap(), b"hello");
+        let port = serve(None, vec![redirect(&format!("http://127.0.0.1:{plain}/x"))]);
+        let url = format!("http://127.0.0.1:{port}/x");
+        assert_eq!(fetch(&client, &url).await.unwrap(), b"hello");
     }
 
     fn dep(module: &str, version: &str) -> Dependency {

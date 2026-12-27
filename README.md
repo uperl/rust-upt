@@ -122,8 +122,11 @@ XS, passing `PUREPERL_ONLY=1` to `Makefile.PL` or `--pureperl-only` to `Build.PL
 at the configure step.
 
 A `SPEC` is the name of a module or, when there is no such module, of a
-distribution. One that is already current is reported as skipped, and nothing is
-built:
+distribution. Some names, such as `Moo`, are both: `--dist` takes every `SPEC`
+for a distribution, and `--module` for a module. Neither tries the other when
+there is none by that name. Prerequisites are always looked up as modules.
+
+A `SPEC` that is already current is reported as skipped, and nothing is built:
 
 * A module is current when the installed one has the version that it has in the
   latest release, according to MetaCPAN or the mirror's index. Its version is

@@ -170,7 +170,8 @@ newest where symlinks are supported):
   the output of that distribution's steps. It is written as they run, and kept
   whether or not they succeed.
 * `<dist>-<version>.install.log` — the original of that log. If a build changes or
-  removes the one in its directory, that is restored from this after each step.
+  removes the one in its directory, that is restored from this after each step. A
+  directory by that name is left alone, and then this is the only log.
 * `<dist>-<version>.<step>.json` — written as each step completes, with the same
   JSON body `upt dist <step> --json` produces.
 

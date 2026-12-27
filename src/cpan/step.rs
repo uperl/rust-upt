@@ -5,6 +5,7 @@
 //! [`Distribution`]'s own `execute_*` methods return the output only once the
 //! step is done. The commands here are the same as theirs.
 
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +30,8 @@ pub(super) struct Logs {
     /// A copy of that in the build directory, which the build can overwrite,
     /// remove or replace.
     copy: PathBuf,
+    /// Whether that could be written, the last time.
+    copied: Cell<bool>,
     /// The one for the whole run.
     run: PathBuf,
     verbose: bool,
@@ -44,6 +47,7 @@ impl Logs {
             label: label.to_string(),
             own,
             copy: run_dir.join(label).join("install.log"),
+            copied: Cell::new(true),
             run: run.to_path_buf(),
             verbose,
         };
@@ -51,9 +55,13 @@ impl Logs {
         Ok(logs)
     }
 
-    /// The distribution's log in its build directory.
+    /// The distribution's log: the one in its build directory, if there is one.
     pub fn path(&self) -> &Path {
-        &self.copy
+        if self.copied.get() {
+            &self.copy
+        } else {
+            &self.own
+        }
     }
 
     /// Run `step` of `dist`. A step that cannot be started is an error, which is
@@ -83,15 +91,18 @@ impl Logs {
     /// Put a complete copy in the build directory, and open it to add to it.
     /// Failing to is no reason to stop, since the log itself is elsewhere.
     fn publish(&self) -> Option<File> {
-        self.try_publish()
-            .inspect_err(|err| {
-                eprintln!(
-                    "warning: could not write {}: {err}; see {}",
-                    self.copy.display(),
-                    self.own.display()
-                );
-            })
-            .ok()
+        let copy = self.try_publish();
+        // Not again after every step.
+        if self.copied.replace(copy.is_ok())
+            && let Err(err) = &copy
+        {
+            eprintln!(
+                "warning: could not write {}: {err}; see {}",
+                self.copy.display(),
+                self.own.display()
+            );
+        }
+        copy.ok()
     }
 
     fn try_publish(&self) -> io::Result<File> {
@@ -99,7 +110,8 @@ impl Logs {
         // Always a new file, even if what is there is complete: it can be a link,
         // symbolic or hard, and adding to that would change some other file.
         match fs::symlink_metadata(&self.copy) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&self.copy)?,
+            // What is in there is not for us to delete.
+            Ok(meta) if meta.is_dir() => return Err(ErrorKind::IsADirectory.into()),
             Ok(_) => fs::remove_file(&self.copy)?,
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err),
@@ -276,6 +288,35 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_directory_in_place_of_the_log_is_left_alone() {
+        let name = format!("upt-step-dir-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        let copy = dir.join("Acme-1.0/install.log");
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(copy.join("file"), "precious").unwrap();
+        let logs = Logs::create("Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
+        for _ in 0..2 {
+            let copy = logs.publish();
+            assert!(copy.is_none());
+            let mut tee = Tee::new([&logs.own, &logs.run], copy, false).unwrap();
+            tee.write(b"output\n");
+            tee.finish().unwrap();
+        }
+        assert_eq!(fs::read_to_string(copy.join("file")).unwrap(), "precious");
+        // This is what a failure refers to, and it is complete.
+        assert_eq!(logs.path(), logs.own);
+        assert_eq!(fs::read_to_string(&logs.own).unwrap(), "output\noutput\n");
+
+        // Once it is gone, the log can be there.
+        fs::remove_dir_all(&copy).unwrap();
+        logs.publish().unwrap();
+        assert_eq!(logs.path(), copy);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "output\noutput\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Not even if the file it is a link to has just what the log has so far.
     #[test]
     fn the_copy_of_the_log_is_never_another_file() {
@@ -327,7 +368,7 @@ mod tests {
         assert_eq!(logs.path(), copy);
 
         let mut expected = String::new();
-        let damages: [&dyn Fn(); 6] = [
+        let damages: [&dyn Fn(); 5] = [
             &|| {},
             &|| fs::write(&copy, "short").unwrap(),
             &|| fs::remove_file(&copy).unwrap(),
@@ -338,10 +379,6 @@ mod tests {
             &|| {
                 fs::remove_file(&copy).unwrap();
                 fs::hard_link(&other, &copy).unwrap();
-            },
-            &|| {
-                fs::remove_file(&copy).unwrap();
-                fs::create_dir(&copy).unwrap();
             },
         ];
         for damage in damages {

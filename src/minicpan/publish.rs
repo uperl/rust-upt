@@ -43,6 +43,16 @@ fn old_path(directory: &Path, n: usize) -> PathBuf {
     work_dir(directory).join(format!("old-{n}"))
 }
 
+/// Whether the file that was in place of number `n` is yet to be put back.
+fn is_kept(directory: &Path, n: usize) -> Result<bool> {
+    let old = old_path(directory, n);
+    match fs::symlink_metadata(&old) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("reading {}", old.display())),
+    }
+}
+
 /// Put `files` in place: each is a path relative to the mirror in `directory`, and the
 /// file that is to be there. If this fails, the mirror is as it was.
 pub(super) fn publish(directory: &Path, files: &[(String, PathBuf)]) -> Result<()> {
@@ -113,16 +123,23 @@ pub(super) fn recover(directory: &Path) -> Result<bool> {
     };
     for (n, entry) in journal.files.iter().enumerate().rev() {
         let file = directory.join(&entry.path);
-        let result = if entry.existed {
-            fs::rename(old_path(directory, n), &file)
+        let result = if !entry.existed {
+            match fs::remove_file(&file) {
+                // Removed already, or never put there.
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        } else if is_kept(directory, n)? {
+            // `NotFound` is a failure here: the old file is there, so it is the
+            // directory for it that is not.
+            fs::create_dir_all(file.parent().unwrap())
+                .and_then(|()| fs::rename(old_path(directory, n), &file))
         } else {
-            fs::remove_file(&file)
+            // Put back already.
+            Ok(())
         };
-        match result {
-            // Put back already, or never replaced.
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            result => result.with_context(|| format!("putting back {}", file.display()))?,
-        }
+        // The journal, and the old files that are left, stay for another try.
+        result.with_context(|| format!("putting back {}", file.display()))?;
     }
     remove_dir_all(&work_dir(directory))?;
     Ok(true)
@@ -134,10 +151,9 @@ pub(super) fn index(directory: &Path) -> Result<Vec<u8>> {
     if let Some(journal) = load(directory)?
         && let Some(n) = journal.files.iter().position(|entry| entry.path == INDEX)
     {
-        let old = old_path(directory, n);
         // Without that, it was put back already, unless there was none.
-        if old.exists() || !journal.files[n].existed {
-            path = old;
+        if is_kept(directory, n)? || !journal.files[n].existed {
+            path = old_path(directory, n);
         }
     }
     fs::read(&path).with_context(|| format!("there is no mirror: reading {}", path.display()))
@@ -254,6 +270,36 @@ mod tests {
                 assert!(!work_dir(&tmp.0).exists());
             }
         }
+    }
+
+    /// The old file is there, but the directory to put it back in is not.
+    #[test]
+    fn a_missing_directory_does_not_lose_the_old_file() {
+        let (tmp, files) = mirror("publish-parent");
+        prepare(&tmp.0, &files).unwrap();
+        let parent = tmp.0.join("authors/id/A/AC");
+        fs::remove_dir_all(&parent).unwrap();
+        assert!(recover(&tmp.0).unwrap());
+        assert_eq!(read(&tmp), all("old", None));
+        assert!(!work_dir(&tmp.0).exists());
+
+        // If it cannot be made either, nothing is lost, and it can be tried again.
+        let (tmp, files) = mirror("publish-no-parent");
+        prepare(&tmp.0, &files).unwrap();
+        let parent = tmp.0.join("authors/id/A/AC");
+        fs::remove_dir_all(&parent).unwrap();
+        fs::write(&parent, "in the way").unwrap();
+        for _ in 0..2 {
+            let err = format!("{:#}", recover(&tmp.0).unwrap_err());
+            assert!(err.contains("putting back"), "{err}");
+            assert!(journal_path(&tmp.0).exists());
+            assert_eq!(fs::read(old_path(&tmp.0, 0)).unwrap(), b"old");
+            assert_eq!(index(&tmp.0).unwrap(), b"old");
+        }
+        fs::remove_file(&parent).unwrap();
+        assert!(recover(&tmp.0).unwrap());
+        assert_eq!(read(&tmp), all("old", None));
+        assert!(!work_dir(&tmp.0).exists());
     }
 
     #[test]

@@ -344,7 +344,9 @@ fn build_cmd(
         .env_remove("PERLLIB")
         .env_remove("PERL_MM_OPT")
         .env_remove("PERL_MB_OPT")
-        .env_remove("PERL_LOCAL_LIB_ROOT");
+        .env_remove("PERL_LOCAL_LIB_ROOT")
+        .env_remove("NONINTERACTIVE_TESTING")
+        .env_remove("PERL_MM_USE_DEFAULT");
 
     (cmd, install_base, cache_home.join("upt/cpan"))
 }
@@ -1241,6 +1243,18 @@ impl TestMirror {
 
     /// The same, in the directory `cwd`.
     fn run_in(&self, cwd: &Path, tag: &str, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        let (mut cmd, install_base) = self.command(cwd, tag, args, env);
+        Ran::new(cmd.output().expect("run upt cpan"), install_base)
+    }
+
+    /// The command for that, and the install base.
+    fn command(
+        &self,
+        cwd: &Path,
+        tag: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Command, PathBuf) {
         let (template, install_base, _) =
             build_cmd(self.tmp.path(), tag, &self.base, false, "mirror");
         let mut cmd = Command::new(template.get_program());
@@ -1259,11 +1273,13 @@ impl TestMirror {
                 None => cmd.env_remove(key),
             };
         }
-        let out = cmd
-            .current_dir(cwd)
-            .envs(env.iter().copied())
-            .output()
-            .expect("run upt cpan");
+        cmd.current_dir(cwd).envs(env.iter().copied());
+        (cmd, install_base)
+    }
+}
+
+impl Ran {
+    fn new(out: std::process::Output, install_base: PathBuf) -> Self {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let run_dir = stdout.lines().find_map(|line| line.strip_prefix("run: "));
         Ran {
@@ -1274,9 +1290,7 @@ impl TestMirror {
             install_base,
         }
     }
-}
 
-impl Ran {
     /// The steps reported as done for `Acme-UPT-<leaf>`, in order.
     fn steps(&self, leaf: &str) -> Vec<&str> {
         let prefix = format!("Acme-UPT-{leaf}-1.00  ");
@@ -3024,5 +3038,247 @@ fn verbose_download_and_look_tell_what_they_do() {
                 assert_eq!(rest, plain, "{case}");
             }
         }
+    }
+}
+
+/// `Acme-UPT-Probe`, which needs `Acme-UPT-ProbeDep`. Each step of both writes a line to
+/// standard error that has the variables a build can look at, and what it can read.
+fn probe_dists() -> Vec<MockDist> {
+    const MAKEFILE: &str = r#"  do {
+            open my $fh, '>', 'probe.pl' or die $!;
+            print $fh <<'END';
+my @names = qw(NONINTERACTIVE_TESTING PERL_MM_USE_DEFAULT AUTOMATED_TESTING AUTHOR_TESTING
+    RELEASE_TESTING EXTENDED_TESTING);
+my $line = <STDIN>;
+print STDERR join(' ', "probe $main::dist $main::step:", map({ $ENV{$_} // '-' } @names),
+    defined $line ? $line : "EOF\n");
+1;
+END
+            close $fh or die $!;
+            our ($dist, $step) = ($0, 'configure');
+            ($dist) = map { m/(Probe\w*)/ } <lib/Acme/UPT/*.pm>;
+            require './probe.pl';
+            my $run = "\$(NOECHO) \$(PERLRUN) -e 'our (\$\$dist, \$\$step) = \@ARGV; "
+                . "\@ARGV = (); require q(./probe.pl)' $dist";
+            no warnings 'once';
+            *MY::postamble = sub { "pure_all ::\n\t$run build\n\ninstall ::\n\t$run install\n" };
+            ();
+        },"#;
+    const DEP: &str = r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+        "runtime":{"requires":{"Acme::UPT::ProbeDep":"0"}}}"#;
+    let test = |body| ("probe.t", body);
+    let tests: [&'static [(&str, &str)]; 2] = [
+        Box::leak(Box::new([test(
+            "our ($dist, $step) = qw(Probe test);\nprint qq(1..1\\nok 1\\n);\nrequire './probe.pl';\n",
+        )])),
+        Box::leak(Box::new([test(
+            "our ($dist, $step) = qw(ProbeDep test);\nprint qq(1..1\\nok 1\\n);\nrequire './probe.pl';\n",
+        )])),
+    ];
+    vec![
+        MockDist::new("Acme-UPT-Probe", MAKEFILE, DEP, tests[0]),
+        MockDist::new("Acme-UPT-ProbeDep", MAKEFILE, ONLY_EUMM, tests[1]),
+    ]
+}
+
+#[test]
+fn steps_are_not_interactive_unless_asked_for() {
+    let Some(mirror) = TestMirror::new("interactive", &probe_dists()) else {
+        return;
+    };
+    let set: &[(&str, &str)] = &[
+        ("NONINTERACTIVE_TESTING", "0"),
+        ("PERL_MM_USE_DEFAULT", ""),
+        ("EXTENDED_TESTING", "mine"),
+    ];
+    // The variables, and then what is read. There is always something on standard input.
+    let (no, yes) = ("1 1 - - - - EOF", "- - - - - - typed");
+    for (n, (command, configured, flags, env, expected)) in [
+        ("install", None, &[][..], &[][..], no),
+        ("install", None, &["-v"], &[], no),
+        ("install", None, &["--non-interactive"], &[], no),
+        ("install", None, &["--interactive"], &[], yes),
+        ("test", None, &[], set, "1 1 - - - mine EOF"),
+        ("test", None, &["--interactive"], set, "0  - - - mine typed"),
+        ("installdeps", Some(true), &[], &[], yes),
+        ("test", Some(true), &["--non-interactive"], &[], no),
+        ("test", Some(false), &["--interactive"], &[], yes),
+        ("installdeps", Some(false), &[], &[], no),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = format!("mode-{n}");
+        let args = [&[command, "Acme::UPT::Probe"], flags].concat();
+        let (mut cmd, base) = mirror.command(mirror.tmp.path(), &tag, &args, env);
+        if let Some(configured) = configured {
+            let config = mirror.tmp.path().join(format!("config-{tag}.toml"));
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text += &format!("[cpan]\ninteractive = {configured}\n");
+            std::fs::write(config, text).unwrap();
+        }
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let feeder = std::thread::spawn(move || {
+            let mut stdin = stdin;
+            // Until nobody reads it anymore.
+            while stdin.write_all(b"typed\n").is_ok() {}
+        });
+        let ran = Ran::new(child.wait_with_output().unwrap(), base);
+        feeder.join().unwrap();
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.show());
+
+        let all = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+        let steps = match command {
+            "installdeps" => 0,
+            "test" => 3,
+            _ => 4,
+        };
+        let shown = !flags.is_empty() && flags != ["--non-interactive"] || expected == yes;
+        for (dist, count) in [("ProbeDep", 4), ("Probe", steps)] {
+            let own = format!("Acme-UPT-{dist}-1.00.install.log");
+            let own = std::fs::read_to_string(ran.run_dir.join(own)).unwrap();
+            let every = ["configure", "build", "test", "install"];
+            for (i, step) in every.into_iter().enumerate() {
+                let start = format!("probe {dist} {step}: ");
+                let is_line = |line: &str| {
+                    let rest = line.strip_prefix(&start);
+                    // What is read can start within a line.
+                    rest.is_some_and(|rest| {
+                        rest == expected
+                            || expected
+                                .strip_suffix("typed")
+                                .and_then(|vars| rest.strip_prefix(vars))
+                                .is_some_and(|read| !read.is_empty() && "typed".ends_with(read))
+                    })
+                };
+                let ran_it = i < count;
+                let case = format!("{args:?} {dist} {step}: {}", ran.show());
+                assert_eq!(own.lines().any(is_line), ran_it, "{case}");
+                assert_eq!(all.lines().any(is_line), ran_it, "{case}");
+                let on_console = ran.stderr.lines().any(is_line);
+                assert_eq!(on_console, ran_it && shown, "{case}");
+            }
+        }
+    }
+}
+
+/// One that asks when it is configured, like `Makefile.PL` files do, and one that does it
+/// on its own and has no default.
+fn asking_dists() -> Vec<MockDist> {
+    vec![
+        MockDist::new(
+            "Acme-UPT-Asks",
+            r#"  do { my $got = prompt('Which colour?', 'none'); print "got [$got]\n"; () },"#,
+            ONLY_EUMM,
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-Insists",
+            r#"  do {
+                $| = 1;
+                print 'Your token: ';
+                my $got = <STDIN>;
+                die "no token\n" unless defined $got;
+                chomp $got;
+                print "got [$got]\n";
+                ();
+            },"#,
+            ONLY_EUMM,
+            &[],
+        ),
+    ]
+}
+
+#[test]
+fn a_question_can_be_answered_with_interactive() {
+    let Some(mirror) = TestMirror::new("asks", &asking_dists()) else {
+        return;
+    };
+    for (leaf, question) in [
+        ("Asks", "Which colour? [none] "),
+        ("Insists", "Your token: "),
+    ] {
+        let module = format!("Acme::UPT::{leaf}");
+        let args = ["install", "--interactive", &module];
+        let (mut cmd, base) = mirror.command(mirror.tmp.path(), leaf, &args, &[]);
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (send, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0; 1024];
+            while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+                let _ = send.send(chunk[..n].to_vec());
+            }
+        });
+        // It is not answered before it is there, which has no line end. If it never is,
+        // this fails below, as there is then no answer.
+        let mut text = Vec::new();
+        let limit = std::time::Duration::from_secs(30);
+        while !text.ends_with(question.as_bytes())
+            && let Ok(more) = seen.recv_timeout(limit)
+        {
+            text.extend(more);
+        }
+        if text.ends_with(question.as_bytes()) {
+            let _ = stdin.write_all(b"blue\n");
+        }
+        drop(stdin);
+        seen.iter().for_each(|more| text.extend(more));
+        let mut ran = Ran::new(child.wait_with_output().unwrap(), base);
+        ran.stderr = String::from_utf8(text).unwrap();
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(ran.installed(leaf), "{}", ran.show());
+        let exchange = format!("{question}got [blue]\n");
+        assert!(ran.stderr.contains(&exchange), "{}", ran.show());
+        let label = format!("Acme-UPT-{leaf}-1.00");
+        for log in [
+            "install.log".to_string(),
+            format!("{label}.install.log"),
+            format!("{label}/install.log"),
+        ] {
+            let text = std::fs::read_to_string(ran.run_dir.join(&log)).unwrap();
+            assert!(text.contains(&exchange), "{log}: {text}");
+        }
+    }
+
+    // Without it, the default is used, and it fails if there is none.
+    let ran = mirror.run("default", &["install", "-v", "Acme::UPT::Asks"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.stderr.contains("got [none]\n"), "{}", ran.show());
+    let ran = mirror.run("no-default", &["install", "Acme::UPT::Insists"], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    assert!(ran.stderr.contains("use --interactive"), "{}", ran.show());
+    let args = ["install", "--interactive", "Acme::UPT::Insists"];
+    let ran = mirror.run("no-answer", &args, &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    assert!(!ran.stderr.contains("use --interactive"), "{}", ran.show());
+}
+
+#[test]
+fn a_cpanfile_can_only_ask_with_interactive() {
+    let Some(mirror) = TestMirror::new("cpanfile-asks", &mock_dists()) else {
+        return;
+    };
+    let cpanfile = "print STDERR join(' ', map({ $ENV{$_} // '-' } \
+        qw(NONINTERACTIVE_TESTING PERL_MM_USE_DEFAULT)), <STDIN> // 'EOF'), \"\\n\";";
+    let dir = cpanfile_project(&mirror, "asks", cpanfile);
+    for (flag, expected) in [("-v", "1 1 EOF\n"), ("--interactive", "- - typed\n")] {
+        let args = ["installdeps", flag, "."];
+        let (cmd, _) = mirror.command(&dir, flag, &args, &[]);
+        let (code, stdout, stderr) = run_fetch(cmd, "typed\n");
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        assert!(stderr.contains(expected), "{flag}: {stderr}");
     }
 }

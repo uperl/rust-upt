@@ -51,6 +51,9 @@ source = "metacpan"
 mirror-base-url = "https://www.cpan.org/"
 # Base URL of the MetaCPAN API used when source = "metacpan".
 metacpan-base-url = "https://fastapi.metacpan.org/v1/"
+# Whether `upt cpan install`, `test` and `installdeps` let what they build ask
+# for input. `--interactive` and `--non-interactive` override this.
+interactive = false
 
 # The [perl] section defines named perl-wrapper configurations for
 # `upt perl exec`. Each [perl.<name>] table builds one perl-wrapper object:
@@ -148,6 +151,9 @@ pub struct Cpan {
     /// Base URL of the MetaCPAN API used when `source = "metacpan"`.
     #[serde(default = "default_metacpan_base_url", rename = "metacpan-base-url")]
     pub metacpan_base_url: String,
+    /// Whether what `upt cpan install`, `test` and `installdeps` build can ask for input.
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 impl Default for Cpan {
@@ -156,6 +162,7 @@ impl Default for Cpan {
             source: CpanSource::default(),
             mirror_base_url: default_mirror_base_url(),
             metacpan_base_url: default_metacpan_base_url(),
+            interactive: false,
         }
     }
 }
@@ -282,6 +289,16 @@ mod tests {
         assert_eq!(cfg.cpan.source, CpanSource::Metacpan);
         assert_eq!(cfg.cpan.mirror_base_url, DEFAULT_MIRROR_BASE_URL);
         assert_eq!(cfg.cpan.metacpan_base_url, DEFAULT_METACPAN_BASE_URL);
+        assert!(!cfg.cpan.interactive);
+    }
+
+    #[test]
+    fn reads_cpan_interactive() {
+        let interactive = |text| toml::from_str::<Config>(text).map(|c| c.cpan.interactive);
+        assert!(!interactive("").unwrap());
+        assert!(!interactive("[cpan]\nsource = \"mirror\"\n").unwrap());
+        assert!(interactive("[cpan]\ninteractive = true\n").unwrap());
+        assert!(interactive("[cpan]\ninteractive = \"yes\"\n").is_err());
     }
 
     #[test]

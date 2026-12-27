@@ -3,18 +3,61 @@
 //! memory, for the step's JSON.
 //!
 //! [`Distribution`]'s own `execute_*` methods return the output only once the
-//! step is done. The commands here are the same as theirs.
+//! step is done. The commands here are the same as theirs, but for what [`Mode`] adds.
 
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 
 use anyhow::{Context, Result, bail};
 use cpan_distribution_build::{BuildTool, Dependencies, Distribution};
 
 use super::metadata;
+
+/// What the steps have to do with who runs `upt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Mode {
+    /// Show the output of each step as it runs.
+    verbose: bool,
+    /// Let the steps ask for input.
+    interactive: bool,
+}
+
+/// What `ExtUtils::MakeMaker`, `Module::Build` and others look at to not ask anything, and
+/// to use their defaults.
+const NONINTERACTIVE: [&str; 2] = ["NONINTERACTIVE_TESTING", "PERL_MM_USE_DEFAULT"];
+
+impl Mode {
+    /// What is asked for has to be seen, so `interactive` implies `verbose`.
+    pub fn new(verbose: bool, interactive: bool) -> Self {
+        Mode {
+            verbose: verbose || interactive,
+            interactive,
+        }
+    }
+
+    /// Have `command` ask for input, or not. In the first case, its environment is left
+    /// alone, whatever that has.
+    fn apply(self, command: &mut Command) {
+        if self.interactive {
+            command.stdin(Stdio::inherit());
+        } else {
+            command.stdin(Stdio::null());
+            command.envs(NONINTERACTIVE.map(|name| (name, "1")));
+        }
+    }
+
+    /// What to add to the message about a step that failed.
+    pub fn hint(self) -> &'static str {
+        if self.interactive {
+            ""
+        } else {
+            " (it cannot ask for input; if it has to, use --interactive)"
+        }
+    }
+}
 
 /// How a step went.
 pub(super) struct Outcome {
@@ -39,7 +82,7 @@ pub(super) struct Logs {
     copied: Cell<bool>,
     /// The one for the whole run.
     run: PathBuf,
-    verbose: bool,
+    pub mode: Mode,
 }
 
 impl Logs {
@@ -51,7 +94,7 @@ impl Logs {
         run_dir: &Path,
         run: &Path,
         copy_dir: Option<&Path>,
-        verbose: bool,
+        mode: Mode,
     ) -> Result<Self> {
         let own = run_dir.join(format!("{name}.install.log"));
         File::create(&own).with_context(|| format!("creating {}", own.display()))?;
@@ -62,7 +105,7 @@ impl Logs {
             copy: copy_dir.map(|dir| dir.join("install.log")),
             copied: Cell::new(copy_dir.is_some()),
             run: run.to_path_buf(),
-            verbose,
+            mode,
         };
         logs.publish();
         Ok(logs)
@@ -85,8 +128,12 @@ impl Logs {
     /// Run the `command` that is the `step`, if there is one to run.
     pub fn run_command(&self, step: &str, command: Result<Command>) -> Result<Outcome> {
         // The build of a prerequisite may have run since the last step.
-        let mut tee = Tee::new([&self.own, &self.run], self.publish(), self.verbose)?;
+        let mut tee = Tee::new([&self.own, &self.run], self.publish(), self.mode.verbose)?;
         tee.write(format!("===== {}  {step} =====\n", self.name).as_bytes());
+        let command = command.map(|mut command| {
+            self.mode.apply(&mut command);
+            command
+        });
         let ran = command
             .and_then(|command| execute(command, &mut tee))
             .with_context(|| format!("starting the {step} step for {}", self.label));
@@ -304,7 +351,7 @@ mod tests {
             &dir,
             &dir.join("run.log"),
             Some(&dir.join("Acme-1.0")),
-            true,
+            Mode::new(true, false),
         )
         .unwrap();
         let mut tee = Tee::new([&logs.own, &logs.run], logs.publish(), true).unwrap();
@@ -335,7 +382,7 @@ mod tests {
             &dir,
             &dir.join("run.log"),
             Some(&dir.join("Acme-1.0")),
-            false,
+            Mode::new(false, false),
         )
         .unwrap();
         for _ in 0..2 {
@@ -377,7 +424,7 @@ mod tests {
             &dir,
             &dir.join("run.log"),
             Some(&dir.join("Acme-1.0")),
-            false,
+            Mode::new(false, false),
         )
         .unwrap();
         let mut expected = String::new();
@@ -419,7 +466,7 @@ mod tests {
             &dir,
             &dir.join("run.log"),
             Some(&dir.join("Acme-1.0")),
-            false,
+            Mode::new(false, false),
         )
         .unwrap();
         assert_eq!(logs.path(), copy);

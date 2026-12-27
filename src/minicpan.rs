@@ -1,8 +1,9 @@
 //! `upt minicpan` — create and update a minimal local CPAN mirror.
 //!
 //! The mirror has the upstream's `modules/02packages.details.txt.gz` and, under
-//! `authors/id/`, the archives which that refers to. That is all `upt cpan` and
-//! `cpanm --mirror-only` need to install from it.
+//! `authors/id/`, the archives which that refers to and the [`CHECKSUMS`](checksums) of
+//! their directories. That is all `upt cpan` and `cpanm --mirror-only` need to install
+//! from it, the latter with `--verify` too.
 //!
 //! # Updating
 //!
@@ -10,20 +11,31 @@
 //!
 //! 1. the new index is downloaded, but not yet put in place;
 //! 2. the archives it refers to are downloaded, except for those there already;
-//! 3. only if that got all of them, the new index replaces the old one;
-//! 4. only then, archives which it does not refer to are removed.
+//! 3. the `CHECKSUMS` of their directories are downloaded, except for those that are
+//!    there and have the right checksum of each archive that the index refers to;
+//! 4. only if that got all of them, the new index and `CHECKSUMS` [replace](publish) the
+//!    old ones;
+//! 5. only then, archives which it does not refer to are removed, and the `CHECKSUMS` of
+//!    directories in which there is no other.
+//!
+//! What was not there before is put in place at once, as that does not affect what the
+//! old index refers to, and the next run need not download it again. `CHECKSUMS` that
+//! replace others wait for the index: they need not have what the old one refers to.
+//! These files are not replaced atomically: see [`publish`] for what that means for who
+//! reads the mirror meanwhile.
 //!
 //! # State
 //!
 //! `.upt-minicpan/` in the mirror is where files are until they are complete, and
-//! has the list of archives that belong to the mirror ([`State`]). Nothing else is
-//! ever removed, unless `--prune-untracked` asks for that. An archive is added to the
-//! list before it is downloaded and leaves it after it is removed, so that one is not
-//! forgotten if a run does not get to its end.
+//! has the list of archives and `CHECKSUMS` that belong to the mirror ([`State`]).
+//! Nothing else is ever removed, unless `--prune-untracked` asks for that. A file is
+//! added to the list before it is downloaded and leaves it after it is removed, so that
+//! one is not forgotten if a run does not get to its end.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +53,9 @@ use tokio::task::JoinSet;
 use crate::config::DEFAULT_MIRROR_BASE_URL;
 use crate::cpan::{archive_url, fetch, file_url_path, http_client_builder};
 
+mod checksums;
+mod publish;
+
 /// The index, relative to a mirror's base.
 const INDEX: &str = "modules/02packages.details.txt.gz";
 
@@ -53,13 +68,13 @@ const PRUNE_UNTRACKED: [&str; 2] = ["authors", "modules"];
 /// Where `upt` keeps what is not part of the mirror proper.
 const STATE_DIR: &str = ".upt-minicpan";
 
-/// How many archives to handle at a time.
+/// How many files to handle at a time.
 const JOBS: usize = 8;
 
 /// How often to try a download, as a few of tens of thousands can fail.
 const ATTEMPTS: u32 = 3;
 
-/// After this many archives could not be had, do not try the rest.
+/// After this many files could not be had, do not try the rest.
 const MAX_FAILURES: usize = 10;
 
 /// How long an upstream can go without sending anything.
@@ -81,7 +96,7 @@ pub fn command() -> clap::Command {
     version,
     about = "Create or update a minimal local CPAN mirror",
     long_about = "Create or update a minimal local CPAN mirror: the package index, and only the \
-                  archives it refers to. Archives that are there already are not downloaded again, \
+                  archives it refers to, with the CHECKSUMS of their directories. Archives that are there already are not downloaded again, \
                   and those of the mirror that a new index no longer refers to are removed."
 )]
 struct Cli {
@@ -284,7 +299,7 @@ fn printable(url: &str) -> String {
     parsed.to_string()
 }
 
-/// What is known of an archive that was complete.
+/// What is known of a file that was complete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Known {
     size: u64,
@@ -294,17 +309,23 @@ struct Known {
     sha256: String,
 }
 
-/// The archives that belong to the mirror, by their path under `authors/id/`.
+/// The files that belong to the mirror, by their path under `authors/id/`. Nothing is
+/// known of one that was yet to be downloaded or checked.
+type Files = BTreeMap<String, Option<Known>>;
+
+/// What belongs to the mirror, besides its index.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     version: u32,
-    /// Nothing is known of an archive that was yet to be downloaded or checked.
-    archives: BTreeMap<String, Option<Known>>,
+    archives: Files,
+    /// The `CHECKSUMS`. Version 1 did not have any.
+    #[serde(default)]
+    checksums: Files,
 }
 
 impl State {
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     fn load(path: &Path) -> Result<Self> {
         let text = match fs::read_to_string(path) {
@@ -312,22 +333,23 @@ impl State {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Ok(State {
                     version: Self::VERSION,
-                    archives: BTreeMap::new(),
+                    ..State::default()
                 });
             }
             Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
         };
-        let state: State =
+        let mut state: State =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        if state.version != Self::VERSION {
+        if !(1..=Self::VERSION).contains(&state.version) {
             bail!(
                 "{} is of version {}, which this upt does not know",
                 path.display(),
                 state.version
             );
         }
-        for archive in state.archives.keys() {
-            check_path(archive).with_context(|| format!("in {}", path.display()))?;
+        state.version = Self::VERSION;
+        for file in state.archives.keys().chain(state.checksums.keys()) {
+            check_path(file).with_context(|| format!("in {}", path.display()))?;
         }
         Ok(state)
     }
@@ -339,7 +361,7 @@ impl State {
     }
 }
 
-/// What an update is about, for the tasks that get the archives.
+/// What an update is about, for the tasks that get the files.
 struct Update {
     http: reqwest::Client,
     upstream: String,
@@ -378,23 +400,38 @@ fn lock(directory: &Path, create: bool) -> Result<Option<fs::File>> {
 /// Remove what the index in the mirror does not refer to. Nothing is written for a
 /// dry run.
 fn prune_only(directory: &Path, pruning: Pruning) -> Result<()> {
-    let index_path = directory.join(INDEX);
-    let read = || {
-        fs::read(&index_path)
-            .with_context(|| format!("there is no mirror: reading {}", index_path.display()))
-    };
     // Before there is anything of ours in what may not be a mirror.
-    read()?;
+    publish::index(directory)?;
     let _lock = lock(directory, !pruning.dry_run)?;
-    let wanted = archives_of(&read()?).with_context(|| format!("in {}", index_path.display()))?;
+    if !pruning.dry_run {
+        recover(directory)?;
+    }
+    let index = publish::index(directory)?;
+    let wanted =
+        Wanted::by(&index).with_context(|| format!("in {}", directory.join(INDEX).display()))?;
     let state_path = directory.join(STATE_DIR).join("state.json");
     let mut state = State::load(&state_path)?;
     let pruned = prune(directory, &wanted, &mut state, pruning);
     if !pruning.dry_run {
         state.save(&state_path)?;
     }
-    println!("archives: {} ({})", wanted.len(), pruned.tracked(pruning));
+    println!(
+        "archives: {} ({} {})",
+        wanted.archives.len(),
+        pruned.archives,
+        pruning.done()
+    );
+    // Not how many there should be, as this does not get those that are missing.
+    println!("checksums: {} {}", pruned.checksums, pruning.done());
     pruned.finish(pruning)
+}
+
+/// Undo what an earlier run did not get to finish.
+fn recover(directory: &Path) -> Result<()> {
+    if publish::recover(directory)? {
+        eprintln!("note: undid an update that was interrupted");
+    }
+    Ok(())
 }
 
 /// Bring the mirror in `directory` up to date with `upstream`.
@@ -405,6 +442,7 @@ async fn update(
     pruning: Pruning,
 ) -> Result<()> {
     let _lock = lock(directory, true)?;
+    recover(directory)?;
     let state_dir = directory.join(STATE_DIR);
     let state_path = state_dir.join("state.json");
     let mut state = State::load(&state_path)?;
@@ -423,7 +461,7 @@ async fn update(
     let index = fetch(&http, &index_url)
         .await
         .context("getting the package index")?;
-    let wanted = archives_of(&index)
+    let wanted = Wanted::by(&index)
         .with_context(|| format!("in the package index of {}", printable(upstream)))?;
     let new_index = staging.join("index");
     write_synced(&new_index, &index)?;
@@ -437,33 +475,63 @@ async fn update(
     });
     // Before any of them is touched, so that none is forgotten if this does not get to
     // its end. That includes those that somebody else put there.
-    for path in &wanted {
+    for path in &wanted.archives {
         state.archives.entry(path.clone()).or_default();
     }
-    state.save(&state_path)?;
-    let got = get_archives(&update, &wanted, &mut state).await;
-    state.save(&state_path)?;
-    let (downloaded, bytes) = got?;
-
-    // --- 3. put the index in place.
-    let index_path = directory.join(INDEX);
-    if fs::read(&index_path).ok().as_ref() != Some(&index) {
-        create_dir_all(index_path.parent().unwrap())?;
-        rename(&new_index, &index_path)?;
+    for path in &wanted.checksums {
+        state.checksums.entry(path.clone()).or_default();
     }
+    state.save(&state_path)?;
+    let got = get_archives(&update, &wanted.archives, &mut state).await;
+    state.save(&state_path)?;
+    let archives = got?;
 
-    // --- 4. remove what it does not refer to.
+    // --- 3. their checksums.
+    let got = get_checksums(&update, &wanted, &mut state).await;
+    state.save(&state_path)?;
+    let (checksums, mut files) = got?;
+
+    // --- 4. put the index in place, and the checksums that have to wait for it.
+    if fs::read(directory.join(INDEX)).ok().as_ref() != Some(&index) {
+        files.push((INDEX.to_string(), new_index));
+    }
+    publish::publish(directory, &files)?;
+
+    // --- 5. remove what it does not refer to.
     let pruned = prune(directory, &wanted, &mut state, pruning);
     state.save(&state_path)?;
     let _ = fs::remove_dir_all(&update.staging);
-    println!(
-        "archives: {} ({downloaded} downloaded, {}; {} reused; {})",
-        wanted.len(),
-        human(bytes),
-        wanted.len() - downloaded,
-        pruned.tracked(pruning)
-    );
+    for (what, got, pruned) in [
+        ("archives", archives, pruned.archives),
+        ("checksums", checksums, pruned.checksums),
+    ] {
+        println!(
+            "{what}: {} ({} downloaded, {}; {} reused; {pruned} {})",
+            got.done,
+            got.downloaded,
+            human(got.bytes),
+            got.done - got.downloaded,
+            pruning.done()
+        );
+    }
     pruned.finish(pruning)
+}
+
+/// What the mirror has to have for an index, by the path under `authors/id/`.
+struct Wanted {
+    archives: BTreeSet<String>,
+    checksums: BTreeSet<String>,
+}
+
+impl Wanted {
+    fn by(index: &[u8]) -> Result<Self> {
+        let archives = archives_of(index)?;
+        let checksums = archives.iter().map(|a| checksums::path_for(a)).collect();
+        Ok(Wanted {
+            archives,
+            checksums,
+        })
+    }
 }
 
 /// The archives that an index refers to, each of them once.
@@ -476,6 +544,9 @@ fn archives_of(index: &[u8]) -> Result<BTreeSet<String>> {
     }
     for path in &archives {
         check_path(path)?;
+        if path.rsplit('/').next() == Some(checksums::NAME) {
+            bail!("{path:?} is not the path of an archive");
+        }
     }
     Ok(archives)
 }
@@ -487,48 +558,57 @@ fn check_path(path: &str) -> Result<()> {
             && !part.contains(|c: char| c == '\\' || c == ':' || c.is_control())
     });
     if !ok {
-        bail!("unsafe archive path {path:?}");
+        bail!("unsafe path {path:?}");
     }
     Ok(())
 }
 
-/// Make sure all that is `wanted` is there, and say so in `state`. Returns how many
-/// archives were downloaded, and their size.
-async fn get_archives(
-    update: &Arc<Update>,
-    wanted: &BTreeSet<String>,
-    state: &mut State,
-) -> Result<(usize, u64)> {
-    let mut todo = wanted.iter();
+/// What came of getting files.
+#[derive(Debug, Default)]
+struct Got {
+    /// How many there are now.
+    done: usize,
+    downloaded: usize,
+    /// The size of those.
+    bytes: u64,
+}
+
+/// Get each of the `items`, a path and what `get` needs besides that, several at a time.
+/// `get` returns what `keep` is then called with, and the size if it was downloaded.
+async fn get_all<I, T, F>(
+    what: &str,
+    items: Vec<(String, I)>,
+    get: impl Fn(String, I) -> F,
+    mut keep: impl FnMut(String, T),
+) -> Result<Got>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<(T, Option<u64>)>> + Send + 'static,
+{
+    let total = items.len();
+    let mut todo = items.into_iter();
     let mut tasks = JoinSet::new();
-    let (mut done, mut downloaded, mut bytes) = (0, 0, 0);
+    let mut got = Got::default();
     let mut failed = 0;
     let mut reported = Instant::now();
     loop {
         while tasks.len() < JOBS
             && failed < MAX_FAILURES
-            && let Some(path) = todo.next()
+            && let Some((path, item)) = todo.next()
         {
-            let update = Arc::clone(update);
-            let path = path.clone();
-            let known = state.archives.get(&path).cloned().flatten();
-            tasks.spawn(async move {
-                let result = update.get(&path, known).await;
-                (path, result)
-            });
+            let task = get(path.clone(), item);
+            tasks.spawn(async move { (path, task.await) });
         }
         let Some(task) = tasks.join_next().await else {
             break;
         };
-        let (path, result) = task.context("getting an archive")?;
+        let (path, result) = task.context("getting a file")?;
         match result {
-            Ok((known, is_new)) => {
-                done += 1;
-                if is_new {
-                    downloaded += 1;
-                    bytes += known.size;
-                }
-                state.archives.insert(path, Some(known));
+            Ok((kept, size)) => {
+                got.done += 1;
+                got.downloaded += usize::from(size.is_some());
+                got.bytes += size.unwrap_or(0);
+                keep(path, kept);
             }
             Err(err) => {
                 failed += 1;
@@ -538,48 +618,186 @@ async fn get_archives(
         if reported.elapsed() >= PROGRESS {
             reported = Instant::now();
             eprintln!(
-                "{done} of {} archives ({downloaded} downloaded, {})",
-                wanted.len(),
-                human(bytes)
+                "{} of {total} {what} ({} downloaded, {})",
+                got.done,
+                got.downloaded,
+                human(got.bytes)
             );
         }
     }
     if failed > 0 {
         bail!(
-            "{} of {} archives are missing, so the index was not updated; \
+            "{} of {total} {what} are missing, so the index was not updated; \
              another run will go on from here",
-            wanted.len() - done,
-            wanted.len()
+            total - got.done,
         );
     }
-    Ok((downloaded, bytes))
+    Ok(got)
+}
+
+/// Make sure all that is `wanted` is there, and say so in `state`.
+async fn get_archives(
+    update: &Arc<Update>,
+    wanted: &BTreeSet<String>,
+    state: &mut State,
+) -> Result<Got> {
+    let known = |path: &String| state.archives.get(path).cloned().flatten();
+    let items = wanted.iter().map(|path| (path.clone(), known(path)));
+    let items = items.collect();
+    let get = |path: String, known| {
+        let update = Arc::clone(update);
+        async move { update.archive(&path, known).await }
+    };
+    get_all("archives", items, get, |path, known| {
+        state.archives.insert(path, Some(known));
+    })
+    .await
+}
+
+/// Make sure that there are `CHECKSUMS` for all archives that are `wanted`, which are
+/// there already. Also returns the ones to replace, for [`publish::publish`].
+async fn get_checksums(
+    update: &Arc<Update>,
+    wanted: &Wanted,
+    state: &mut State,
+) -> Result<(Got, Vec<(String, PathBuf)>)> {
+    let mut archives: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for path in &wanted.archives {
+        if let Some(Some(known)) = state.archives.get(path) {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let archive = (name.to_string(), known.sha256.clone());
+            let checksums = checksums::path_for(path);
+            archives.entry(checksums).or_default().push(archive);
+        }
+    }
+    let known = |path: &String| state.checksums.get(path).cloned().flatten();
+    let items = archives.into_iter().map(|(path, archives)| {
+        let known = known(&path);
+        (path, (known, archives))
+    });
+    let items = items.collect();
+    let get = |path: String, (known, archives)| {
+        let update = Arc::clone(update);
+        async move { update.checksums(&path, known, archives).await }
+    };
+    let (mut replace, mut unlisted) = (Vec::new(), Vec::new());
+    let got = get_all("checksums", items, get, |path, new: Checksums| {
+        unlisted.extend(new.unlisted.iter().map(|name| (path.clone(), name.clone())));
+        if let Some(staged) = new.staged {
+            replace.push((format!("{ARCHIVES}/{path}"), staged));
+        }
+        state.checksums.insert(path, Some(new.known));
+    })
+    .await?;
+    unlisted.sort();
+    if let Some((path, name)) = unlisted.first() {
+        eprintln!(
+            "warning: {} archives do not have the right checksum upstream, such as {name} in \
+             {path}; `cpanm --verify` will not install them",
+            unlisted.len()
+        );
+    }
+    Ok((got, replace))
+}
+
+/// What came of getting a `CHECKSUMS` file.
+struct Checksums {
+    known: Known,
+    /// The file that is yet to replace the one that is there.
+    staged: Option<PathBuf>,
+    /// The archives that it does not have, or not as they are here.
+    unlisted: Vec<String>,
 }
 
 impl Update {
-    /// Make sure an archive is there. Returns what is now known of it, and whether
+    /// Make sure an archive is there. Returns what is now known of it, and its size if
     /// it had to be downloaded.
-    async fn get(&self, path: &str, known: Option<Known>) -> Result<(Known, bool)> {
+    async fn archive(&self, path: &str, known: Option<Known>) -> Result<(Known, Option<u64>)> {
         let file = self.archives.join(path);
-        if let Some(known) = intact(&file, known) {
-            return Ok((known, false));
+        if let Some(known) = intact(&file, known, check_archive) {
+            return Ok((known, None));
         }
-
-        let bytes = self.download(path).await?;
-        // Unlike the path, this has no directories.
-        let staged = self.staging.join(hex::encode(Sha256::digest(path)));
-        write_synced(&staged, &bytes)?;
+        let bytes = self.download(path, check_archive).await?;
+        let (staged, known) = self.stage(path, &bytes)?;
         create_dir_all(file.parent().unwrap())?;
         rename(&staged, &file)?;
-        let meta = fs::metadata(&file).with_context(|| format!("reading {}", file.display()))?;
-        Ok((Known::new(&meta, &bytes), true))
+        let size = known.size;
+        Ok((known, Some(size)))
     }
 
-    async fn download(&self, path: &str) -> Result<Vec<u8>> {
+    /// Make sure that there is a `CHECKSUMS` file for these `archives`, by name and
+    /// SHA-256. One that has all of them is not downloaded again, even if it is another
+    /// one upstream by now.
+    async fn checksums(
+        &self,
+        path: &str,
+        known: Option<Known>,
+        archives: Vec<(String, String)>,
+    ) -> Result<(Checksums, Option<u64>)> {
+        let unlisted = |bytes: &[u8]| -> Vec<String> {
+            let digests = checksums::digests(bytes);
+            archives
+                .iter()
+                .filter(|(name, sha256)| digests.get(name) != Some(sha256))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let file = self.archives.join(path);
+        let known = intact(&file, known, checksums::check);
+        let present = known.and_then(|known| Some((known, fs::read(&file).ok()?)));
+        if let Some((known, bytes)) = &present
+            && unlisted(bytes).is_empty()
+        {
+            let checksums = Checksums {
+                known: known.clone(),
+                staged: None,
+                unlisted: Vec::new(),
+            };
+            return Ok((checksums, None));
+        }
+
+        let bytes = self.download(path, checksums::check).await?;
+        let size = Some(bytes.len() as u64);
+        let unlisted = unlisted(&bytes);
+        let (known, staged) = match present {
+            Some((known, present)) if present == bytes => (known, None),
+            _ => {
+                let (staged, known) = self.stage(path, &bytes)?;
+                match fs::symlink_metadata(&file) {
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        create_dir_all(file.parent().unwrap())?;
+                        rename(&staged, &file)?;
+                        (known, None)
+                    }
+                    _ => (known, Some(staged)),
+                }
+            }
+        };
+        let checksums = Checksums {
+            known,
+            staged,
+            unlisted,
+        };
+        Ok((checksums, size))
+    }
+
+    /// Write what is to be at `path` to where it can be moved from.
+    fn stage(&self, path: &str, bytes: &[u8]) -> Result<(PathBuf, Known)> {
+        // Unlike the path, this has no directories.
+        let staged = self.staging.join(hex::encode(Sha256::digest(path)));
+        write_synced(&staged, bytes)?;
+        let meta =
+            fs::metadata(&staged).with_context(|| format!("reading {}", staged.display()))?;
+        Ok((staged, Known::new(&meta, bytes)))
+    }
+
+    /// Get what is at `path` upstream, and `check` that it is what it should be.
+    async fn download(&self, path: &str, check: fn(&[u8]) -> Result<()>) -> Result<Vec<u8>> {
         let url = archive_url(&self.upstream, path);
         let mut attempt = 1;
         loop {
             let result = match fetch(&self.http, &url).await {
-                Ok(bytes) => check_archive(&bytes).map(|()| bytes),
+                Ok(bytes) => check(&bytes).map(|()| bytes),
                 Err(err) => Err(err),
             };
             if result.is_ok() || attempt == ATTEMPTS || url.starts_with("file:") {
@@ -610,8 +828,8 @@ fn modified(meta: &fs::Metadata) -> u64 {
 }
 
 /// What is known of `file` if it is there and complete: as it was, if it was
-/// `known`, or else as far as can be told from the file alone.
-fn intact(file: &Path, known: Option<Known>) -> Option<Known> {
+/// `known`, or else as far as `check` can tell from the file alone.
+fn intact(file: &Path, known: Option<Known>, check: fn(&[u8]) -> Result<()>) -> Option<Known> {
     let meta = fs::metadata(file).ok().filter(fs::Metadata::is_file)?;
     if let Some(known) = &known {
         if known.size != meta.len() {
@@ -625,7 +843,7 @@ fn intact(file: &Path, known: Option<Known>) -> Option<Known> {
     let found = Known::new(&meta, &bytes);
     let ok = match known {
         Some(known) => known.sha256 == found.sha256,
-        None => check_archive(&bytes).is_ok(),
+        None => check(&bytes).is_ok(),
     };
     ok.then_some(found)
 }
@@ -658,17 +876,15 @@ fn check_archive(bytes: &[u8]) -> Result<()> {
 #[derive(Default)]
 struct Pruned {
     /// Archives of the mirror.
-    tracked: usize,
+    archives: usize,
+    /// Its `CHECKSUMS`.
+    checksums: usize,
     /// Files that are not the mirror's.
     untracked: usize,
     failed: Vec<(PathBuf, std::io::Error)>,
 }
 
 impl Pruned {
-    fn tracked(&self, pruning: Pruning) -> String {
-        format!("{} {}", self.tracked, pruning.done())
-    }
-
     /// Report the rest, and fail if something could not be removed.
     fn finish(&self, pruning: Pruning) -> Result<()> {
         if pruning.untracked {
@@ -691,54 +907,35 @@ impl Pruning {
     }
 }
 
-/// Remove the archives of the mirror in `directory` that are not `wanted`, and the
-/// directories that leaves empty. One that cannot be removed stays in the `state`,
-/// for the next run. With `--prune-untracked`, go on with what is not the mirror's.
-fn prune(
-    directory: &Path,
-    wanted: &BTreeSet<String>,
-    state: &mut State,
-    pruning: Pruning,
-) -> Pruned {
+/// Remove the archives and `CHECKSUMS` of the mirror in `directory` that are not `wanted`,
+/// and the directories that leaves empty. One that cannot be removed stays in the
+/// `state`, for the next run. With `--prune-untracked`, go on with what is not the
+/// mirror's.
+fn prune(directory: &Path, wanted: &Wanted, state: &mut State, pruning: Pruning) -> Pruned {
     let archives = directory.join(ARCHIVES);
     let mut pruned = Pruned::default();
-    state.archives.retain(|path, _| {
-        if wanted.contains(path) {
-            return true;
-        }
-        let file = archives.join(path);
-        if let Err(err) = check_parents(&archives, path) {
-            pruned.failed.push((file, err));
-            return true;
-        }
-        if pruning.dry_run {
-            if fs::symlink_metadata(&file).is_ok() {
-                println!("would prune: {ARCHIVES}/{path}");
-                pruned.tracked += 1;
-            }
-            return true;
-        }
-        match fs::remove_file(&file) {
-            Ok(()) => pruned.tracked += 1,
-            Err(err) if err.kind() == ErrorKind::NotFound => return false,
-            Err(err) => {
-                pruned.failed.push((file, err));
-                return true;
-            }
-        }
-        for dir in file.ancestors().skip(1).take_while(|dir| *dir != archives) {
-            // Fails if there is anything in it.
-            if fs::remove_dir(dir).is_err() {
-                break;
-            }
-        }
-        false
-    });
+    let failed = &mut pruned.failed;
+    pruned.archives = prune_files(
+        &archives,
+        &wanted.archives,
+        &mut state.archives,
+        pruning,
+        failed,
+    );
+    pruned.checksums = prune_files(
+        &archives,
+        &wanted.checksums,
+        &mut state.checksums,
+        pruning,
+        failed,
+    );
     if pruning.untracked {
         // What is still in the state and not wanted was dealt with above.
-        let mut keep: HashSet<PathBuf> = wanted
-            .iter()
+        let mut keep: HashSet<PathBuf> = [&wanted.archives, &wanted.checksums]
+            .into_iter()
+            .flatten()
             .chain(state.archives.keys())
+            .chain(state.checksums.keys())
             .map(|path| Path::new(ARCHIVES).join(path))
             .collect();
         keep.insert(PathBuf::from(INDEX));
@@ -763,6 +960,51 @@ fn prune(
     pruned
 }
 
+/// Remove those of the `files`, which are in `archives`, that are not `wanted`. Returns
+/// how many that were, and adds what could not be removed to `failed`.
+fn prune_files(
+    archives: &Path,
+    wanted: &BTreeSet<String>,
+    files: &mut Files,
+    pruning: Pruning,
+    failed: &mut Vec<(PathBuf, std::io::Error)>,
+) -> usize {
+    let mut pruned = 0;
+    files.retain(|path, _| {
+        if wanted.contains(path) {
+            return true;
+        }
+        let file = archives.join(path);
+        if let Err(err) = check_parents(archives, path) {
+            failed.push((file, err));
+            return true;
+        }
+        if pruning.dry_run {
+            if fs::symlink_metadata(&file).is_ok() {
+                println!("would prune: {ARCHIVES}/{path}");
+                pruned += 1;
+            }
+            return true;
+        }
+        match fs::remove_file(&file) {
+            Ok(()) => pruned += 1,
+            Err(err) if err.kind() == ErrorKind::NotFound => return false,
+            Err(err) => {
+                failed.push((file, err));
+                return true;
+            }
+        }
+        for dir in file.ancestors().skip(1).take_while(|dir| *dir != archives) {
+            // Fails if there is anything in it.
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+        false
+    });
+    pruned
+}
+
 /// Fail if a directory that `path` has below `archives` is a symbolic link, as what
 /// that leads to is not the mirror's to remove. `archives` itself can be one, to have
 /// them elsewhere.
@@ -780,7 +1022,7 @@ fn check_parents(archives: &Path, path: &str) -> std::io::Result<()> {
                 return Err(std::io::Error::other(message));
             }
             Ok(_) => {}
-            // Then neither is the archive.
+            // Then neither is the file.
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         }
@@ -893,10 +1135,10 @@ mod tests {
     use super::*;
 
     /// A scratch directory that is removed again.
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let name = format!("upt-minicpan-{tag}-{}", std::process::id());
             let path = std::env::temp_dir().join(name);
             let _ = fs::remove_dir_all(&path);
@@ -1067,7 +1309,7 @@ mod tests {
             modified(&fs::metadata(&file).unwrap())
         };
         write(&gz("one"));
-        let known = intact(&file, None).unwrap();
+        let known = intact(&file, None, check_archive).unwrap();
 
         // Another of the same size. That is noticed, but not if the time says that
         // there is nothing to notice.
@@ -1078,12 +1320,12 @@ mod tests {
             modified: time ^ 1,
             ..known.clone()
         };
-        assert_eq!(intact(&file, Some(old)), None);
+        assert_eq!(intact(&file, Some(old), check_archive), None);
         let same = Known {
             modified: time,
             ..known.clone()
         };
-        assert_eq!(intact(&file, Some(same.clone())), Some(same));
+        assert_eq!(intact(&file, Some(same.clone()), check_archive), Some(same));
 
         // The same file with another time is fine.
         let time = write(&gz("one"));
@@ -1091,11 +1333,14 @@ mod tests {
             modified: time ^ 1,
             ..known
         };
-        assert_eq!(intact(&file, Some(old)).unwrap().modified, time);
+        assert_eq!(
+            intact(&file, Some(old), check_archive).unwrap().modified,
+            time
+        );
 
         write(b"\x1f\x8b no");
-        assert_eq!(intact(&file, None), None);
-        assert_eq!(intact(&tmp.0, None), None);
+        assert_eq!(intact(&file, None, check_archive), None);
+        assert_eq!(intact(&tmp.0, None, check_archive), None);
     }
 
     #[test]

@@ -1384,40 +1384,41 @@ fn strip_archive_ext(archive: &str) -> &str {
     archive
 }
 
-/// Last-resort `02packages` lookup: the first entry whose archive path is a
-/// release of the distribution named `dist` (its main module was not the
-/// dash-to-`::` transform of the name).
-fn find_in_index<'a>(
-    index: &'a PackageDetails,
-    dist: &str,
-) -> Option<&'a cpan_packagedetails::Entry> {
-    index.entries().find(|entry| {
-        let archive = entry.path().rsplit('/').next().unwrap_or("");
-        split_release_name(strip_archive_ext(archive)).is_some_and(|(name, _)| name == dist)
-    })
+/// The archive of the newest release of the distribution named `dist` in a
+/// `02packages` index, relative to `authors/id/`. A module that later releases
+/// dropped keeps pointing at the last one that had it, so there can be several.
+fn find_distribution<'a>(index: &'a PackageDetails, dist: &str) -> Option<&'a str> {
+    index
+        .entries()
+        .filter_map(|entry| {
+            let archive = entry.path().rsplit('/').next()?;
+            let (name, version) = split_release_name(strip_archive_ext(archive))?;
+            (name == dist).then(|| (version, entry.path()))
+        })
+        .max_by(|(a, _), (b, _)| crate::dist::compare_versions(a, b))
+        .map(|(_, path)| path)
 }
 
-/// Resolve `query` (a module name, a dashed distribution name, or a dashed name
-/// whose main module differs) against a `02packages` index and build the
-/// [`Resolved`] pointing at `<mirror_base_url>/authors/id/<path>`.
+/// Resolve `query` (a module name or, failing that, a distribution name)
+/// against a `02packages` index and build the [`Resolved`] pointing at
+/// `<mirror_base_url>/authors/id/<path>`.
 fn resolve_index_entry(
     index: &PackageDetails,
     mirror_base_url: &str,
     query: &str,
 ) -> Result<Resolved> {
-    let entry = index
+    let path = index
         .get(query)
-        .or_else(|| {
-            (!query.contains("::"))
-                .then(|| index.get(&query.replace('-', "::")))
-                .flatten()
-        })
-        .or_else(|| find_in_index(index, query))
+        .map(|entry| entry.path())
+        .or_else(|| find_distribution(index, query))
         .with_context(|| format!("`{query}` is not in the mirror package index"))?;
+    resolved_from_index_path(path, mirror_base_url, query)
+}
 
-    // `entry.path()` is relative to `authors/id/`, e.g.
-    // `H/HA/HAARG/JSON-PP-4.16.tar.gz`.
-    let rel_path = entry.path().trim_start_matches('/');
+/// The [`Resolved`] for an archive `path` in a `02packages` index, which is
+/// relative to `authors/id/`, e.g. `H/HA/HAARG/JSON-PP-4.16.tar.gz`.
+fn resolved_from_index_path(path: &str, mirror_base_url: &str, query: &str) -> Result<Resolved> {
+    let rel_path = path.trim_start_matches('/');
     let archive_name = rel_path
         .rsplit('/')
         .next()
@@ -2054,15 +2055,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_index_entry_falls_back_to_the_main_module_then_a_scan() {
+    fn resolve_index_entry_falls_back_to_the_distribution_name() {
         let pd = index(&[
             ("LWP", "6.77", "O/OA/OALDERS/libwww-perl-6.77.tar.gz"),
             ("Try::Tiny", "0.31", "E/ET/ETHER/Try-Tiny-0.31.tar.gz"),
         ]);
-        // Dashed name whose main module is the dash->:: transform.
         let r = resolve_index_entry(&pd, "https://m/", "Try-Tiny").unwrap();
         assert_eq!(r.distribution, "Try-Tiny");
-        // Dashed name whose main module is *not* the transform: found by scan.
+        // Its main module does not have to correspond.
         let r = resolve_index_entry(&pd, "https://m/", "libwww-perl").unwrap();
         assert_eq!(r.distribution, "libwww-perl");
         assert_eq!(r.version, "6.77");
@@ -2070,6 +2070,25 @@ mod tests {
             r.url,
             "https://m/authors/id/O/OA/OALDERS/libwww-perl-6.77.tar.gz"
         );
+    }
+
+    #[test]
+    fn resolve_index_entry_finds_the_newest_release_of_a_distribution() {
+        let pd = index(&[
+            ("Acme::Dropped", "0.1", "A/AA/AAA/Acme-Dist-1.9.tar.gz"),
+            ("Acme::Dist", "0.1", "B/BB/BBB/Other-3.0.tar.gz"),
+            ("Acme::Kept", "0.1", "A/AA/AAA/Acme-Dist-1.10.1.tar.gz"),
+            ("Acme::Older", "0.1", "A/AA/AAA/Acme-Dist-1.8.tar.gz"),
+        ]);
+        // As versions, 1.9 is v1.900.
+        let r = resolve_index_entry(&pd, "https://m/", "Acme-Dist").unwrap();
+        assert_eq!(
+            (r.distribution.as_str(), r.version.as_str()),
+            ("Acme-Dist", "1.9")
+        );
+        // A module of a similar name does not make it another distribution.
+        let pd = index(&[("Acme::Dist", "0.1", "B/BB/BBB/Other-3.0.tar.gz")]);
+        assert!(resolve_index_entry(&pd, "https://m/", "Acme-Dist").is_err());
     }
 
     #[test]

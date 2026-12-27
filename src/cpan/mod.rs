@@ -642,6 +642,24 @@ pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> 
         .to_vec())
 }
 
+/// The URL of an archive in a CPAN mirror, from its path under `authors/id/`, with
+/// what does not stand for itself in every URL escaped. `+` does, but
+/// `cpan.metacpan.org` answers 403 for a path that has one: its request to the storage
+/// behind it then has a signature that does not match.
+pub(crate) fn archive_url(mirror_base_url: &str, path: &str) -> String {
+    let base = mirror_base_url.trim_end_matches('/');
+    // `fetch_ftp` sends the path as it is in the URL.
+    if base.starts_with("ftp://") {
+        return format!("{base}/authors/id/{path}");
+    }
+    let path = path
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+        .replace('+', "%2B");
+    format!("{base}/authors/id/{path}")
+}
+
 /// The local path a `file:` URL points at, or `None` for any other scheme. A
 /// `file://` URL with a remote host (or one that is otherwise not a local path)
 /// is an error.
@@ -1599,10 +1617,7 @@ fn resolved_from_index_path(path: &str, mirror_base_url: &str, query: &str) -> R
         name_and_version(None, None, Some(strip_archive_ext(&archive_name)), query)?;
 
     Ok(Resolved {
-        url: format!(
-            "{}/authors/id/{rel_path}",
-            mirror_base_url.trim_end_matches('/')
-        ),
+        url: archive_url(mirror_base_url, rel_path),
         checksum: None,
         archive_name,
         distribution,
@@ -2194,6 +2209,25 @@ mod tests {
             assert_eq!(name(&label), format!("{label}.attempt-2"));
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn archive_urls_are_escaped() {
+        let path = "A/AR/ARISTOTLE/Text-Tabs+Wrap-2024.001.tar.gz";
+        let resolved = resolved_from_index_path(path, "https://m/", "Text::Tabs").unwrap();
+        let expected = "https://m/authors/id/A/AR/ARISTOTLE/Text-Tabs%2BWrap-2024.001.tar.gz";
+        assert_eq!(resolved.url, expected);
+        assert_eq!(resolved.distribution, "Text-Tabs+Wrap");
+        assert_eq!(resolved.archive_name, "Text-Tabs+Wrap-2024.001.tar.gz");
+
+        let url = archive_url("file:///m", "A/a%b#c?d+e");
+        assert_eq!(url, "file:///m/authors/id/A/a%25b%23c%3Fd%2Be");
+        let file = file_url_path(&url).unwrap().unwrap();
+        assert_eq!(file, Path::new("/m/authors/id/A/a%b#c?d+e"));
+
+        // This is sent as it is.
+        let ftp = parse_ftp_url(&archive_url("ftp://m/CPAN", "A/a+b")).unwrap();
+        assert_eq!(ftp.path, "/CPAN/authors/id/A/a+b");
     }
 
     #[test]

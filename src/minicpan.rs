@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
 use crate::config::DEFAULT_MIRROR_BASE_URL;
-use crate::cpan::{fetch, file_url_path, http_client_builder};
+use crate::cpan::{archive_url, fetch, file_url_path, http_client_builder};
 
 /// The index, relative to a mirror's base.
 const INDEX: &str = "modules/02packages.details.txt.gz";
@@ -575,12 +575,7 @@ impl Update {
     }
 
     async fn download(&self, path: &str) -> Result<Vec<u8>> {
-        // What else could be in a path has no meaning in a URL.
-        let path = path
-            .replace('%', "%25")
-            .replace('#', "%23")
-            .replace('?', "%3F");
-        let url = format!("{}/{ARCHIVES}/{path}", self.upstream);
+        let url = archive_url(&self.upstream, path);
         let mut attempt = 1;
         loop {
             let result = match fetch(&self.http, &url).await {

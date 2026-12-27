@@ -719,6 +719,20 @@ fn the_default_directory_is_in_the_home_directory() {
     fixture.has(&[ONE, TWO, ZIP]);
 }
 
+#[test]
+fn archives_with_a_plus_in_their_path() {
+    let fixture = Fixture::new("plus");
+    let plus = "A/AC/ACME/c++/Tabs+Wrap-1.00.tar.gz";
+    fixture.archive(plus);
+    fixture.index(&[("Tabs", plus)]);
+    let base = serve(fixture.upstream.clone(), None);
+    fixture.update_from(&base).counts(1, 0, 0);
+    fixture.has(&[plus]);
+    std::fs::remove_dir_all(&fixture.mirror).unwrap();
+    fixture.update().counts(1, 0, 0);
+    fixture.has(&[plus]);
+}
+
 /// Serve the files in `dir` over HTTP, but never answer for the archive `hang`.
 /// Returns the base URL.
 fn serve(dir: PathBuf, hang: Option<&'static str>) -> String {
@@ -749,7 +763,10 @@ fn answer(mut stream: TcpStream, dir: &Path, hang: Option<&str>) {
         lines.for_each(drop);
         return;
     }
-    let (status, body) = match std::fs::read(dir.join(path.trim_start_matches('/'))) {
+    let file = dir.join(path.trim_start_matches('/').replace("%2B", "+"));
+    let (status, body) = match std::fs::read(file) {
+        // Like cpan.metacpan.org has it.
+        _ if path.contains('+') => ("403 Forbidden", Vec::new()),
         Ok(body) => ("200 OK", body),
         Err(_) => ("404 Not Found", Vec::new()),
     };

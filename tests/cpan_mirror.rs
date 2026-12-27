@@ -74,6 +74,10 @@ struct MockDist {
     dynamic: bool,
     /// Whether there is a `META.json`.
     meta: bool,
+    /// What it has for `x_static_install`, as JSON.
+    static_install: Option<&'static str>,
+    /// More files, as `(path, content)`, or others than there would be.
+    files: &'static [(&'static str, &'static str)],
 }
 
 impl MockDist {
@@ -91,6 +95,8 @@ impl MockDist {
             tests,
             dynamic: false,
             meta: true,
+            static_install: None,
+            files: &[],
         }
     }
 
@@ -100,6 +106,19 @@ impl MockDist {
             dynamic: true,
             ..self
         }
+    }
+
+    /// The same, but with this for `x_static_install`.
+    fn declares(self, version: &'static str) -> Self {
+        MockDist {
+            static_install: Some(version),
+            ..self
+        }
+    }
+
+    /// The same, but with these files.
+    fn with_files(self, files: &'static [(&'static str, &'static str)]) -> Self {
+        MockDist { files, ..self }
     }
 
     /// The same, but without `META.json`.
@@ -146,10 +165,12 @@ impl MockDist {
             root.join("META.json"),
             format!(
                 "{{\"name\":\"{}\",\"version\":\"1.00\",\"dynamic_config\":{},\
-                 \"release_status\":\"stable\",\"meta-spec\":{{\"version\":2}},\
+                 \"release_status\":\"stable\",\"meta-spec\":{{\"version\":2}},{}\
                  \"prereqs\":{}}}",
                 self.dist,
                 u8::from(self.dynamic),
+                self.static_install
+                    .map_or(String::new(), |v| format!("\"x_static_install\":{v},")),
                 self.prereqs
             ),
         )
@@ -167,6 +188,11 @@ impl MockDist {
 
         for (name, body) in self.tests {
             std::fs::write(root.join("t").join(name), body).unwrap();
+        }
+        for (path, content) in self.files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
         }
     }
 
@@ -3281,4 +3307,296 @@ fn a_cpanfile_can_only_ask_with_interactive() {
         assert_eq!(code, Some(0), "{stdout}\n{stderr}");
         assert!(stderr.contains(expected), "{flag}: {stderr}");
     }
+}
+
+/// What makes `Makefile.PL` fail. That is not to be run for a static install.
+const DIES: &str = "  do { die qq(configured by its script\\n) },";
+
+/// Prerequisites for configuring that do not exist, so nothing can install them.
+const CONFIGURE_UNAVAILABLE: &str = r#"{"configure":{"requires":{"Acme::UPT::Unavailable":"0"}}}"#;
+
+const PASSING: &[(&str, &str)] = &[("ok.t", "print qq(1..1\\nok 1\\n);\n")];
+
+/// Everything there can be in a distribution that is installed statically.
+const STATIC_FILES: &[(&str, &str)] = &[
+    (
+        "lib/Acme/UPT/Full.pm",
+        "package Acme::UPT::Full;\nour $VERSION = '1.00';\nuse AutoLoader 'AUTOLOAD';\n1;\n\
+         __END__\n\nsub later { 'split' }\n\n=head1 NAME\n\nAcme::UPT::Full - everything\n\n=cut\n",
+    ),
+    (
+        "lib/Acme/UPT/Full/Guide.pod",
+        "=head1 NAME\n\nGuide - words\n",
+    ),
+    (
+        "lib/Acme/UPT/Full/NoPod.pm",
+        "package Acme::UPT::Full::NoPod;\n1;\n",
+    ),
+    (
+        "script/acme-full",
+        "#!perl -w\nuse Acme::UPT::Full;\nprint Acme::UPT::Full::later(), qq(\\n);\n\n\
+         __END__\n\n=head1 NAME\n\nacme-full - a script\n",
+    ),
+];
+
+/// The files below `dir`, by their path from there, with their mode.
+fn installed_files(dir: &Path) -> std::collections::BTreeMap<String, u32> {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(top: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, u32>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(top, &path, out);
+            } else {
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                let name = path.strip_prefix(top).unwrap().to_str().unwrap();
+                out.insert(name.to_string(), mode);
+            }
+        }
+    }
+    let mut out = Default::default();
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn a_static_install_is_like_one_with_the_script() {
+    // The same, but one can only be installed statically and the other one is not.
+    const EXE: &str = "  EXE_FILES => ['script/acme-full'],";
+    let dists = |makefile, prereqs, declared| {
+        vec![
+            MockDist::new("Acme-UPT-Full", makefile, prereqs, PASSING)
+                .declares(declared)
+                .with_files(STATIC_FILES),
+        ]
+    };
+    let Some(mirror) = TestMirror::new("static", &dists(DIES, CONFIGURE_UNAVAILABLE, "1")) else {
+        return;
+    };
+    let usual = TestMirror::new("static-usual", &dists(EXE, ONLY_EUMM, "0")).unwrap();
+
+    let ran = mirror.run("static", &["install", "Acme::UPT::Full"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let line = "Acme-UPT-Full-1.00  configure  ok (static install)\n";
+    assert!(ran.stdout.contains(line), "{}", ran.show());
+    let expected = usual.run("usual", &["install", "Acme::UPT::Full"], &[]);
+    assert_eq!(expected.code, Some(0), "{}", expected.show());
+    assert!(
+        !expected.stdout.contains("static install"),
+        "{}",
+        expected.show()
+    );
+
+    let mut files = installed_files(&expected.install_base);
+    // Only `make install` adds to this one.
+    files.retain(|name, _| !name.ends_with("perllocal.pod"));
+    assert_eq!(installed_files(&ran.install_base), files);
+    let names: Vec<&str> = files.keys().map(String::as_str).collect();
+    for end in ["/.packlist", "/install.json", "/later.al", "bin/acme-full"] {
+        assert!(
+            names.iter().any(|name| name.ends_with(end)),
+            "{end}: {names:?}"
+        );
+    }
+
+    // The packlist has the same files.
+    let packlist = |ran: &Ran| -> Vec<String> {
+        let name = names
+            .iter()
+            .find(|name| name.ends_with(".packlist"))
+            .unwrap();
+        let text = std::fs::read_to_string(ran.install_base.join(name)).unwrap();
+        let base = ran.install_base.to_str().unwrap().to_string();
+        text.lines().map(|line| line.replace(&base, "")).collect()
+    };
+    assert_eq!(packlist(&ran), packlist(&expected));
+
+    // The script runs, with what was split off.
+    let out = Command::new(ran.install_base.join("bin/acme-full"))
+        .env("PERL5LIB", ran.install_base.join("lib/perl5"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "split\n", "{out:?}");
+
+    // It is known to be installed now.
+    let (mut cmd, _) = mirror.command(mirror.tmp.path(), "static", &["install", "--dist"], &[]);
+    let out = cmd.arg("Acme-UPT-Full").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("skipped (already installed)"), "{stdout}");
+}
+
+#[test]
+fn shared_files_are_installed_statically() {
+    let dists = [MockDist::new("Acme-UPT-Share", DIES, "{}", &[])
+        .declares("\"1\"")
+        .with_files(&[("share/deep/er/data.txt", "data\n"), ("share/.hidden", "")])];
+    let Some(mirror) = TestMirror::new("static-share", &dists) else {
+        return;
+    };
+    let ran = mirror.run("share", &["install", "-v", "Acme::UPT::Share"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.stderr.contains("No tests defined."), "{}", ran.show());
+    let share = "lib/perl5/auto/share/dist/Acme-UPT-Share";
+    let files = installed_files(&ran.install_base);
+    for name in ["deep/er/data.txt", ".hidden"] {
+        assert!(files.contains_key(&format!("{share}/{name}")), "{files:?}");
+    }
+    // What the steps did is in the logs and the JSON like for any other.
+    let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+    for text in [
+        "Acme-UPT-Share-1.00  build =====\n",
+        "cp share/.hidden ",
+        "Installing ",
+    ] {
+        assert!(log.contains(text), "{text}: {log}");
+        assert!(ran.stderr.contains(text), "{text}: {}", ran.show());
+    }
+    let json = ran.run_dir.join("Acme-UPT-Share-1.00.build.json");
+    let json = std::fs::read_to_string(json).unwrap();
+    assert!(json.contains("cp share/.hidden "), "{json}");
+}
+
+#[test]
+fn a_static_install_is_only_for_those_that_are_eligible() {
+    let dist = |name| MockDist::new(name, "", "{}", &[]);
+    let dists = [
+        dist("Acme-UPT-Absent"),
+        dist("Acme-UPT-Zero").declares("0"),
+        dist("Acme-UPT-Newer").declares("2"),
+        dist("Acme-UPT-Odd").declares("true"),
+        dist("Acme-UPT-Dynamic").declares("1").dynamic(),
+        dist("Acme-UPT-Generated")
+            .declares("1")
+            .with_files(&[("lib/Acme/UPT/Generated/X.pm.PL", "1;\n")]),
+        dist("Acme-UPT-Built")
+            .declares("1")
+            .with_files(&[("blib/lib/Acme/UPT/Other.pm", "1;\n")]),
+    ];
+    let Some(mirror) = TestMirror::new("static-not", &dists) else {
+        return;
+    };
+    for (leaf, why) in [
+        ("Absent", None),
+        ("Zero", None),
+        ("Newer", Some("x_static_install 2 is not supported")),
+        ("Odd", Some("x_static_install true is not supported")),
+        ("Dynamic", Some("has to be configured")),
+        (
+            "Generated",
+            Some("lib/Acme/UPT/Generated/X.pm.PL has to be built"),
+        ),
+        ("Built", Some("it comes with a blib")),
+    ] {
+        let ran = mirror.run(leaf, &["test", &format!("Acme::UPT::{leaf}")], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(!ran.stdout.contains("static install"), "{}", ran.show());
+        let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+        assert!(log.contains("Writing Makefile for"), "{leaf}: {log}");
+        match why {
+            Some(why) => assert!(log.contains(why), "{leaf}: {log}"),
+            None => assert!(!log.contains("no static install"), "{leaf}: {log}"),
+        }
+    }
+}
+
+#[test]
+fn no_static_install_runs_the_script_of_dependencies_too() {
+    const NEEDS: &str = r#"{"runtime":{"requires":{"Acme::UPT::Below":"0"}}}"#;
+    let dists = [
+        MockDist::new("Acme-UPT-Above", "", NEEDS, PASSING).declares("1"),
+        MockDist::new("Acme-UPT-Below", "", "{}", PASSING).declares("1"),
+    ];
+    let Some(mirror) = TestMirror::new("static-opt-out", &dists) else {
+        return;
+    };
+    for (flags, count) in [(&[][..], 0), (&["--no-static-install"], 2)] {
+        let args = [&["install", "Acme::UPT::Above"], flags].concat();
+        let ran = mirror.run(&format!("out-{count}"), &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(
+            ran.installed("Above") && ran.installed("Below"),
+            "{}",
+            ran.show()
+        );
+        let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+        assert_eq!(log.matches("Writing Makefile for").count(), count, "{log}");
+        let reported = ran.stdout.matches("(static install)").count();
+        assert_eq!(reported, 2 - count, "{}", ran.show());
+    }
+
+    // The metadata in a local directory need not be up to date.
+    let parent = mirror.tmp.path().join("local");
+    dists[1].write_tree(&parent);
+    let dir = parent.join(dists[1].dir_name());
+    let ran = mirror.run_in(&dir, "local", &["test", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(dir.join("Makefile").is_file());
+}
+
+#[test]
+fn the_commands_do_their_part_of_a_static_install() {
+    const NEEDS: &str = r#"{"configure":{"requires":{"Acme::UPT::Unavailable":"0"}},
+        "test":{"requires":{"Acme::UPT::ForTest":"0"}},
+        "runtime":{"requires":{"Acme::UPT::ForUse":"0"}}}"#;
+    const FAILING: &[(&str, &str)] = &[
+        ("t/deep/no.t", "print qq(1..1\\nnot ok 1\\n);\n"),
+        ("t/yes.t", PASSING[0].1),
+    ];
+    const OLD: &str = r#"{"runtime":{"requires":{"perl":"7.0"}}}"#;
+    let dist = |name, prereqs| MockDist::new(name, DIES, prereqs, &[]).declares("1");
+    let dists = [
+        MockDist::new("Acme-UPT-Goal", DIES, NEEDS, PASSING).declares("1"),
+        dist("Acme-UPT-ForTest", "{}"),
+        dist("Acme-UPT-ForUse", "{}"),
+        dist("Acme-UPT-Fails", "{}").with_files(FAILING),
+        dist("Acme-UPT-Future", OLD),
+    ];
+    let Some(mirror) = TestMirror::new("static-goals", &dists) else {
+        return;
+    };
+    for (tag, args, target, for_test) in [
+        ("install", &["install"][..], true, true),
+        ("install-n", &["install", "-n"], true, false),
+        ("test", &["test"], false, true),
+        ("deps", &["installdeps"], false, true),
+        ("deps-n", &["installdeps", "-n"], false, false),
+    ] {
+        let ran = mirror.run(tag, &[args, &["Acme::UPT::Goal"]].concat(), &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.installed("Goal"), target, "{}", ran.show());
+        assert_eq!(ran.installed("ForTest"), for_test, "{}", ran.show());
+        assert!(ran.installed("ForUse"), "{}", ran.show());
+        let built = ran.run_dir.join("Acme-UPT-Goal-1.00/blib").exists();
+        assert_eq!(built, args[0] != "installdeps", "{}", ran.show());
+        let tested = ran.stdout.contains("Acme-UPT-Goal-1.00  test  ok");
+        assert_eq!(tested, ["install", "test"].contains(&tag), "{}", ran.show());
+    }
+
+    // A failure is one, and is not tried again with the script.
+    for command in ["install", "test"] {
+        let ran = mirror.run(
+            &format!("fails-{command}"),
+            &[command, "Acme::UPT::Fails"],
+            &[],
+        );
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        assert!(!ran.installed("Fails"), "{}", ran.show());
+        assert!(ran.stdout.contains("test  FAILED"), "{}", ran.show());
+        assert!(ran.stderr.contains("--no-static-install"), "{}", ran.show());
+        assert!(
+            ran.stderr.contains("test failed for Acme-UPT-Fails"),
+            "{}",
+            ran.show()
+        );
+        let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+        assert!(log.contains("t/deep/no.t"), "{log}");
+        assert!(!log.contains("configured by its script"), "{log}");
+    }
+    let ran = mirror.run("fails-n", &["install", "-n", "Acme::UPT::Fails"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+
+    // The script is what would have checked that.
+    let ran = mirror.run("future", &["install", "Acme::UPT::Future"], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    assert!(ran.stderr.contains("needs perl 7.0"), "{}", ran.show());
 }

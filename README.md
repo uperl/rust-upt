@@ -241,7 +241,7 @@ from there.
 Only archives that belong to the mirror are removed: those `upt minicpan`
 downloaded, or found there when an index referred to them. If you use it on a mirror
 made by another tool, that mirror's older releases stay, unless you use
-`--prune-all`. The list is in `.upt-minicpan/` in the mirror; leave that there.
+`--prune-untracked`. The list is in `.upt-minicpan/` in the mirror; leave that there.
 `authors/id` can be a symbolic link, to have the archives elsewhere, but nothing is
 removed through one further down: that is an error, and is tried again next time.
 
@@ -251,16 +251,16 @@ These options are about what is removed. They can be combined:
   has does not refer to. This does not need the network.
 * `--prune-dry-run` lists what would be removed, and does not remove it. The mirror is
   still updated, unless there is `--prune-only` too: then nothing is changed at all.
-* `--prune-all` also removes **everything else** in the mirror's `authors/` and
+* `--prune-untracked` also removes **everything else** in the mirror's `authors/` and
   `modules/`: all files there that are neither the index nor archives it refers to,
   such as `CHECKSUMS`. Files outside of those two are left alone, and symbolic links
   are not followed. It still updates the mirror first, without `--prune-only`. It
   refuses to work if either directory exists but there is no index yet.
 
-To see what `--prune-all` would remove from a mirror:
+To see what `--prune-untracked` would remove from a mirror:
 
 ```
-upt minicpan --prune-only --prune-all --prune-dry-run
+upt minicpan --prune-only --prune-untracked --prune-dry-run
 ```
 
 ### `upt perl <SUBCOMMAND>`

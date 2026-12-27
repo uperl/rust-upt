@@ -131,7 +131,7 @@ const OPTIONS: &[&str] = &[
     "directory",
     "prune-only",
     "prune-dry-run",
-    "prune-all",
+    "prune-untracked",
     "tarball-dir",
     "patchlevel",
 ];

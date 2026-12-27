@@ -480,7 +480,7 @@ fn prune_only_takes_a_mirror() {
     for args in [
         &["--prune-only"][..],
         &["--prune-only", "--prune-dry-run"],
-        &["--prune-only", "--prune-all"],
+        &["--prune-only", "--prune-untracked"],
     ] {
         fixture.minicpan(args).failed("mirror");
         assert_eq!(files(&fixture.mirror), BTreeSet::from(["mine".to_string()]));
@@ -491,7 +491,7 @@ fn prune_only_takes_a_mirror() {
 }
 
 #[test]
-fn prune_all_removes_what_is_not_part_of_the_mirror() {
+fn prune_untracked_removes_what_is_not_part_of_the_mirror() {
     let fixture = unpruned("all");
     let old = "authors/id/A/AC/ACME/Old-1.00.tar.gz";
     for path in ["authors/01mailrc.txt.gz", old, "modules/x/y"] {
@@ -509,7 +509,7 @@ fn prune_all_removes_what_is_not_part_of_the_mirror() {
     let new = "C/CA/CAROL/New-1.00.tar.gz";
     fixture.archive(new);
     fixture.index(&[("One", ONE), ("New", new)]);
-    let ran = fixture.update_with(&["--prune-all", "--prune-dry-run"]);
+    let ran = fixture.update_with(&["--prune-untracked", "--prune-dry-run"]);
     let two = format!("would prune: authors/id/{TWO}");
     let zip = format!("would prune: authors/id/{ZIP}");
     let size = gz(new).len();
@@ -528,7 +528,7 @@ fn prune_all_removes_what_is_not_part_of_the_mirror() {
     expected.insert(format!("authors/id/{new}"));
     assert_eq!(files(&fixture.mirror), expected);
 
-    let ran = fixture.update_with(&["--prune-all"]);
+    let ran = fixture.update_with(&["--prune-untracked"]);
     ran.lines(&[
         "archives: 2 (0 downloaded, 0 B; 2 reused; 2 pruned)",
         "untracked: 3 pruned",
@@ -547,19 +547,19 @@ fn prune_all_removes_what_is_not_part_of_the_mirror() {
     assert!(!fixture.mirror.join("authors/empty").exists());
 
     write(&fixture.mirror.join("modules/06perms.txt"), b"mine");
-    let ran = fixture.minicpan(&["--prune-only", "--prune-all"]);
+    let ran = fixture.minicpan(&["--prune-only", "--prune-untracked"]);
     ran.lines(&["archives: 2 (0 pruned)", "untracked: 1 pruned"]);
     fixture.update().counts(0, 2, 0);
 }
 
 /// Without a list of what `upt` put there, everything the index has is kept.
 #[test]
-fn prune_all_for_a_mirror_from_another_tool() {
+fn prune_untracked_for_a_mirror_from_another_tool() {
     let mut fixture = Fixture::usual("other");
     fixture.mirror = fixture.upstream.clone();
     let ran = fixture.minicpan(&["--prune-only"]);
     ran.lines(&["archives: 3 (0 pruned)"]);
-    let ran = fixture.minicpan(&["--prune-only", "--prune-all"]);
+    let ran = fixture.minicpan(&["--prune-only", "--prune-untracked"]);
     ran.lines(&["archives: 3 (0 pruned)", "untracked: 1 pruned"]);
     fixture.has_archives(&[ONE, TWO, ZIP]);
 }
@@ -570,26 +570,26 @@ fn nothing_is_pruned_if_the_update_fails() {
     let other = fixture.mirror.join("modules/06perms.txt");
     write(&other, b"mine");
     fixture.index(&[("One", ONE), ("Two", TWO_NEW)]);
-    fixture.update_with(&["--prune-all"]).failed(TWO_NEW);
+    fixture.update_with(&["--prune-untracked"]).failed(TWO_NEW);
     fixture.has_archives(&[ONE, TWO, ZIP]);
     assert!(other.exists());
 }
 
 #[test]
-fn prune_all_refuses_to_remove_the_upstream() {
+fn prune_untracked_refuses_to_remove_the_upstream() {
     let mut fixture = Fixture::usual("inside");
     fixture.update().counts(3, 0, 0);
     let inside = fixture.mirror.join("modules/upstream");
     std::fs::rename(&fixture.upstream, &inside).unwrap();
     fixture.upstream = inside;
-    let ran = fixture.update_with(&["--prune-all"]);
+    let ran = fixture.update_with(&["--prune-untracked"]);
     ran.failed("the upstream is in the mirror's `modules`");
     assert!(fixture.upstream.join(INDEX).exists());
 }
 
 #[cfg(unix)]
 #[test]
-fn prune_all_does_not_follow_symbolic_links() {
+fn prune_untracked_does_not_follow_symbolic_links() {
     let fixture = Fixture::usual("links");
     // One that is needed, and one that is not.
     let archives = fixture.tmp.0.join("elsewhere");
@@ -603,7 +603,7 @@ fn prune_all_does_not_follow_symbolic_links() {
     link(&archives, "authors/id");
     fixture.update().counts(3, 0, 0);
     link(&other, "modules/other");
-    let ran = fixture.update_with(&["--prune-all"]);
+    let ran = fixture.update_with(&["--prune-untracked"]);
     ran.lines(&[
         "archives: 3 (0 downloaded, 0 B; 3 reused; 0 pruned)",
         "untracked: 1 pruned",
@@ -632,7 +632,7 @@ fn pruning_does_not_follow_a_link_in_place_of_a_directory() {
         &["--mirror-base-url", &file_url(&fixture.upstream)][..],
         &["--prune-only"],
         &["--prune-only", "--prune-dry-run"],
-        &["--prune-only", "--prune-all"],
+        &["--prune-only", "--prune-untracked"],
     ] {
         let ran = fixture.minicpan(args);
         ran.failed("1 obsolete files could not be removed");

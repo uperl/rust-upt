@@ -17,9 +17,9 @@
 //!
 //! `.upt-minicpan/` in the mirror is where files are until they are complete, and
 //! has the list of archives that belong to the mirror ([`State`]). Nothing else is
-//! ever removed, unless `--prune-all` asks for that. An archive is added to the list before it is downloaded and
-//! leaves it after it is removed, so that one is not forgotten if a run does not
-//! get to its end.
+//! ever removed, unless `--prune-untracked` asks for that. An archive is added to the
+//! list before it is downloaded and leaves it after it is removed, so that one is not
+//! forgotten if a run does not get to its end.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -47,8 +47,8 @@ const INDEX: &str = "modules/02packages.details.txt.gz";
 /// Where the archives are, relative to a mirror's base.
 const ARCHIVES: &str = "authors/id";
 
-/// The directories, in a mirror's base, that `--prune-all` is about.
-const PRUNE_ALL: [&str; 2] = ["authors", "modules"];
+/// The directories, in a mirror's base, that `--prune-untracked` is about.
+const PRUNE_UNTRACKED: [&str; 2] = ["authors", "modules"];
 
 /// Where `upt` keeps what is not part of the mirror proper.
 const STATE_DIR: &str = ".upt-minicpan";
@@ -115,8 +115,8 @@ struct Pruning {
     /// Also remove everything else in the mirror's `authors` and `modules`
     /// directories that is not part of the mirror, whatever it is and wherever it
     /// came from. The mirror is still updated, without --prune-only.
-    #[arg(long = "prune-all")]
-    all: bool,
+    #[arg(long = "prune-untracked")]
+    untracked: bool,
 }
 
 /// Run `upt minicpan`. `args` excludes the program name.
@@ -138,8 +138,8 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
         .context("could not determine the home directory; use --directory")?;
     let directory = std::path::absolute(&directory)
         .with_context(|| format!("invalid directory {}", directory.display()))?;
-    if cli.pruning.all {
-        check_prune_all(&directory)?;
+    if cli.pruning.untracked {
+        check_prune_untracked(&directory)?;
     }
     if cli.pruning.only {
         println!("mirror: {}", directory.display());
@@ -153,13 +153,13 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
         &directory,
         default.as_deref(),
     )?;
-    if cli.pruning.all
+    if cli.pruning.untracked
         && let Some(path) = file_url_path(&upstream)?
-        && let Some(dir) = PRUNE_ALL
+        && let Some(dir) = PRUNE_UNTRACKED
             .iter()
             .find(|dir| resolve(&path).starts_with(resolve(&directory.join(dir))))
     {
-        bail!("the upstream is in the mirror's `{dir}`, so --prune-all would remove it");
+        bail!("the upstream is in the mirror's `{dir}`, so --prune-untracked would remove it");
     }
     if replaced {
         eprintln!(
@@ -218,17 +218,17 @@ fn choose_upstream(
     Ok((url.trim_end_matches('/').to_string(), replaced))
 }
 
-/// Fail if `directory` has something for `--prune-all` to remove but no mirror yet,
+/// Fail if `directory` has something for `--prune-untracked` to remove but no mirror yet,
 /// as that is then unlikely to be meant.
-fn check_prune_all(directory: &Path) -> Result<()> {
+fn check_prune_untracked(directory: &Path) -> Result<()> {
     if directory.join(INDEX).exists() {
         return Ok(());
     }
-    for dir in PRUNE_ALL {
+    for dir in PRUNE_UNTRACKED {
         if fs::symlink_metadata(directory.join(dir)).is_ok() {
             bail!(
-                "{} is not a complete mirror yet, but has `{dir}`, where --prune-all would \
-                 remove files; update it without --prune-all first",
+                "{} is not a complete mirror yet, but has `{dir}`, where --prune-untracked would \
+                 remove files; update it without --prune-untracked first",
                 directory.display()
             );
         }
@@ -676,7 +676,7 @@ impl Pruned {
 
     /// Report the rest, and fail if something could not be removed.
     fn finish(&self, pruning: Pruning) -> Result<()> {
-        if pruning.all {
+        if pruning.untracked {
             println!("untracked: {} {}", self.untracked, pruning.done());
         }
         if let Some((path, err)) = self.failed.first() {
@@ -698,7 +698,7 @@ impl Pruning {
 
 /// Remove the archives of the mirror in `directory` that are not `wanted`, and the
 /// directories that leaves empty. One that cannot be removed stays in the `state`,
-/// for the next run. With `--prune-all`, go on with what is not the mirror's.
+/// for the next run. With `--prune-untracked`, go on with what is not the mirror's.
 fn prune(
     directory: &Path,
     wanted: &BTreeSet<String>,
@@ -739,7 +739,7 @@ fn prune(
         }
         false
     });
-    if pruning.all {
+    if pruning.untracked {
         // What is still in the state and not wanted was dealt with above.
         let mut keep: HashSet<PathBuf> = wanted
             .iter()
@@ -758,7 +758,7 @@ fn prune(
             parents,
             dry_run: pruning.dry_run,
         };
-        for dir in PRUNE_ALL {
+        for dir in PRUNE_UNTRACKED {
             // Not a symbolic link, as anywhere below.
             if fs::symlink_metadata(directory.join(dir)).is_ok_and(|meta| meta.is_dir()) {
                 sweep.run(Path::new(dir), &mut pruned);
@@ -993,10 +993,10 @@ mod tests {
     }
 
     #[test]
-    fn prune_all_refuses_what_is_no_mirror() {
+    fn prune_untracked_refuses_what_is_no_mirror() {
         let tmp = TempDir::new("guard");
         let mirror = tmp.0.join("mirror");
-        let check = || check_prune_all(&mirror);
+        let check = || check_prune_untracked(&mirror);
         check().unwrap();
         fs::create_dir_all(&mirror).unwrap();
         fs::write(mirror.join("thesis.txt"), "").unwrap();

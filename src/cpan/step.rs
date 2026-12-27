@@ -31,9 +31,9 @@ pub(super) struct Logs {
     /// The distribution's own, where its build has no reason to touch it.
     own: PathBuf,
     /// A copy of that in the build directory, which the build can overwrite,
-    /// remove or replace.
-    copy: PathBuf,
-    /// Whether that could be written, the last time.
+    /// remove or replace. There is none in a directory that is the user's.
+    copy: Option<PathBuf>,
+    /// Whether there is one, and it could be written the last time.
     copied: Cell<bool>,
     /// The one for the whole run.
     run: PathBuf,
@@ -41,13 +41,14 @@ pub(super) struct Logs {
 }
 
 impl Logs {
-    /// Start the logs of the distribution `label`, built in `run_dir/name`, next
-    /// to the one for the `run`.
+    /// Start the logs of the distribution `label` in `run_dir`, next to the one for
+    /// the `run`, with a copy in `copy_dir` if that is given.
     pub fn create(
         label: &str,
         name: &str,
         run_dir: &Path,
         run: &Path,
+        copy_dir: Option<&Path>,
         verbose: bool,
     ) -> Result<Self> {
         let own = run_dir.join(format!("{name}.install.log"));
@@ -56,8 +57,8 @@ impl Logs {
             label: label.to_string(),
             name: name.to_string(),
             own,
-            copy: run_dir.join(name).join("install.log"),
-            copied: Cell::new(true),
+            copy: copy_dir.map(|dir| dir.join("install.log")),
+            copied: Cell::new(copy_dir.is_some()),
             run: run.to_path_buf(),
             verbose,
         };
@@ -67,10 +68,9 @@ impl Logs {
 
     /// The distribution's log: the one in its build directory, if there is one.
     pub fn path(&self) -> &Path {
-        if self.copied.get() {
-            &self.copy
-        } else {
-            &self.own
+        match &self.copy {
+            Some(copy) if self.copied.get() => copy,
+            _ => &self.own,
         }
     }
 
@@ -101,32 +101,33 @@ impl Logs {
     /// Put a complete copy in the build directory, and open it to add to it.
     /// Failing to is no reason to stop, since the log itself is elsewhere.
     fn publish(&self) -> Option<File> {
-        let copy = self.try_publish();
+        let path = self.copy.as_deref()?;
+        let copy = self.try_publish(path);
         // Not again after every step.
         if self.copied.replace(copy.is_ok())
             && let Err(err) = &copy
         {
             eprintln!(
                 "warning: could not write {}: {err}; see {}",
-                self.copy.display(),
+                path.display(),
                 self.own.display()
             );
         }
         copy.ok()
     }
 
-    fn try_publish(&self) -> io::Result<File> {
+    fn try_publish(&self, path: &Path) -> io::Result<File> {
         let log = fs::read(&self.own)?;
         // Always a new file, even if what is there is complete: it can be a link,
         // symbolic or hard, and adding to that would change some other file.
-        match fs::symlink_metadata(&self.copy) {
+        match fs::symlink_metadata(path) {
             // What is in there is not for us to delete.
             Ok(meta) if meta.is_dir() => return Err(ErrorKind::IsADirectory.into()),
-            Ok(_) => fs::remove_file(&self.copy)?,
+            Ok(_) => fs::remove_file(path)?,
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        let mut copy = File::create_new(&self.copy)?;
+        let mut copy = File::create_new(path)?;
         copy.write_all(&log)?;
         Ok(copy)
     }
@@ -287,9 +288,21 @@ mod tests {
         let dir = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Acme-1.0")).unwrap();
-        let logs = Logs::create("Acme-1.0", "Acme-1.0", &dir, &dir.join("run.log"), true).unwrap();
+        let logs = Logs::create(
+            "Acme-1.0",
+            "Acme-1.0",
+            &dir,
+            &dir.join("run.log"),
+            Some(&dir.join("Acme-1.0")),
+            true,
+        )
+        .unwrap();
         let mut tee = Tee::new([&logs.own, &logs.run], logs.publish(), true).unwrap();
-        let paths = vec![logs.own.clone(), logs.copy.clone(), logs.run.clone()];
+        let paths = vec![
+            logs.own.clone(),
+            logs.copy.clone().unwrap(),
+            logs.run.clone(),
+        ];
         tee.console = Some(Box::new(AfterLogs(paths, Vec::new())));
         tee.write(b"one\n");
         tee.write(b"two\n");
@@ -306,7 +319,15 @@ mod tests {
         let copy = dir.join("Acme-1.0/install.log");
         fs::create_dir_all(&copy).unwrap();
         fs::write(copy.join("file"), "precious").unwrap();
-        let logs = Logs::create("Acme-1.0", "Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
+        let logs = Logs::create(
+            "Acme-1.0",
+            "Acme-1.0",
+            &dir,
+            &dir.join("run.log"),
+            Some(&dir.join("Acme-1.0")),
+            false,
+        )
+        .unwrap();
         for _ in 0..2 {
             let copy = logs.publish();
             assert!(copy.is_none());
@@ -340,7 +361,15 @@ mod tests {
         // From the archive, empty like a new log.
         fs::write(&twin, "").unwrap();
         fs::hard_link(&twin, &copy).unwrap();
-        let logs = Logs::create("Acme-1.0", "Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
+        let logs = Logs::create(
+            "Acme-1.0",
+            "Acme-1.0",
+            &dir,
+            &dir.join("run.log"),
+            Some(&dir.join("Acme-1.0")),
+            false,
+        )
+        .unwrap();
         let mut expected = String::new();
         for step in ["one\n", "two\n"] {
             let before = expected.clone();
@@ -374,7 +403,15 @@ mod tests {
         fs::write(&other, "precious").unwrap();
         // As if from the archive.
         std::os::unix::fs::symlink(&other, &copy).unwrap();
-        let logs = Logs::create("Acme-1.0", "Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
+        let logs = Logs::create(
+            "Acme-1.0",
+            "Acme-1.0",
+            &dir,
+            &dir.join("run.log"),
+            Some(&dir.join("Acme-1.0")),
+            false,
+        )
+        .unwrap();
         assert_eq!(logs.path(), copy);
 
         let mut expected = String::new();

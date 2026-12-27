@@ -126,6 +126,23 @@ distribution. Some names, such as `Moo`, are both: `--dist` takes every `SPEC`
 for a distribution, and `--module` for a module. Neither tries the other when
 there is none by that name. Prerequisites are always looked up as modules.
 
+A `SPEC` can also be a local directory with an unpacked distribution or your own
+working copy of one, such as `.`, `./Foo-Bar` or `/home/me/src/Foo-Bar`. It is taken
+for a directory if it has a `/` in it (or a `\` on Windows), or is `.` or `..`, and for
+a name otherwise: for a directory `Foo-Bar`, use `./Foo-Bar`. If there is no such
+directory, that is an error, and CPAN is not asked. Both kinds can be given together,
+and are handled in the order they are in.
+
+* It is configured, built, tested and installed right there, so expect files such as
+  `Makefile`, `blib/` and `MYMETA.json`. `upt` itself does not write there; logs are
+  only in the run directory. It needs a `META.json` or `META.yml`, as well as a
+  `Makefile.PL` or `Build.PL`.
+* It is never skipped, even if its version is installed: it can have changes that are
+  not released.
+* Its prerequisites come from CPAN, as always, unless they are installed already. If
+  they all are, nothing is fetched, not even the index of a mirror. If one of them is
+  in a local directory too, put that first.
+
 A `SPEC` that is already current is reported as skipped, and nothing is built:
 
 * A module is current when the installed one has the version that it has in the
@@ -142,13 +159,14 @@ still left alone.
 
 Resolution follows `cpan.source`. With `metacpan` (the default) each SPEC goes
 through the MetaCPAN `download_url` API. With `mirror`, the mirror's own index
-(`<mirror-base-url>/modules/02packages.details.txt.gz`) is fetched once and
-every SPEC — prerequisites included — is looked up there; tarballs come from
-`<mirror-base-url>/authors/id/...` and MetaCPAN is never contacted (the index
-has no checksums, so downloads are unverified in this mode). `mirror-base-url`
-may be `http(s)://`, a `file:///absolute/path` for a mirror on local disk, or
-`ftp://` (anonymous unless the URL carries credentials; `ftps` is not
-supported). A redirect from `https://` to `http://` is refused.
+(`<mirror-base-url>/modules/02packages.details.txt.gz`) is fetched once, when
+something has to be looked up, and every SPEC — prerequisites included — is
+looked up there; tarballs come from `<mirror-base-url>/authors/id/...` and
+MetaCPAN is never contacted (the index has no checksums, so downloads are
+unverified in this mode). `mirror-base-url` may be `http(s)://`, a
+`file:///absolute/path` for a mirror on local disk, or `ftp://` (anonymous
+unless the URL carries credentials; `ftps` is not supported). A redirect from
+`https://` to `http://` is refused.
 
 The `[cpan]` config section supplies the defaults; `--source <metacpan|mirror>`,
 `--metacpan-base-url <url>` and `--mirror-base-url <url>` override
@@ -182,8 +200,8 @@ Test distributions from CPAN without installing them. This does what
 step of each `SPEC`. What it needs, for its tests too, is installed. If its tests
 fail, so does the command.
 
-A `SPEC` is always built and tested, even if it is already installed. The options
-are those of `install`, except that:
+A `SPEC` is always built and tested, even if it is already installed. It can be a
+local directory, as with `install`: `upt cpan test .`. The options are those of `install`, except that:
 
 * there is no `--reinstall`;
 * `--no-test` (`-n`) is only for prerequisites, which are then installed untested
@@ -209,7 +227,8 @@ fails.
 A `SPEC` is configured, once its `configure`-phase prerequisites are installed, only
 if that could change its other prerequisites. If its metadata says that they are
 static (`dynamic_config` is false), they are taken from there, and `configure` is
-reported as skipped.
+reported as skipped. A `SPEC` that is a local directory, as with `install`, is always
+configured, since its metadata can be out of date: `upt cpan installdeps .`.
 
 This is done even if the `SPEC` is already installed. Prerequisites that are already
 satisfied are left alone. The options are those of `install`, except that there is no

@@ -39,6 +39,10 @@
 //!   for `--reinstall`, and `--no-test` leaves out the SPEC's own `test`-phase
 //!   prerequisites too. If one SPEC needs another, that is installed for it.
 //!
+//! For these three, a SPEC can also be the path of a directory with an unpacked
+//! distribution: see [`Target`]. That is built in place, whether or not its version
+//! is installed already, and its prerequisites come from CPAN as always.
+//!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
 //!   local file, using credentials from `~/.pause` — none of its extra
@@ -96,7 +100,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -274,7 +278,9 @@ struct BuildArgs {
     #[command(flatten)]
     common: CommonArgs,
 
-    /// The modules or distributions this is about (e.g. `JSON::PP`, `JSON-PP`).
+    /// The modules or distributions this is about (e.g. `JSON::PP`, `JSON-PP`), or
+    /// directories with an unpacked distribution. Those have to have a `/` in them,
+    /// or be `.` or `..` (e.g. `./JSON-PP`).
     #[arg(value_name = "SPEC", required = true)]
     packages: Vec<String>,
 
@@ -322,12 +328,12 @@ struct BuildArgs {
     pure_perl: bool,
 
     /// Take each SPEC for a module, and fail if there is none by that name,
-    /// rather than try it as a distribution.
+    /// rather than try it as a distribution. This is not about directories.
     #[arg(long, conflicts_with = "dist")]
     module: bool,
 
     /// Take each SPEC for a distribution, even if there is a module by that
-    /// name.
+    /// name. This is not about directories.
     #[arg(long)]
     dist: bool,
 }
@@ -366,6 +372,12 @@ struct UploadArgs {
 /// run directory, then walk each SPEC through the build pipeline on a Tokio runtime.
 fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result<i32> {
     let resolved = args.common.resolve(cx);
+    // Before anything is done for one of them.
+    let targets: Vec<Target> = args
+        .packages
+        .iter()
+        .map(|spec| Target::new(spec))
+        .collect::<Result<_>>()?;
 
     let (_name, perl_config) = crate::perl::resolve_perl(cx, args.perl.as_deref())?;
     let perl = crate::perl::build_wrapper(perl_config)?;
@@ -405,17 +417,6 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
         }
         let client = client.build().context("building the MetaCPAN client")?;
 
-        // In mirror mode, pull the mirror's package index once and resolve
-        // everything against it.
-        let packages = match resolved.source {
-            CpanSource::Metacpan => None,
-            CpanSource::Mirror => Some(
-                load_mirror_index(&client, &resolved.mirror_base_url)
-                    .await
-                    .context("loading the mirror package index")?,
-            ),
-        };
-
         let installer = Installer {
             log_path,
             run_dir,
@@ -432,13 +433,17 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             reinstall,
             kind: args.kind(),
             mirror_base_url: resolved.mirror_base_url,
-            packages,
+            source: resolved.source,
+            packages: OnceLock::new(),
             started: Mutex::new(HashSet::new()),
             target: Mutex::new(None),
         };
 
-        for spec in &args.packages {
-            installer.build_spec(&client, spec.clone()).await?;
+        for target in targets {
+            match target {
+                Target::Name(spec) => installer.build_spec(&client, spec).await?,
+                Target::Directory(dir) => installer.build_directory(&client, &dir).await?,
+            }
         }
         println!("logs: {}", installer.log_path.display());
         anyhow::Ok(())
@@ -892,10 +897,12 @@ struct Installer {
     /// module or else a distribution.
     kind: Option<Kind>,
     mirror_base_url: String,
-    /// The mirror's `02packages.details.txt` index, loaded once when
-    /// `source = "mirror"`; `None` in MetaCPAN mode, which is how to tell.
-    packages: Option<PackageDetails>,
-    /// Each distribution and what it was built for. One that was tested still has
+    /// Where to look up names.
+    source: CpanSource,
+    /// The mirror's `02packages.details.txt` index, once something was looked up in
+    /// it: see [`Installer::index`].
+    packages: OnceLock<PackageDetails>,
+    /// Each distribution, or local directory, and what it was built for. One that was tested still has
     /// to be installed if something needs it, and the other way around.
     started: Mutex<HashSet<(String, Goal)>>,
     /// The distribution that is being handled right now, and is not to be installed.
@@ -910,6 +917,33 @@ enum Goal {
     Test,
     /// To install its prerequisites. It is not built at all.
     InstallDeps,
+}
+
+/// What a SPEC is.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    /// The name of a module or distribution on CPAN.
+    Name(String),
+    /// A local directory, as an absolute path.
+    Directory(PathBuf),
+}
+
+impl Target {
+    /// Tell which it is from how it is written, and not from what there is: only a
+    /// path has a directory separator, or is `.` or `..`. No name does, and a
+    /// directory never gets in the way of a name.
+    fn new(spec: &str) -> Result<Self> {
+        if !matches!(spec, "." | "..") && !spec.contains(std::path::is_separator) {
+            return Ok(Target::Name(spec.to_string()));
+        }
+        match fs::metadata(spec) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => bail!("{spec} is not a directory"),
+            Err(err) => return Err(err).with_context(|| format!("local directory {spec}")),
+        }
+        let dir = std::path::absolute(spec).with_context(|| format!("local directory {spec}"))?;
+        Ok(Target::Directory(dir))
+    }
 }
 
 /// What a SPEC turned out to be the name of. `Moo` could be either.
@@ -942,7 +976,13 @@ impl Installer {
         spec: String,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         Box::pin(async move {
-            let (resolved, kind) = self.resolve_spec(client, &spec).await?;
+            let (resolved, kind) = self.resolve_spec(client, &spec).await.map_err(|err| {
+                if Path::new(&spec).is_dir() {
+                    err.context(format!("for the directory, use `./{spec}`"))
+                } else {
+                    err
+                }
+            })?;
             // What this run has itself installed was reported already.
             if self.goal == Goal::Install
                 && !self.reinstall
@@ -964,6 +1004,39 @@ impl Installer {
         })
     }
 
+    /// Handle the unpacked distribution in a local directory. That is always done,
+    /// since a release of the same version need not be the same.
+    async fn build_directory(&self, client: &Client, dir: &Path) -> Result<()> {
+        // Not the name, so as not to be taken for the release from CPAN.
+        let key = fs::canonicalize(dir)
+            .with_context(|| format!("local directory {}", dir.display()))?
+            .display()
+            .to_string();
+        if !self.mark_started(&key, self.goal) {
+            return Ok(());
+        }
+        let dist = self.open_distribution(dir)?;
+        let meta = &dist.distribution_meta;
+        let release = Resolved {
+            distribution: file_name_part(&meta.name.replace("::", "-")),
+            version: file_name_part(&meta.version),
+            url: String::new(),
+            checksum: None,
+            archive_name: String::new(),
+        };
+        let label = format!("{}-{}", release.distribution, release.version);
+        println!("{label}  local  {}", dir.display());
+        // Only for the logs and such: nothing by that name is made for a build.
+        let name = free_name(&self.run_dir, &label);
+        // Nor is it to be replaced with the one from CPAN while it is built.
+        *self.target.lock().unwrap() = Some(release.distribution.clone());
+        let result = self
+            .run_steps(client, &release, &name, dist, self.goal, true)
+            .await;
+        *self.target.lock().unwrap() = None;
+        result
+    }
+
     /// Why `spec`, which resolved to `release`, need not be installed, if so.
     async fn current(
         &self,
@@ -983,6 +1056,22 @@ impl Installer {
         }
     }
 
+    /// The mirror's package index, or `None` when not using a mirror. It is loaded the
+    /// first time that something has to be looked up, and then kept: a local
+    /// directory may need nothing from the mirror.
+    async fn index(&self, client: &Client) -> Result<Option<&PackageDetails>> {
+        if self.source != CpanSource::Mirror {
+            return Ok(None);
+        }
+        if let Some(index) = self.packages.get() {
+            return Ok(Some(index));
+        }
+        let index = load_mirror_index(client, &self.mirror_base_url)
+            .await
+            .context("loading the mirror package index")?;
+        Ok(Some(self.packages.get_or_init(|| index)))
+    }
+
     /// The version that `module` itself has in `release`, or `None` if the source
     /// does not tell.
     async fn module_version(
@@ -991,7 +1080,7 @@ impl Installer {
         module: &str,
         release: &Resolved,
     ) -> Option<String> {
-        if let Some(index) = &self.packages {
+        if let Some(index) = self.index(client).await.ok()? {
             return index.get(module)?.version().map(str::to_string);
         }
         // The version from `download_url` is that of the release.
@@ -1008,8 +1097,8 @@ impl Installer {
 
     /// Install the distribution that provides `dep.module`, unless it is already
     /// satisfied on the build interpreter's search path or has already been
-    /// installed in this run. A distribution to test, or to install only the
-    /// prerequisites of, is not installed for its own sake, or that of its prerequisites: like in any other cycle, the
+    /// installed in this run. A distribution to test, to install only the
+    /// prerequisites of, or to install from a local directory, is not installed for its own sake, or that of its prerequisites: like in any other cycle, the
     /// build goes on without, and fails if it cannot do that.
     fn install_dep<'a>(
         &'a self,
@@ -1027,7 +1116,8 @@ impl Installer {
             if self.target.lock().unwrap().as_ref() == Some(&resolved.distribution) {
                 let why = match self.goal {
                     Goal::InstallDeps => "is only to have its prerequisites installed",
-                    _ => "is being tested",
+                    Goal::Test => "is being tested",
+                    Goal::Install => "is being installed from a local directory",
                 };
                 eprintln!(
                     "warning: {} is not installed, because {}-{} {why}",
@@ -1039,15 +1129,12 @@ impl Installer {
         })
     }
 
-    /// Download, unpack, and run the pipeline for an already-resolved release, as
-    /// far as the `goal` needs.
+    /// Download, unpack, and run the pipeline for an already-resolved release.
     async fn build_resolved(&self, client: &Client, resolved: Resolved, goal: Goal) -> Result<()> {
         let label = format!("{}-{}", resolved.distribution, resolved.version);
         if !self.mark_started(&resolved.distribution, goal) {
             return Ok(());
         }
-        // `--no-test` is not about what is there to be tested.
-        let no_test = self.no_test && goal != Goal::Test;
 
         let bytes = fetch(client.http(), &resolved.url)
             .await
@@ -1070,13 +1157,39 @@ impl Installer {
         let _ = fs::remove_dir(&unpacking);
         println!("{label}  fetch  ok");
 
-        let logs = step::Logs::create(&label, &name, &self.run_dir, &self.log_path, self.verbose)?;
-        let mut dist = self.open_distribution(&target)?;
+        let dist = self.open_distribution(&target)?;
+        self.run_steps(client, &resolved, &name, dist, goal, false)
+            .await
+    }
+
+    /// Run the pipeline for a `release` that is unpacked, as far as the `goal` needs.
+    /// Its files in the run directory are called `name`. A `local` one is in a
+    /// directory of the user's, where nothing but its own build writes.
+    async fn run_steps(
+        &self,
+        client: &Client,
+        release: &Resolved,
+        name: &str,
+        mut dist: Distribution,
+        goal: Goal,
+        local: bool,
+    ) -> Result<()> {
+        let label = format!("{}-{}", release.distribution, release.version);
+        // `--no-test` is not about what is there to be tested.
+        let no_test = self.no_test && goal != Goal::Test;
+        let logs = step::Logs::create(
+            &label,
+            name,
+            &self.run_dir,
+            &self.log_path,
+            (!local).then_some(dist.root.as_path()),
+            self.verbose,
+        )?;
 
         // --- pre-configure: compute configure prerequisites, install missing.
         let pre = dist.execute_pre_configure();
         self.write_step_json(
-            &name,
+            name,
             "pre-configure",
             envelope(
                 Some(crate::dist::pre_configure_prereqs_json(&pre)),
@@ -1093,8 +1206,10 @@ impl Installer {
 
         // --- configure.
         // That is all for the sake of the prerequisites if there is nothing to build,
-        // so it is not done if the metadata has them and says they do not change.
-        let is_static = goal == Goal::InstallDeps && !dist.distribution_meta.dynamic_config;
+        // so it is not done if the metadata has them and says they do not change. In a
+        // local directory, that can be older than the rest.
+        let is_static =
+            goal == Goal::InstallDeps && !local && !dist.distribution_meta.dynamic_config;
         let tree = if is_static {
             Dependencies::from_meta(&dist.distribution_meta)
         } else {
@@ -1150,7 +1265,7 @@ impl Installer {
 
         // The release is installed either way; without the record, the next run
         // just installs it again.
-        if let Err(err) = installed::record(&self.perl, &resolved, &target) {
+        if let Err(err) = installed::record(&self.perl, release, &dist.root, local) {
             eprintln!("warning: could not record that {label} is installed: {err:#}");
         }
 
@@ -1266,7 +1381,7 @@ impl Installer {
     /// Resolve a top-level SPEC: a module name or, when there is no such module, a
     /// distribution name, unless `--module` or `--dist` tells which.
     async fn resolve_spec(&self, client: &Client, spec: &str) -> Result<(Resolved, Kind)> {
-        if let Some(index) = &self.packages {
+        if let Some(index) = self.index(client).await? {
             return resolve_index_entry(index, &self.mirror_base_url, spec, self.kind);
         }
         if self.kind != Some(Kind::Distribution) {
@@ -1297,7 +1412,7 @@ impl Installer {
 
     /// Resolve a module name to its providing release.
     async fn resolve_module(&self, client: &Client, module: &str) -> Result<Resolved> {
-        match &self.packages {
+        match self.index(client).await? {
             Some(index) => resolve_index_module(index, &self.mirror_base_url, module),
             None => {
                 let d = client
@@ -1462,6 +1577,15 @@ fn free_name(run_dir: &Path, label: &str) -> String {
         name = format!("{label}.attempt-{attempt}");
     }
     name
+}
+
+/// `name` as it can be part of a file name, whatever a local distribution says it is
+/// called.
+fn file_name_part(name: &str) -> String {
+    let ok = |c: char| c.is_ascii_alphanumeric() || "._+-".contains(c);
+    let name = name.replace(|c| !ok(c), "-");
+    let name = name.trim_start_matches('.');
+    if name.is_empty() { "unknown" } else { name }.to_string()
 }
 
 /// Point `base/latest` at `run_dir` (by its final component, so the link stays
@@ -2268,6 +2392,69 @@ mod tests {
         assert_eq!(ftp.path, "/CPAN/authors/id/A/a+b");
     }
 
+    #[tokio::test]
+    async fn the_mirror_index_is_loaded_once_and_only_when_needed() {
+        let dir = std::env::temp_dir().join(format!("upt-lazy-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("modules")).unwrap();
+        let file = dir.join("modules/02packages.details.txt.gz");
+        let client = Client::builder().build().unwrap();
+
+        // There is no need for one, whatever the mirror is.
+        assert!(resolver(None, None).index(&client).await.unwrap().is_none());
+
+        let installer = Installer {
+            source: CpanSource::Mirror,
+            mirror_base_url: Url::from_directory_path(&dir).unwrap().to_string(),
+            ..resolver(None, None)
+        };
+        let err = installer.resolve_module(&client, "Moo").await.unwrap_err();
+        assert!(format!("{err:#}").contains("loading the mirror package index"));
+
+        // Failing to is not remembered, unlike the index.
+        let mut packages = PackageDetails::new();
+        let path = "H/HA/HAARG/Moo-2.0.tar.gz".to_string();
+        let entry = cpan_packagedetails::Entry::new("Moo", Some("2.0".to_string()), path);
+        packages.add_entry(entry).unwrap();
+        fs::write(&file, packages.to_gz_bytes().unwrap()).unwrap();
+        installer.resolve_module(&client, "Moo").await.unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        installer.resolve_module(&client, "Moo").await.unwrap();
+    }
+
+    #[test]
+    fn a_target_is_a_directory_if_it_is_written_as_one() {
+        let cwd = std::env::current_dir().unwrap();
+        let directory = |dir: PathBuf| Target::Directory(dir);
+        assert_eq!(Target::new(".").unwrap(), directory(cwd.clone()));
+        assert_eq!(Target::new("./src").unwrap(), directory(cwd.join("src")));
+        assert_eq!(
+            Target::new("src/cpan").unwrap(),
+            directory(cwd.join("src/cpan"))
+        );
+        let absolute = cwd.join("src").display().to_string();
+        assert_eq!(Target::new(&absolute).unwrap(), directory(cwd.join("src")));
+        assert!(matches!(Target::new("..").unwrap(), Target::Directory(_)));
+
+        // `src` is there, but could be a name, and `B:` could be a drive.
+        for name in ["src", "JSON::PP", "B::Keywords", "libwww-perl", "Foo-1.0"] {
+            assert_eq!(Target::new(name).unwrap(), Target::Name(name.to_string()));
+        }
+        for bad in ["./no-such-dir", "no/such", "/no/such/dir", "./Cargo.toml"] {
+            let err = format!("{:#}", Target::new(bad).unwrap_err());
+            assert!(err.contains(bad) && err.contains("directory"), "{err}");
+        }
+    }
+
+    #[test]
+    fn local_names_are_safe_in_file_names() {
+        assert_eq!(file_name_part("Foo-Bar_x+y"), "Foo-Bar_x+y");
+        assert_eq!(file_name_part("1.00_01"), "1.00_01");
+        assert_eq!(file_name_part("../../etc/x y"), "-..-etc-x-y");
+        assert_eq!(file_name_part(".."), "unknown");
+        assert_eq!(file_name_part(""), "unknown");
+    }
+
     #[test]
     fn split_release_name_splits_on_the_version() {
         assert_eq!(
@@ -2418,7 +2605,11 @@ mod tests {
             reinstall: false,
             kind,
             mirror_base_url: "https://m/".to_string(),
-            packages,
+            source: match packages {
+                Some(_) => CpanSource::Mirror,
+                None => CpanSource::Metacpan,
+            },
+            packages: packages.map(OnceLock::from).unwrap_or_default(),
             started: Mutex::new(HashSet::new()),
             target: Mutex::new(None),
         }

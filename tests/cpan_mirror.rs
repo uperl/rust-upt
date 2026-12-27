@@ -1221,6 +1221,11 @@ impl TestMirror {
     /// Run `upt cpan` with `args`, the first of which is the subcommand. Runs with
     /// the same `tag` have the same install base.
     fn run(&self, tag: &str, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        self.run_in(self.tmp.path(), tag, args, env)
+    }
+
+    /// The same, in the directory `cwd`.
+    fn run_in(&self, cwd: &Path, tag: &str, args: &[&str], env: &[(&str, &str)]) -> Ran {
         let (template, install_base, _) =
             build_cmd(self.tmp.path(), tag, &self.base, false, "mirror");
         let mut cmd = Command::new(template.get_program());
@@ -1240,6 +1245,7 @@ impl TestMirror {
             };
         }
         let out = cmd
+            .current_dir(cwd)
             .envs(env.iter().copied())
             .output()
             .expect("run upt cpan");
@@ -1665,5 +1671,239 @@ fn installdeps_only_installs_a_target_for_another() {
              prerequisites installed"
         );
         assert!(ran.stderr.contains(&warning), "{}", ran.show());
+    }
+}
+
+/// Put the source of `dist` in `parent`, and return its directory.
+fn local_dist(parent: &Path, dist: &MockDist) -> PathBuf {
+    dist.write_tree(parent);
+    parent.join(dist.dir_name())
+}
+
+/// One that only exists locally, and whose metadata is out of date: it does not have
+/// the prerequisites, and says that there are no others.
+fn here_dist() -> MockDist {
+    MockDist::new(
+        "Acme-UPT-Here",
+        "  PREREQ_PM => { 'Acme::UPT::Runtime' => 0 },\n  \
+         TEST_REQUIRES => { 'Acme::UPT::Test' => 0 },",
+        ONLY_EUMM,
+        &[(
+            "here.t",
+            "use Test::More tests => 1; use_ok('Acme::UPT::Test');\n",
+        )],
+    )
+}
+
+#[test]
+fn local_directories_go_through_the_steps_of_each_command() {
+    let Some(mirror) = TestMirror::new("local", &mock_dists()) else {
+        return;
+    };
+    let built = ["pre-configure", "configure", "build", "test", "install"];
+    for (command, steps) in [
+        ("installdeps", &built[..2]),
+        ("test", &built[..4]),
+        ("install", &built[..]),
+    ] {
+        let parent = mirror.tmp.path().join(format!("my dists {command}"));
+        let dir = local_dist(&parent, &here_dist());
+        // Something of the user's that `upt` writes elsewhere.
+        std::fs::write(dir.join("install.log"), "mine").unwrap();
+        let ran = mirror.run_in(&dir, command, &[command, "."], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.steps("Here"), steps, "{}", ran.show());
+        let line = format!("Acme-UPT-Here-1.00  local  {}", dir.display());
+        assert!(ran.stdout.contains(&line), "{}", ran.show());
+        assert!(ran.installed("Runtime") && ran.installed("Test"));
+        assert_eq!(ran.installed("Here"), command == "install");
+
+        assert_eq!(std::fs::read(dir.join("install.log")).unwrap(), b"mine");
+        assert!(dir.join("lib/Acme/UPT/Here.pm").is_file());
+        assert!(dir.join("Makefile").is_file());
+        assert!(!ran.run_dir.join("Acme-UPT-Here-1.00").exists());
+        let log = ran.run_dir.join("Acme-UPT-Here-1.00.install.log");
+        let log = std::fs::read_to_string(log).unwrap();
+        for step in &built[1..] {
+            let header = format!("===== Acme-UPT-Here-1.00  {step} =====");
+            assert_eq!(log.contains(&header), steps.contains(step), "{log}");
+            let json = ran.run_dir.join(format!("Acme-UPT-Here-1.00.{step}.json"));
+            assert_eq!(json.exists(), steps.contains(step), "{step}");
+        }
+    }
+}
+
+#[test]
+fn local_directories_can_be_written_in_several_ways() {
+    let Some(mirror) = TestMirror::new("paths", &mock_dists()) else {
+        return;
+    };
+    let parent = mirror.tmp.path().join("work dir");
+    let dir = local_dist(&parent, &here_dist());
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let absolute = dir.to_str().unwrap();
+    for (n, (cwd, spec)) in [
+        (dir.join("t"), ".."),
+        (parent.clone(), &format!("./{name}")),
+        (parent.clone(), &format!("{name}/")),
+        (dir.clone(), &format!("../{name}")),
+        (mirror.tmp.path().to_path_buf(), &format!("work dir/{name}")),
+        (mirror.tmp.path().to_path_buf(), absolute),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The same directory again adds nothing.
+        let args = ["installdeps", "-n", spec, absolute];
+        let ran = mirror.run_in(&cwd, &format!("paths-{n}"), &args, &[]);
+        assert_eq!(ran.code, Some(0), "{spec}: {}", ran.show());
+        assert_eq!(ran.steps("Here"), ["pre-configure", "configure"]);
+        assert!(ran.installed("Runtime") && !ran.installed("Test"));
+    }
+
+    let file = format!("{name}/Makefile.PL");
+    for (command, bad) in [
+        ("install", "./no-such-dir"),
+        ("test", "no/such/dir"),
+        ("installdeps", "/no/such/dir"),
+        ("install", &file),
+    ] {
+        // Nothing is done for the other one either.
+        let args = [command, "Acme::UPT::Runtime", bad];
+        let ran = mirror.run_in(&parent, "bad", &args, &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        assert!(ran.stderr.contains(bad) && ran.stderr.contains("directory"));
+        assert!(ran.stdout.is_empty(), "{}", ran.show());
+    }
+
+    // This could be a name, so it is one.
+    let ran = mirror.run_in(&parent, "bad", &["install", name], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let hint = format!("for the directory, use `./{name}`");
+    assert!(ran.stderr.contains(&hint), "{}", ran.show());
+}
+
+#[test]
+fn local_directories_and_no_test() {
+    let Some(mirror) = TestMirror::new("local-n", &mock_dists()) else {
+        return;
+    };
+    let top = &mock_dists()[0];
+    for (command, tested) in [("install", false), ("test", true), ("installdeps", false)] {
+        let dir = local_dist(&mirror.tmp.path().join(command), top);
+        let ran = mirror.run_in(&dir, command, &[command, "-n", "."], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.steps("Top").contains(&"test"), tested);
+        // That is the only one that needs this.
+        assert_eq!(ran.installed("Test"), tested, "{}", ran.show());
+        assert!(ran.installed("Runtime"), "{}", ran.show());
+        assert!(!ran.steps("Runtime").contains(&"test"), "{}", ran.show());
+    }
+}
+
+/// Neither is taken for the other when they have the same version.
+#[test]
+fn local_directories_and_releases_of_the_same_version() {
+    let Some(mirror) = TestMirror::new("same", &mock_dists()) else {
+        return;
+    };
+    let dists = mock_dists();
+    let runtime = dists.iter().find(|d| d.dist.ends_with("Runtime")).unwrap();
+    let dir = local_dist(&mirror.tmp.path().join("local"), runtime);
+    let spec = dir.to_str().unwrap();
+    let source = dir.join("lib/Acme/UPT/Runtime.pm");
+    let changed = |n: u32| {
+        let text = format!("package Acme::UPT::Runtime;\nour $VERSION = '1.00';\n# {n}\n1;\n");
+        std::fs::write(&source, &text).unwrap();
+        text
+    };
+    let installed = |ran: &Ran| {
+        let path = ran.install_base.join("lib/perl5/Acme/UPT/Runtime.pm");
+        std::fs::read_to_string(path).unwrap()
+    };
+    let release = ["install", "--dist", "Acme-UPT-Runtime"];
+
+    let ran = mirror.run("same", &release, &[]);
+    let released = installed(&ran);
+    let ran = mirror.run("same", &release, &[]);
+    assert!(ran.stdout.contains("skipped"), "{}", ran.show());
+
+    let text = changed(1);
+    let ran = mirror.run("same", &["install", spec], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(installed(&ran), text, "{}", ran.show());
+
+    // It is not known anymore that the release is installed.
+    let ran = mirror.run("same", &release, &[]);
+    assert!(!ran.stdout.contains("skipped"), "{}", ran.show());
+    assert_eq!(installed(&ran), released, "{}", ran.show());
+    let ran = mirror.run("same", &release, &[]);
+    assert!(ran.stdout.contains("skipped"), "{}", ran.show());
+
+    // Both in one run, along with something else.
+    let ran = mirror.run(
+        "both",
+        &["install", "Acme-UPT-Runtime", spec, "Acme::UPT::Build"],
+        &[],
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(installed(&ran), text, "{}", ran.show());
+    assert!(ran.installed("Build"), "{}", ran.show());
+}
+
+#[test]
+fn local_directories_are_not_replaced_from_cpan() {
+    let Some(mirror) = TestMirror::new("local-ring", &circular_dists()) else {
+        return;
+    };
+    let ring = &circular_dists()[1];
+    for (command, why) in [
+        ("install", "is being installed from a local directory"),
+        ("test", "is being tested"),
+        ("installdeps", "is only to have its prerequisites installed"),
+    ] {
+        let dir = local_dist(&mirror.tmp.path().join(command), ring);
+        let ran = mirror.run_in(&dir, command, &[command, "."], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(!ran.steps("Ring").contains(&"fetch"), "{}", ran.show());
+        assert!(ran.installed("Link"), "{}", ran.show());
+        assert_eq!(ran.installed("Ring"), command == "install");
+        assert!(ran.stderr.contains(why), "{}", ran.show());
+    }
+}
+
+#[test]
+fn local_directories_only_need_the_mirror_for_what_is_missing() {
+    let Some(mut mirror) = TestMirror::new("offline", &mock_dists()) else {
+        return;
+    };
+    let dir = local_dist(&mirror.tmp.path().join("local"), &here_dist());
+    // Everything but the test prerequisite.
+    let ran = mirror.run("offline", &["install", "-n", "Acme::UPT::Runtime"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let available = std::mem::replace(&mut mirror.base, "http://127.0.0.1:1/".to_string());
+
+    let no_index = "loading the mirror package index";
+    for args in [&["installdeps", "."][..], &["test", "."], &["install", "."]] {
+        let ran = mirror.run_in(&dir, "offline", args, &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        // As far as it gets without that.
+        assert_eq!(ran.steps("Here"), ["pre-configure", "configure"]);
+        let missing = "resolving prerequisite Acme::UPT::Test";
+        assert!(ran.stderr.contains(missing), "{}", ran.show());
+        assert!(ran.stderr.contains(no_index), "{}", ran.show());
+    }
+    let ran = mirror.run("offline", &["install", "Acme::UPT::Runtime"], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    assert!(ran.stderr.contains(no_index), "{}", ran.show());
+
+    mirror.base = available;
+    let ran = mirror.run("offline", &["install", "-n", "Acme::UPT::Test"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    mirror.base = "http://127.0.0.1:1/".to_string();
+    for command in ["installdeps", "test", "install"] {
+        let ran = mirror.run_in(&dir, "offline", &[command, "."], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.installed("Here"), command == "install");
     }
 }

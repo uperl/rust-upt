@@ -124,6 +124,7 @@ const OPTIONS: &[&str] = &[
     "source",
     "no-test",
     "reinstall",
+    "verbose",
     "module",
     "dist",
     "tarball-dir",

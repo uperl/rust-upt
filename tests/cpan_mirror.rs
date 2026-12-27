@@ -810,3 +810,364 @@ fn what_is_current_is_skipped_unless_reinstalling() {
         assert!(installed(&out, "Acme-UPT-Again-1.91"), "unknown\n{out}");
     }
 }
+
+/// The one run directory under `cpan_cache`.
+fn run_dir(cpan_cache: &Path) -> PathBuf {
+    std::fs::read_dir(cpan_cache)
+        .unwrap()
+        .filter_map(Result::ok)
+        // Not `latest`, which is a link to it.
+        .find(|entry| entry.file_type().unwrap().is_dir())
+        .expect("a run directory was created")
+        .path()
+}
+
+/// Make `cmd` install `spec` like [`build_cmd`] does, with tests; returns the
+/// cache directory. More arguments can be added.
+fn install_cmd(cmd: &mut Command, root: &Path, tag: &str, base: &str, spec: &str) -> PathBuf {
+    let (template, _, cache) = build_cmd(root, tag, base, false, "mirror");
+    // All but the module that `build_cmd` asks for.
+    let count = template.get_args().count();
+    cmd.args(template.get_args().take(count - 1)).arg(spec);
+    for (key, value) in template.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    cache
+}
+
+/// Run `cmd`, and create the file `go` once all of `seen` has been on its
+/// standard error. Returns the exit code, stdout without the lines that have the
+/// path of the run, and stderr.
+fn run_live(mut cmd: Command, go: &Path, seen: &[&str]) -> (Option<i32>, String, String) {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("run upt cpan install");
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let mut stderr = String::new();
+    while reader.read_line(&mut stderr).unwrap() > 0 {
+        if seen.iter().all(|text| stderr.contains(text)) {
+            std::fs::write(go, "").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.starts_with("run: ") && !line.starts_with("logs: "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    (out.status.code(), stdout, stderr)
+}
+
+/// `Acme-UPT-Loud`, which needs `Acme-UPT-Quiet`. Each writes to both streams
+/// when it is configured. `Loud` then waits for the file named by `UPT_TEST_GO`,
+/// if that is set, and its test fails if `UPT_TEST_FAIL` is.
+fn loud_dists() -> Vec<MockDist> {
+    vec![
+        MockDist::new(
+            "Acme-UPT-Loud",
+            r#"  do {
+                $| = 1;
+                print "loud on stdout\n";
+                print STDERR "loud on stderr\n";
+                if (my $go = $ENV{UPT_TEST_GO}) {
+                    for (1 .. 200) { last if -e $go; select undef, undef, undef, 0.1 }
+                    die "nobody saw the output" unless -e $go;
+                }
+                ();
+            },
+            PREREQ_PM => { 'Acme::UPT::Quiet' => 0 },"#,
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Quiet":"0"}}}"#,
+            &[(
+                "loud.t",
+                "print qq(1..1\\n);\nprint STDERR qq(tested on stderr\\n);\n\
+                 print $ENV{UPT_TEST_FAIL} ? qq(not ok 1\\n) : qq(ok 1\\n);\n",
+            )],
+        ),
+        MockDist::new(
+            "Acme-UPT-Quiet",
+            r#"  do { print "quiet on stdout\n"; print STDERR "quiet on stderr\n"; () },"#,
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}}}"#,
+            &[],
+        ),
+    ]
+}
+
+#[test]
+fn verbose_shows_output_live_and_logs_are_kept_either_way() {
+    for tool in ["perl", "make", "tar"] {
+        if !tool_available(tool) {
+            eprintln!("skipping cpan verbose integration test: `{tool}` not on PATH");
+            return;
+        }
+    }
+
+    let tmp = TempDir::new("verbose");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mirror_dir = tmp.path().join("mirror");
+    write_disk_mirror(&mirror_dir, &src, &loud_dists());
+    let base = format!("file://{}", mirror_dir.display());
+
+    // In its own install base; returns the exit code, stdout, stderr and the run
+    // directory.
+    let run = |tag: &str, flag: Option<&str>, fail: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        let cache = install_cmd(&mut cmd, tmp.path(), tag, &base, "Acme::UPT::Loud");
+        cmd.args(flag);
+        if fail {
+            cmd.env("UPT_TEST_FAIL", "1");
+        }
+        let go = tmp.path().join(format!("go-{tag}"));
+        if flag.is_some() {
+            cmd.env("UPT_TEST_GO", &go);
+        }
+        let seen = ["loud on stdout\n", "loud on stderr\n"];
+        let (code, stdout, stderr) = run_live(cmd, &go, &seen);
+        (code, stdout, stderr, run_dir(&cache))
+    };
+
+    for fail in [false, true] {
+        let mut modes = Vec::new();
+        for (name, flag) in [
+            ("default", None),
+            ("short", Some("-v")),
+            ("long", Some("--verbose")),
+        ] {
+            let (code, stdout, stderr, dir) = run(&format!("{name}-{fail}"), flag, fail);
+            let context = format!("{name}, fail: {fail}\n{stdout}\n{stderr}");
+            let shown = [
+                "loud on stdout",
+                "loud on stderr",
+                "quiet on stdout",
+                "quiet on stderr",
+                "tested on stderr",
+            ];
+            for text in shown {
+                assert!(!stdout.contains(text), "{text}: {context}");
+                assert_eq!(stderr.contains(text), flag.is_some(), "{text}: {context}");
+            }
+
+            // Each distribution has its own log, and all of it.
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+            let loud = read(&dir.join("Acme-UPT-Loud-1.00/install.log"));
+            let quiet = read(&dir.join("Acme-UPT-Quiet-1.00/install.log"));
+            let all = read(&dir.join("install.log"));
+            for text in shown {
+                assert_eq!(loud.contains(text), !text.starts_with("quiet"), "{context}");
+                assert_eq!(quiet.contains(text), text.starts_with("quiet"), "{context}");
+                assert!(all.contains(text), "{text}: {context}");
+            }
+            for step in ["configure", "build", "test", "install"] {
+                let header = format!("Acme-UPT-Quiet-1.00  {step} =====");
+                assert!(quiet.contains(&header), "{quiet}");
+                let header = format!("Acme-UPT-Loud-1.00  {step} =====");
+                let ran = !fail || step != "install";
+                assert_eq!(loud.contains(&header), ran, "{loud}");
+            }
+            assert_eq!(code, Some(i32::from(fail)), "{context}");
+            if fail {
+                assert!(
+                    stderr.contains("Acme-UPT-Loud-1.00/install.log"),
+                    "{context}"
+                );
+            }
+            modes.push(stdout);
+        }
+        // What is done, and reported, does not depend on it.
+        assert_eq!(modes[0], modes[1]);
+        assert_eq!(modes[0], modes[2]);
+    }
+}
+
+#[test]
+fn a_build_cannot_damage_its_log() {
+    for tool in ["perl", "make", "tar"] {
+        if !tool_available(tool) {
+            eprintln!("skipping cpan log integration test: `{tool}` not on PATH");
+            return;
+        }
+    }
+
+    let tmp = TempDir::new("rude");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // It overwrites its log when it is configured, and replaces it by a link to
+    // another file when it is tested.
+    let rude = MockDist::new(
+        "Acme-UPT-Rude",
+        r#"  do {
+            print "rude configure\n";
+            open my $log, '>', 'install.log' or die $!;
+            print $log "overwritten\n";
+            close $log;
+            ();
+        },"#,
+        r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}}}"#,
+        &[(
+            "rude.t",
+            "print qq(1..1\\n);\nprint STDERR qq(rude test\\n);\n\
+             unlink 'install.log' or die $!;\n\
+             symlink $ENV{UPT_TEST_OTHER}, 'install.log' or die $!;\n\
+             print $ENV{UPT_TEST_FAIL} ? qq(not ok 1\\n) : qq(ok 1\\n);\n",
+        )],
+    );
+    let mirror_dir = tmp.path().join("mirror");
+    write_disk_mirror(&mirror_dir, &src, &[rude]);
+    let base = format!("file://{}", mirror_dir.display());
+    let other = tmp.path().join("other");
+    std::fs::write(&other, "precious").unwrap();
+
+    for fail in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        let tag = format!("rude-{fail}");
+        let cache = install_cmd(&mut cmd, tmp.path(), &tag, &base, "Acme::UPT::Rude");
+        cmd.env("UPT_TEST_OTHER", &other);
+        if fail {
+            cmd.env("UPT_TEST_FAIL", "1");
+        }
+        let out = cmd.output().expect("run upt cpan install");
+        assert_eq!(out.status.code(), Some(i32::from(fail)), "{out:?}");
+
+        let dir = run_dir(&cache);
+        let path = dir.join("Acme-UPT-Rude-1.00/install.log");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        let log = std::fs::read_to_string(&path).unwrap();
+        for text in ["configure =====\n", "rude configure\n", "rude test\n"] {
+            assert!(log.contains(text), "{text}: {log}");
+        }
+        assert!(!log.contains("overwritten"), "{log}");
+        assert_eq!(log.contains("install =====\n"), !fail, "{log}");
+        let original = dir.join("Acme-UPT-Rude-1.00.install.log");
+        assert_eq!(std::fs::read_to_string(original).unwrap(), log);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "precious");
+    }
+}
+
+/// Publish `Acme-UPT-Built-1.00` on the disk mirror `dir`, as all there is. Its
+/// `Build.PL` and the `Build` script that writes only report how they are run,
+/// so `Module::Build` is not needed. `Build test` waits for `UPT_TEST_GO`.
+fn publish_built(dir: &Path, src: &Path) {
+    let name = "Acme-UPT-Built-1.00";
+    let root = src.join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("META.json"),
+        r#"{"name":"Acme-UPT-Built","version":"1.00","dynamic_config":0,
+            "release_status":"stable","meta-spec":{"version":2},
+            "prereqs":{"configure":{"requires":{"Module::Build::AcmeUPT":"0"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Build.PL"),
+        r#"$| = 1;
+print "Build.PL got [@ARGV]\n";
+print STDERR "Build.PL on stderr\n";
+open my $build, '>', 'Build' or die $!;
+print $build <<'END';
+$| = 1;
+die "not in the build directory" unless -e 'Build.PL';
+print "Build got [@ARGV]\n";
+print STDERR "Build [@ARGV] on stderr\n";
+if ("@ARGV" eq 'test') {
+    my $go = $ENV{UPT_TEST_GO};
+    for (1 .. 200) { last if -e $go; select undef, undef, undef, 0.1 }
+    die "nobody saw the output" unless -e $go;
+}
+END
+close $build or die $!;
+"#,
+    )
+    .unwrap();
+
+    let path = format!("A/AC/ACME/{name}.tar.gz");
+    let archive = dir.join("authors/id").join(&path);
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dir.join("modules")).unwrap();
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(src)
+        .arg(name)
+        .status()
+        .expect("run tar");
+    assert!(status.success());
+    let mut index = PackageDetails::new();
+    let version = Some("1.00".to_string());
+    index
+        .add_entry(Entry::new("Acme::UPT::Built".to_string(), version, path))
+        .unwrap();
+    std::fs::write(
+        dir.join("modules/02packages.details.txt.gz"),
+        index.to_gz_bytes().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_distribution_with_a_build_pl_is_run_and_logged_like_others() {
+    for tool in ["perl", "tar"] {
+        if !tool_available(tool) {
+            eprintln!("skipping cpan Build.PL integration test: `{tool}` not on PATH");
+            return;
+        }
+    }
+
+    let tmp = TempDir::new("built");
+    let src = tmp.path().join("src");
+    let mirror_dir = tmp.path().join("mirror");
+    publish_built(&mirror_dir, &src);
+    let base = format!("file://{}", mirror_dir.display());
+
+    for (tag, flags, configure) in [
+        ("plain", &["-v"][..], "Build.PL got []\n"),
+        (
+            "pure",
+            &["-v", "--pure-perl"][..],
+            "Build.PL got [--pureperl-only]\n",
+        ),
+    ] {
+        // Its configure prerequisite, already installed.
+        let lib = tmp.path().join(format!("install-{tag}/lib/perl5"));
+        std::fs::create_dir_all(lib.join("Module/Build")).unwrap();
+        let text = "package Module::Build::AcmeUPT;\nour $VERSION = '1';\n1;\n";
+        std::fs::write(lib.join("Module/Build/AcmeUPT.pm"), text).unwrap();
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        let cache = install_cmd(&mut cmd, tmp.path(), tag, &base, "Acme::UPT::Built");
+        let go = tmp.path().join(format!("go-{tag}"));
+        cmd.args(flags).env("UPT_TEST_GO", &go);
+        // The test step ends only once these have been seen.
+        let seen = ["Build got [test]\n", "Build [test] on stderr\n"];
+        let (code, stdout, stderr) = run_live(cmd, &go, &seen);
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        for step in ["configure", "build", "test", "install"] {
+            let line = format!("Acme-UPT-Built-1.00  {step}  ok\n");
+            assert!(stdout.contains(&line), "{stdout}");
+        }
+
+        // This is all there is to log, in order.
+        let mut expected =
+            format!("===== Acme-UPT-Built-1.00  configure =====\n{configure}Build.PL on stderr\n");
+        for (step, target) in [("build", ""), ("test", "test"), ("install", "install")] {
+            expected += &format!(
+                "===== Acme-UPT-Built-1.00  {step} =====\n\
+                 Build got [{target}]\nBuild [{target}] on stderr\n"
+            );
+        }
+        assert!(stderr.contains(&expected), "{stderr}");
+        let dir = run_dir(&cache);
+        for log in [
+            "Acme-UPT-Built-1.00/install.log",
+            "Acme-UPT-Built-1.00.install.log",
+            "install.log",
+        ] {
+            let text = std::fs::read_to_string(dir.join(log)).unwrap();
+            assert_eq!(text, expected, "{log}");
+        }
+    }
+}

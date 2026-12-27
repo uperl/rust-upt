@@ -2345,3 +2345,59 @@ fn configure_conflicts_in_metadata_are_checked_before_configuring() {
         assert_eq!(ran.stderr.contains(why), !ok, "{}", ran.show());
     }
 }
+
+#[test]
+fn the_perl_has_to_suit_the_metadata_next_to_a_cpanfile() {
+    let Some(mirror) = TestMirror::new("meta-perl", &mock_dists()) else {
+        return;
+    };
+    let needs = Some("needs perl 7.1, but this is 5.");
+    let conflicts = Some("conflicts with perl >= 5.006, and this is 5.");
+    for (n, (phase, relation, version, option, expected)) in [
+        ("runtime", "requires", "7.1", "-v", needs),
+        ("configure", "requires", "7.1", "-v", needs),
+        ("test", "requires", "7.1", "-v", needs),
+        ("test", "requires", "7.1", "-n", None),
+        ("develop", "requires", "7.1", "-v", None),
+        ("runtime", "requires", "5.006", "-v", None),
+        ("runtime", "conflicts", ">= 5.006", "-v", conflicts),
+        ("configure", "conflicts", ">= 5.006", "-v", conflicts),
+        ("runtime", "conflicts", "< 5.006", "-v", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let prereqs = format!(r#"{{"{phase}":{{"{relation}":{{"perl":"{version}"}}}}}}"#);
+        let parent = mirror.tmp.path().join(format!("perl-{n}"));
+        let dir = here_with_meta(&parent, &prereqs);
+        std::fs::write(dir.join("cpanfile"), "requires 'Acme::UPT::Build';").unwrap();
+        let ok = expected.is_none();
+        // With something to configure, and with only the metadata.
+        for tag in [format!("script-{n}"), format!("static-{n}")] {
+            if tag.starts_with("static") {
+                std::fs::remove_file(dir.join("Makefile.PL")).unwrap();
+            }
+            let ran = mirror.run_in(&dir, &tag, &["installdeps", option, "."], &[]);
+            assert_eq!(ran.code, Some(i32::from(!ok)), "{prereqs}: {}", ran.show());
+            let said = expected.is_none_or(|why| ran.stderr.contains(why));
+            assert!(said, "{prereqs}: {}", ran.show());
+            assert_eq!(dir.join("configured").exists(), ok, "{}", ran.show());
+            assert_eq!(ran.installed("Build"), ok, "{}", ran.show());
+        }
+    }
+
+    // One that only configuring finds. Nothing is installed for the rest then.
+    let dir = here_with_meta(&mirror.tmp.path().join("dynamic"), "{}");
+    let mymeta = r#"{"name":"Acme-UPT-Here","version":"1.00","meta-spec":{"version":2},
+        "prereqs":{"runtime":{"requires":{"perl":"7.1","Acme::UPT::Runtime":"0"}}}}"#;
+    let script = format!("open my $fh, '>', 'MYMETA.json' or die; print $fh '{mymeta}';");
+    std::fs::write(dir.join("Makefile.PL"), script).unwrap();
+    let ran = mirror.run_in(&dir, "dynamic", &["installdeps", "."], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    assert!(
+        ran.stderr.contains("Acme-UPT-Here-1.00 needs perl 7.1"),
+        "{}",
+        ran.show()
+    );
+    assert!(!ran.installed("Runtime"), "{}", ran.show());
+}

@@ -116,6 +116,7 @@ use reqwest::redirect::Policy;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use self::cpanfile::Cpanfile;
 use crate::config::CpanSource;
 
 mod cpanfile;
@@ -1118,10 +1119,12 @@ impl Installer {
             None,
             self.verbose,
         )?;
-        let mut tree = self.load_cpanfile(&logs, path)?;
+        let found = self.load_cpanfile(&logs, path)?;
+        let mut tree = found.prereqs;
         if let Some(meta) = meta {
             cpanfile::merge(&mut tree, &Dependencies::from_meta(meta));
         }
+        self.check_perl(&label, &found.perl_version, &tree)?;
         let missing = self.missing(
             &self.perl,
             self.resolved_requires(&tree, self.no_test).into_iter(),
@@ -1145,7 +1148,7 @@ impl Installer {
     ) -> Result<()> {
         let mut found = BTreeSet::new();
         for dep in conflicts {
-            // That is not a module: see `load_cpanfile`.
+            // That is not a module: see `check_perl`.
             if dep.module == "perl" || !satisfied(&self.perl, dep) {
                 continue;
             }
@@ -1168,7 +1171,7 @@ impl Installer {
 
     /// Run the `cpanfile` at `path`, as a step of the distribution or project that the
     /// `logs` are for.
-    fn load_cpanfile(&self, logs: &step::Logs, path: &Path) -> Result<Dependencies> {
+    fn load_cpanfile(&self, logs: &step::Logs, path: &Path) -> Result<Cpanfile> {
         let records = self.run_dir.join(format!("{}.cpanfile.records", logs.name));
         let records = std::path::absolute(&records)
             .with_context(|| format!("the path of {}", records.display()))?;
@@ -1239,32 +1242,27 @@ impl Installer {
                 describe(skipped)
             );
         }
-        // The one that cannot be installed.
-        for dep in self.resolved_requires(&found.prereqs, self.no_test) {
-            if dep.module == "perl"
-                && !crate::dist::version_satisfies(&dep.version, &found.perl_version)
-            {
+        Ok(found)
+    }
+
+    /// Fail if the perl, which has the given `version`, is not one that `tree` allows. It
+    /// is the one prerequisite that cannot be installed.
+    fn check_perl(&self, label: &str, version: &str, tree: &Dependencies) -> Result<()> {
+        let is_in = |dep: &Dependency| crate::dist::version_satisfies(&dep.version, version);
+        for dep in self.resolved_requires(tree, self.no_test) {
+            if dep.module == "perl" && !is_in(dep) {
+                bail!("{label} needs perl {}, but this is {version}", dep.version);
+            }
+        }
+        for dep in applicable_conflicts(tree, self.no_test) {
+            if dep.module == "perl" && is_in(dep) {
                 bail!(
-                    "{} needs perl {}, but this is {}",
-                    path.display(),
-                    dep.version,
-                    found.perl_version
+                    "{label} conflicts with perl {}, and this is {version}",
+                    dep.version
                 );
             }
         }
-        for dep in applicable_conflicts(&found.prereqs, self.no_test) {
-            if dep.module == "perl"
-                && crate::dist::version_satisfies(&dep.version, &found.perl_version)
-            {
-                bail!(
-                    "{} conflicts with perl {}, and this is {}",
-                    path.display(),
-                    dep.version,
-                    found.perl_version
-                );
-            }
-        }
-        Ok(found.prereqs)
+        Ok(())
     }
 
     /// Fail if one of the prerequisites `deps` is still missing after all were
@@ -1478,14 +1476,19 @@ impl Installer {
 
         let cpanfile = match local.as_ref().and_then(|local| local.cpanfile.as_ref()) {
             Some(path) => {
-                let tree = self.load_cpanfile(&logs, path)?;
+                let found = self.load_cpanfile(&logs, path)?;
+                // Before anything is installed or run.
+                let mut tree = Dependencies::from_meta(&dist.distribution_meta);
+                cpanfile::merge(&mut tree, &found.prereqs);
+                self.check_perl(&label, &found.perl_version, &tree)?;
                 // What is missing is reported along with the rest.
                 self.report(&label, "cpanfile", true, 0, &[]);
-                Some(tree)
+                Some(found)
             }
             None => None,
         };
-        let cpanfile = cpanfile.as_ref();
+        let perl_version = cpanfile.as_ref().map(|found| found.perl_version.as_str());
+        let cpanfile = cpanfile.as_ref().map(|found| &found.prereqs);
 
         // --- pre-configure: compute configure prerequisites, install missing.
         let pre = dist.execute_pre_configure();
@@ -1541,6 +1544,10 @@ impl Installer {
             report_missing(&label, "configure", &missing);
         } else {
             self.report(&label, "configure", true, 0, &missing);
+        }
+        if let Some(version) = perl_version {
+            // Configuring may have added one.
+            self.check_perl(&label, version, &tree)?;
         }
         self.install_tree(client, &label, "configure", &tree, missing, no_test)
             .await?;

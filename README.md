@@ -258,8 +258,9 @@ upt cpan installdeps ./cpanfile
 * The `configure`, `build`, `test` and `runtime` phases are used, but not `develop`.
   `--no-test`, `--recommended` and such work as for a distribution.
 * The latest release of a module is installed. If that does not satisfy the version in
-  the `cpanfile`, such as `< 2` or `== 1.5`, the command fails after installing it. It
-  also fails if the perl is too old.
+  the `cpanfile`, such as `< 2` or `== 1.5`, the command fails after installing it.
+* It also fails if the perl is not one that the `cpanfile`, or the metadata next to it,
+  allows, and then before it installs or configures anything if it can tell by then.
 * It fails too if a module is installed, once the prerequisites are, in a version that
   the `cpanfile`, or the metadata next to it, has under `conflicts`. Without a
   `cpanfile`, `conflicts` is not looked at.

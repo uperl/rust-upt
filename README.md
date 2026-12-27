@@ -126,6 +126,22 @@ distribution. Some names, such as `Moo`, are both: `--dist` takes every `SPEC`
 for a distribution, and `--module` for a module. Neither tries the other when
 there is none by that name. Prerequisites are always looked up as modules.
 
+A `SPEC` can also be a local directory with an unpacked distribution or your own
+working copy of one, such as `.`, `./Foo-Bar` or `/home/me/src/Foo-Bar`. It is taken
+for a directory if it has a `/` in it (or a `\` on Windows), or is `.` or `..`, and for
+a name otherwise: for a directory `Foo-Bar`, use `./Foo-Bar`. If there is no such
+directory, that is an error, and CPAN is not asked. Both kinds can be given together,
+and are handled in the order they are in.
+
+* It is configured, built, tested and installed right there, so expect files such as
+  `Makefile`, `blib/` and `MYMETA.json`. `upt` itself does not write there; logs are
+  only in the run directory. It needs a `META.json` or `META.yml`, as well as a
+  `Makefile.PL` or `Build.PL`.
+* It is never skipped, even if its version is installed: it can have changes that are
+  not released.
+* Its prerequisites come from CPAN, as always, unless they are installed already. If
+  one of those is in a local directory too, put that first.
+
 A `SPEC` that is already current is reported as skipped, and nothing is built:
 
 * A module is current when the installed one has the version that it has in the
@@ -182,8 +198,8 @@ Test distributions from CPAN without installing them. This does what
 step of each `SPEC`. What it needs, for its tests too, is installed. If its tests
 fail, so does the command.
 
-A `SPEC` is always built and tested, even if it is already installed. The options
-are those of `install`, except that:
+A `SPEC` is always built and tested, even if it is already installed. It can be a
+local directory, as with `install`: `upt cpan test .`. The options are those of `install`, except that:
 
 * there is no `--reinstall`;
 * `--no-test` (`-n`) is only for prerequisites, which are then installed untested
@@ -209,7 +225,8 @@ fails.
 A `SPEC` is configured, once its `configure`-phase prerequisites are installed, only
 if that could change its other prerequisites. If its metadata says that they are
 static (`dynamic_config` is false), they are taken from there, and `configure` is
-reported as skipped.
+reported as skipped. A `SPEC` that is a local directory, as with `install`, is always
+configured, since its metadata can be out of date: `upt cpan installdeps .`.
 
 This is done even if the `SPEC` is already installed. Prerequisites that are already
 satisfied are left alone. The options are those of `install`, except that there is no

@@ -17,6 +17,9 @@
 //! distribution has a newer record in the same library, and the modules that
 //! perl would load are the ones it lists, from that library.
 //!
+//! What was installed from a local directory has a record too, but one that says so:
+//! whatever its version is, it need not be what was released as that.
+//!
 //! Any doubt means "not known to be installed".
 
 use std::collections::{BTreeMap, HashMap};
@@ -49,6 +52,9 @@ struct Record {
     /// The archive's path under `authors/id/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pathname: Option<String>,
+    /// Whether this was installed from a local directory. Only `upt` writes this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -132,7 +138,7 @@ fn recorded(perl: &Perl, release: &Resolved, library: &Library) -> bool {
     let superseded = records
         .iter()
         .any(|(other, version, _)| other > when && !same_version(version, &release.version));
-    !superseded && still_there(perl, record, library)
+    !record.local && !superseded && still_there(perl, record, library)
 }
 
 /// Whether the modules in `record`, which is from `library`, are the ones `perl`
@@ -274,7 +280,7 @@ fn libraries(perl: &Perl, dirs: &[PathBuf]) -> Vec<Library> {
 }
 
 /// Record that `release`, built in `dist_dir`, has just been installed.
-pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path) -> Result<()> {
+pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path, local: bool) -> Result<()> {
     let label = format!("{}-{}", release.distribution, release.version);
     let provides = built_modules(perl, dist_dir);
     let name = release.distribution.replace('-', "::");
@@ -291,7 +297,9 @@ pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path) -> Result
         pathname: release
             .url
             .split_once("/authors/id/")
+            .filter(|_| !local)
             .map(|(_, path)| path.to_string()),
+        local,
     };
 
     let dir = install_arch(perl)?.join(".meta").join(label);
@@ -501,7 +509,7 @@ mod tests {
         let perl = fake_perl(&base, &[&arch, &lib], &config);
         let release = release("Acme-Mod", "2.0");
         assert!(!distribution_is_current(&perl, &release));
-        record(&perl, &release, &dist).unwrap();
+        record(&perl, &release, &dist, false).unwrap();
         assert!(arch.join(".meta/Acme-Mod-2.0/install.json").is_file());
         assert!(!lib.join("arch").exists());
         assert!(distribution_is_current(&perl, &release));
@@ -509,7 +517,7 @@ mod tests {
         // An install base always has the same layout.
         let install = base.0.join("base");
         let perl = perl.with_install_base(&install);
-        record(&perl, &release, &dist).unwrap();
+        record(&perl, &release, &dist, false).unwrap();
         let expected = "lib/perl5/arch/.meta/Acme-Mod-2.0/install.json";
         assert!(install.join(expected).is_file());
     }

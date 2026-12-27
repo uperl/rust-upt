@@ -25,8 +25,8 @@ pub(super) struct Outcome {
 pub(super) struct Logs {
     /// `<dist>-<version>`.
     pub label: String,
-    /// What this build's files are named after. It is the label, except for the
-    /// second build of a release in a run.
+    /// What this build's files are named after, and how the logs refer to it. It
+    /// is the label, except for the second build of a release in a run.
     pub name: String,
     /// The distribution's own, where its build has no reason to touch it.
     own: PathBuf,
@@ -79,7 +79,7 @@ impl Logs {
     pub fn run(&self, dist: &Distribution, step: &str) -> Result<Outcome> {
         // The build of a prerequisite may have run since the last step.
         let mut tee = Tee::new([&self.own, &self.run], self.publish(), self.verbose)?;
-        tee.write(format!("===== {}  {step} =====\n", self.label).as_bytes());
+        tee.write(format!("===== {}  {step} =====\n", self.name).as_bytes());
         let ran = command(dist, step)
             .and_then(|command| execute(command, &mut tee))
             .with_context(|| format!("starting the {step} step for {}", self.label));

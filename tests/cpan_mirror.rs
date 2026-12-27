@@ -1361,21 +1361,25 @@ fn test_targets_can_be_prerequisites_of_each_other() {
         ("after", [top, runtime], [untested, TESTED]),
     ] {
         // The second name for the same distribution adds nothing.
-        let args = ["test", "-n", specs[0], specs[1], "Acme-UPT-Top"];
+        let args = ["test", "-nv", specs[0], specs[1], "Acme-UPT-Top"];
         let ran = mirror.run(tag, &args, &[]);
         assert_eq!(ran.code, Some(0), "{}", ran.show());
         assert_eq!(ran.steps("Top"), TESTED, "{}", ran.show());
         assert_eq!(ran.steps("Runtime"), steps.concat(), "{}", ran.show());
         assert!(ran.installed("Runtime") && !ran.installed("Top"));
 
-        // Each build has its own files.
+        // Each build has its own files, and the merged log tells them apart, as
+        // does the verbose output.
+        let merged = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
         for (name, steps) in ["", ".attempt-2"].iter().zip(steps) {
             let name = format!("Acme-UPT-Runtime-1.00{name}");
             for log in [format!("{name}/install.log"), format!("{name}.install.log")] {
                 let log = std::fs::read_to_string(ran.run_dir.join(log)).unwrap();
                 for step in ["test", "install"] {
-                    let header = format!("===== Acme-UPT-Runtime-1.00  {step} =====");
-                    assert_eq!(log.contains(&header), steps.contains(&step), "{log}");
+                    let header = format!("===== {name}  {step} =====");
+                    for log in [&log, &merged, &ran.stderr] {
+                        assert_eq!(log.contains(&header), steps.contains(&step), "{log}");
+                    }
                     let json = ran.run_dir.join(format!("{name}.{step}.json"));
                     assert_eq!(json.exists(), steps.contains(&step), "{name} {step}");
                 }

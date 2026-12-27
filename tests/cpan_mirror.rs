@@ -72,6 +72,8 @@ struct MockDist {
     tests: &'static [(&'static str, &'static str)],
     /// The `dynamic_config` of `META.json`.
     dynamic: bool,
+    /// Whether there is a `META.json`.
+    meta: bool,
 }
 
 impl MockDist {
@@ -88,6 +90,7 @@ impl MockDist {
             prereqs,
             tests,
             dynamic: false,
+            meta: true,
         }
     }
 
@@ -95,6 +98,14 @@ impl MockDist {
     fn dynamic(self) -> Self {
         MockDist {
             dynamic: true,
+            ..self
+        }
+    }
+
+    /// The same, but without `META.json`.
+    fn without_meta(self) -> Self {
+        MockDist {
+            meta: false,
             ..self
         }
     }
@@ -143,6 +154,10 @@ impl MockDist {
             ),
         )
         .unwrap();
+
+        if !self.meta {
+            std::fs::remove_file(root.join("META.json")).unwrap();
+        }
 
         std::fs::write(
             root.join(format!("lib/Acme/UPT/{leaf}.pm")),
@@ -2081,17 +2096,18 @@ fn cpanfile_and_metadata() {
     assert_eq!(ran.steps("Here"), ["cpanfile"]);
     assert!(ran.installed("Build") && ran.installed("Runtime"));
 
-    // A script without metadata is not run, but that is not kept quiet.
+    // A script without metadata is run like one with it.
     std::fs::remove_file(dir.join("META.json")).unwrap();
-    std::fs::write(dir.join("Makefile.PL"), "die 'run'").unwrap();
+    std::fs::write(dir.join("Makefile.PL"), &script).unwrap();
     let ran = mirror.run_in(&dir, "script", &["installdeps", "."], &[]);
     assert_eq!(ran.code, Some(0), "{}", ran.show());
-    assert!(
-        ran.stderr.contains("Makefile.PL is not run"),
-        "{}",
-        ran.show()
+    assert_eq!(
+        ran.steps("Here"),
+        ["cpanfile", "pre-configure", "configure"]
     );
-    assert!(ran.installed("Build") && !ran.installed("Runtime"));
+    for leaf in ["Configure", "Build", "Runtime", "Test"] {
+        assert!(ran.installed(leaf), "{leaf}: {}", ran.show());
+    }
 }
 
 #[test]
@@ -2400,4 +2416,252 @@ fn the_perl_has_to_suit_the_metadata_next_to_a_cpanfile() {
         ran.show()
     );
     assert!(!ran.installed("Runtime"), "{}", ran.show());
+}
+
+/// The distributions on the mirror here have no metadata, as old ones do.
+#[test]
+fn distributions_without_metadata() {
+    let dists = mock_dists().into_iter().map(MockDist::without_meta);
+    let Some(mirror) = TestMirror::new("no-meta", &dists.collect::<Vec<_>>()) else {
+        return;
+    };
+    let all = ["pre-configure", "configure", "build", "test", "install"];
+    for (command, steps) in [
+        ("installdeps", &all[..2]),
+        ("test", &all[..4]),
+        ("install", &all[..]),
+    ] {
+        let ran = mirror.run(command, &[command, "Acme::UPT::Top"], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.steps("Top")[1..], *steps, "{}", ran.show());
+        for leaf in ["Configure", "Build", "Runtime", "Test"] {
+            assert!(ran.installed(leaf), "{leaf}: {}", ran.show());
+        }
+        assert_eq!(ran.installed("Top"), command == "install");
+        let json = ran.run_dir.join("Acme-UPT-Top-1.00.pre-configure.json");
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+        let assumed = serde_json::json!([{"module": "ExtUtils::MakeMaker", "version": "0"}]);
+        assert_eq!(json["prereqs"]["configure"], assumed);
+    }
+}
+
+#[test]
+fn local_directories_without_metadata() {
+    let Some(mirror) = TestMirror::new("local-no-meta", &mock_dists()) else {
+        return;
+    };
+    // A working copy need not be called what the distribution is.
+    let dir = mirror.tmp.path().join("work copy");
+    std::fs::rename(
+        local_dist(mirror.tmp.path(), &here_dist().without_meta()),
+        &dir,
+    )
+    .unwrap();
+    for command in ["installdeps", "test", "install"] {
+        let ran = mirror.run_in(&dir, command, &[command, "."], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(
+            ran.stdout.contains("work-copy  configure  ok"),
+            "{}",
+            ran.show()
+        );
+        assert!(ran.run_dir.join("work-copy.install.log").is_file());
+        assert!(ran.installed("Runtime") && ran.installed("Test"));
+        assert_eq!(ran.installed("Here"), command == "install");
+        // By then, it is known what it is.
+        let record = find_dir(&ran.install_base, "Acme-UPT-Here-1.00");
+        assert_eq!(record.is_some(), command == "install", "{}", ran.show());
+        assert!(!ran.stderr.contains("could not record"), "{}", ran.show());
+    }
+
+    // Nor is it replaced from CPAN for one of its prerequisites.
+    let Some(mirror) = TestMirror::new("ring-no-meta", &circular_dists()) else {
+        return;
+    };
+    let ring = circular_dists().remove(1).without_meta();
+    let dir = mirror.tmp.path().join("work");
+    std::fs::rename(local_dist(mirror.tmp.path(), &ring), &dir).unwrap();
+    let ran = mirror.run_in(&dir, "ring", &["test", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.stderr.contains("is being tested"), "{}", ran.show());
+    assert!(
+        ran.installed("Link") && !ran.installed("Ring"),
+        "{}",
+        ran.show()
+    );
+}
+
+/// `Makefile.PL` for something that uses no module, and writes no metadata.
+const PLAIN_MAKEFILE_PL: &str =
+    "open my $fh, '>', 'Makefile' or die; print $fh \"all:\\ntest:\\ninstall:\\n\";";
+
+/// Make a directory `parent/name` with a `PLAIN_MAKEFILE_PL` and no metadata.
+fn plain_dist(parent: &Path, name: &str) -> PathBuf {
+    let dir = parent.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Makefile.PL"), PLAIN_MAKEFILE_PL).unwrap();
+    dir
+}
+
+/// Something else can be in a directory that is called like a prerequisite.
+#[test]
+fn a_directory_without_metadata_is_not_what_it_is_called() {
+    let mut dists = mock_dists();
+    dists.push(MockDist::new("Module-Build", "", ONLY_EUMM, &[]));
+    let Some(mirror) = TestMirror::new("called", &dists) else {
+        return;
+    };
+    let dir = plain_dist(mirror.tmp.path(), "Acme-UPT-Configure");
+    let cpanfile = "on configure => sub { requires 'Acme::UPT::Configure' };";
+    std::fs::write(dir.join("cpanfile"), cpanfile).unwrap();
+    let ran = mirror.run_in(&dir, "cpanfile", &["installdeps", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.installed("Configure"), "{}", ran.show());
+    assert!(!ran.stderr.contains("is not installed"), "{}", ran.show());
+
+    // The one that is assumed. A perl that has it does not need it installed.
+    let dir = mirror.tmp.path().join("Module-Build");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Build.PL"), PLAIN_BUILD_PL).unwrap();
+    let ran = mirror.run_in(&dir, "assumed", &["test", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(!ran.stderr.contains("is not installed"), "{}", ran.show());
+}
+
+/// Nor is there a record of installing the release that a directory is called like.
+#[test]
+fn an_install_without_metadata_is_not_recorded() {
+    let Some(mirror) = TestMirror::new("unrecorded", &mock_dists()) else {
+        return;
+    };
+    let real = local_dist(&mirror.tmp.path().join("real"), &here_dist());
+    let ran = mirror.run_in(&real, "one", &["install", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let record = find_dir(&ran.install_base, "Acme-UPT-Here-1.00").unwrap();
+    let before = std::fs::read(record.join("install.json")).unwrap();
+
+    for name in ["Acme-UPT-Here-1.00", "Acme-UPT-Here-2.0"] {
+        let dir = plain_dist(&mirror.tmp.path().join("other"), name);
+        let ran = mirror.run_in(&dir, "one", &["install", "."], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        let line = format!("{name}  install  ok");
+        assert!(ran.stdout.contains(&line), "{}", ran.show());
+        let warning = format!("could not record that {name} is installed: there is no metadata");
+        assert!(ran.stderr.contains(&warning), "{}", ran.show());
+    }
+    assert_eq!(std::fs::read(record.join("install.json")).unwrap(), before);
+    assert!(find_dir(&ran.install_base, "Acme-UPT-Here-2.0").is_none());
+}
+
+/// Metadata that is optional still has to be valid if it is there.
+#[cfg(unix)]
+#[test]
+fn optional_metadata_is_not_ignored_when_it_is_invalid() {
+    let Some(mirror) = TestMirror::new("invalid-meta", &mock_dists()) else {
+        return;
+    };
+    let meta = r#"{"name":"Acme-UPT-Here","version":"1.00","meta-spec":{"version":2},
+        "prereqs":{"runtime":{"requires":{"Acme::UPT::Runtime":"0"}}}}"#;
+    // What configuring leaves, and what is next to a `cpanfile` without configuring.
+    for file in ["MYMETA", "META"] {
+        for kind in ["directory", "broken", "link"] {
+            let tag = format!("{file}-{kind}");
+            let dir = if file == "MYMETA" {
+                plain_dist(mirror.tmp.path(), &tag)
+            } else {
+                let dir = cpanfile_project(&mirror, &tag, "");
+                // This is only for when there is no other.
+                let other = "---\nname: Other\nversion: '1'\nmeta-spec:\n  version: 1.4\n";
+                std::fs::write(dir.join("META.yml"), other).unwrap();
+                dir
+            };
+            let json = dir.join(format!("{file}.json"));
+            if kind == "directory" {
+                std::fs::create_dir(&json).unwrap();
+            } else {
+                std::os::unix::fs::symlink("real", &json).unwrap();
+            }
+            if kind == "link" {
+                std::fs::write(dir.join("real"), meta).unwrap();
+            }
+            let ran = mirror.run_in(&dir, &tag, &["installdeps", "."], &[]);
+            let ok = kind == "link";
+            assert_eq!(ran.code, Some(i32::from(!ok)), "{tag}: {}", ran.show());
+            assert_eq!(ran.installed("Runtime"), ok, "{tag}: {}", ran.show());
+            let named = ran.stderr.contains(&json.display().to_string());
+            assert!(ok || named, "{tag}: {}", ran.show());
+        }
+    }
+}
+
+/// `Build.PL` for something that uses no module, and does nothing.
+const PLAIN_BUILD_PL: &str = "open my $fh, '>', 'Build' or die; print $fh \"1;\\n\";";
+
+/// A build tool is only assumed when there is no metadata.
+#[test]
+fn a_build_tool_is_assumed_only_without_metadata() {
+    // It only has to be there to be installed, if the perl does not have it.
+    let tool = MockDist::new("Module-Build", "", ONLY_EUMM, &[]);
+    let Some(mirror) = TestMirror::new("tool", &[tool]) else {
+        return;
+    };
+    let has_tool = Command::new("perl")
+        .args(["-MModule::Build", "-e1"])
+        .env_remove("PERL5LIB")
+        .output()
+        .unwrap()
+        .status
+        .success();
+    let meta = |prereqs: &str| {
+        format!(
+            r#"{{"name":"Acme-UPT-Plain","version":"1.00","meta-spec":{{"version":2}},
+                "prereqs":{prereqs}}}"#
+        )
+    };
+    let assumed = Some(r#"[{"module":"Module::Build","version":"0"}]"#);
+    for (tag, meta, expected) in [
+        ("none", None, assumed),
+        ("empty", Some(meta("{}")), Some("[]")),
+        (
+            "other",
+            Some(meta(r#"{"configure":{"requires":{"File::Spec":"0"}}}"#)),
+            Some(r#"[{"module":"File::Spec","version":"0"}]"#),
+        ),
+        ("bad", Some("{ not json".to_string()), None),
+    ] {
+        let dir = mirror.tmp.path().join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Build.PL"), PLAIN_BUILD_PL).unwrap();
+        if let Some(meta) = meta {
+            std::fs::write(dir.join("META.json"), meta).unwrap();
+        }
+        let ran = mirror.run_in(&dir, tag, &["test", "."], &[]);
+        let Some(expected) = expected else {
+            assert_eq!(ran.code, Some(1), "{}", ran.show());
+            assert!(ran.stderr.contains("META.json"), "{}", ran.show());
+            assert!(!dir.join("Build").exists());
+            continue;
+        };
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        let label = if tag == "none" {
+            tag
+        } else {
+            "Acme-UPT-Plain-1.00"
+        };
+        let json = ran.run_dir.join(format!("{label}.pre-configure.json"));
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+        assert_eq!(json["prereqs"]["configure"].to_string(), expected, "{tag}");
+        let installed = ran.stdout.contains("Module-Build-1.00  install  ok");
+        assert_eq!(installed, tag == "none" && !has_tool, "{}", ran.show());
+    }
+
+    // Nothing to configure it with.
+    let dir = mirror.tmp.path().join("nothing");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ran = mirror.run_in(&dir, "nothing", &["test", "."], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let why = "no Build.PL or Makefile.PL";
+    assert!(ran.stderr.contains(why), "{}", ran.show());
 }

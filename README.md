@@ -135,13 +135,22 @@ and are handled in the order they are in.
 
 * It is configured, built, tested and installed right there, so expect files such as
   `Makefile`, `blib/` and `MYMETA.json`. `upt` itself does not write there; logs are
-  only in the run directory. It needs a `META.json` or `META.yml`, as well as a
-  `Makefile.PL` or `Build.PL`.
+  only in the run directory. It needs a `Makefile.PL` or `Build.PL`. Without a
+  `META.json` or `META.yml`, as in many working copies, it is called what its
+  directory is in the output and logs. What it really is comes from the `MYMETA.json`
+  or `MYMETA.yml` that configuring it writes. If there is none of that either, it is
+  installed without a record of it, with a warning.
 * It is never skipped, even if its version is installed: it can have changes that are
   not released.
 * Its prerequisites come from CPAN, as always, unless they are installed already. If
   they all are, nothing is fetched, not even the index of a mirror. If one of them is
   in a local directory too, put that first.
+
+What a distribution needs to be configured is what its `META.json` or `META.yml` says,
+and nothing is added to that. If it has neither, like some old ones, that is taken to be
+`Module::Build` for a `Build.PL`, or `ExtUtils::MakeMaker` for a `Makefile.PL`, and the
+rest is what configuring it finds. The same goes for `upt dist`. A file that is there but
+not valid is an error.
 
 A `SPEC` that is already current is reported as skipped, and nothing is built:
 
@@ -249,10 +258,9 @@ upt cpan installdeps ./cpanfile
   you trust. That is done like `Module::CPANfile` does it, but that need not be
   installed. What it prints is logged, and shown with `--verbose`, like the output of
   the other steps.
-* For a directory with metadata (`META.json` or `META.yml`) and a `Makefile.PL` or
-  `Build.PL`, what is in the `cpanfile` is added to what configuring it finds. With
-  only the metadata, it is added to that. With only the script, that is not run, and
-  there is a warning. A module that is in both has to satisfy both.
+* For a directory with a `Makefile.PL` or `Build.PL`, what is in the `cpanfile` is added to what configuring it finds. Without
+  metadata that is the same, and without a script it is added to what is in the
+  metadata. A module that is in both has to satisfy both.
 * For a file, only what is in there counts, whatever is next to it. It has to be called
   `cpanfile`, `cpanfile.*` or `*.cpanfile`.
 * The `configure`, `build`, `test` and `runtime` phases are used, but not `develop`.

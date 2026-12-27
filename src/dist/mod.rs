@@ -846,6 +846,24 @@ pub(crate) fn version_satisfies(required: &str, installed: &str) -> bool {
     })
 }
 
+/// Whether two version strings mean the same version to Perl, as `1.10` and
+/// `1.100` do. Strings that are not versions only match themselves.
+pub(crate) fn same_version(a: &str, b: &str) -> bool {
+    match (parse_perl_version(a), parse_perl_version(b)) {
+        (Some(a), Some(b)) => cmp_versions(&a, &b).is_eq(),
+        _ => a == b,
+    }
+}
+
+/// Order two version strings like Perl does. One that is not a version comes
+/// before any that is.
+pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_perl_version(a), parse_perl_version(b)) {
+        (Some(a), Some(b)) => cmp_versions(&a, &b),
+        (a, b) => a.is_some().cmp(&b.is_some()),
+    }
+}
+
 /// Parse a Perl version string into comparable integer components, following
 /// `version.pm`: a leading `v` or two-plus dots means dotted-decimal (each
 /// segment is one component); otherwise it is a decimal version whose fractional

@@ -121,6 +121,25 @@ conflicts with `--try-recommended`, and `--suggested` with `--try-suggested`.)
 XS, passing `PUREPERL_ONLY=1` to `Makefile.PL` or `--pureperl-only` to `Build.PL`
 at the configure step.
 
+A `SPEC` is the name of a module or, when there is no such module, of a
+distribution. Some names, such as `Moo`, are both: `--dist` takes every `SPEC`
+for a distribution, and `--module` for a module. Neither tries the other when
+there is none by that name. Prerequisites are always looked up as modules.
+
+A `SPEC` that is already current is reported as skipped, and nothing is built:
+
+* A module is current when the installed one has the version that it has in the
+  latest release, according to MetaCPAN or the mirror's index. Its version is
+  read from its source, without running it.
+* A distribution is current when all of its latest release is known to be
+  installed. That takes the record `upt` leaves of each install,
+  `.meta/<dist>-<version>/install.json` in the architecture-specific library
+  directory, which is also where `cpanm` puts its own, and the modules that perl
+  finds have to match it.
+
+`--reinstall` installs it anyway; prerequisites that are already satisfied are
+still left alone.
+
 Resolution follows `cpan.source`. With `metacpan` (the default) each SPEC goes
 through the MetaCPAN `download_url` API. With `mirror`, the mirror's own index
 (`<mirror-base-url>/modules/02packages.details.txt.gz`) is fetched once and

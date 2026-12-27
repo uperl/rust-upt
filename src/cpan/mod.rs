@@ -26,6 +26,9 @@
 //!   `--verbose` shows the output of the build steps on standard error while
 //!   they run; the logs have it either way. The steps cannot ask for input, and are
 //!   told to use their defaults, unless there is `--interactive`: see [`step::Mode`].
+//!   A distribution whose metadata says that it can be is installed without running its
+//!   `Makefile.PL` or `Build.PL`, unless there is `--no-static-install`: see
+//!   [`static_install`].
 //!
 //! * `upt cpan test <SPEC>...` does the same, with the same options, except that
 //!   each SPEC is tested and not installed. It is always built and tested, even
@@ -132,6 +135,7 @@ mod installed;
 mod metadata;
 mod pause;
 mod shell;
+mod static_install;
 mod step;
 
 /// `User-Agent` sent with every MetaCPAN request and tarball download.
@@ -367,6 +371,12 @@ struct BuildArgs {
     #[arg(long = "pure-perl", visible_alias = "pureperl")]
     pure_perl: bool,
 
+    /// Always run `Makefile.PL` or `Build.PL`. Without this, distributions with
+    /// `x_static_install` in their metadata are installed without that, and without
+    /// what they need for it, if they are eligible.
+    #[arg(long = "no-static-install")]
+    no_static_install: bool,
+
     /// Take each SPEC for a module, and fail if there is none by that name,
     /// rather than try it as a distribution. This is not about directories.
     #[arg(long, conflicts_with = "dist")]
@@ -485,10 +495,12 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             try_recommend: args.try_recommend,
             try_suggest: args.try_suggest,
             pure_perl: args.pure_perl,
+            no_static_install: args.no_static_install,
             goal,
             reinstall,
             releases: Releases::new(resolved, kind),
             started: Mutex::new(HashSet::new()),
+            building: Mutex::new(HashSet::new()),
             target: Mutex::new(None),
         };
 
@@ -1056,6 +1068,8 @@ struct Installer {
     /// Build every distribution without compiling XS, via
     /// `Distribution::with_pure_perl` (`--pure-perl`).
     pure_perl: bool,
+    /// Always run the script of a distribution (`--no-static-install`).
+    no_static_install: bool,
     /// What to do with top-level SPECs. Prerequisites are always installed.
     goal: Goal,
     /// Install top-level SPECs even when they are current (`--reinstall`).
@@ -1065,8 +1079,21 @@ struct Installer {
     /// Each distribution, or local directory, and what it was built for. One that was tested still has
     /// to be installed if something needs it, and the other way around.
     started: Mutex<HashSet<(String, Goal)>>,
+    /// The distributions that are being built right now: one, what needs it, and so on.
+    building: Mutex<HashSet<String>>,
     /// The distribution that is being handled right now, and is not to be installed.
     target: Mutex<Option<String>>,
+}
+
+/// What became of a prerequisite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Installed {
+    /// The latest release is installed, or was tried before in this run. That need not
+    /// have the version it takes: see [`Installer::check_installed`].
+    Done,
+    /// It is not there yet, because what needs it is itself built for it, or is not to be
+    /// installed.
+    LeftOut,
 }
 
 /// What a distribution is built for.
@@ -1499,7 +1526,7 @@ impl Installer {
         if let Some(meta) = meta {
             cpanfile::merge(&mut tree, &Dependencies::from_meta(meta));
         }
-        self.check_perl(&label, &found.perl_version, &tree)?;
+        self.check_perl(&label, &found.perl_version, &tree, self.no_test)?;
         let missing = self.missing(
             &self.perl,
             self.resolved_requires(&tree, self.no_test).into_iter(),
@@ -1623,14 +1650,20 @@ impl Installer {
 
     /// Fail if the perl, which has the given `version`, is not one that `tree` allows. It
     /// is the one prerequisite that cannot be installed.
-    fn check_perl(&self, label: &str, version: &str, tree: &Dependencies) -> Result<()> {
+    fn check_perl(
+        &self,
+        label: &str,
+        version: &str,
+        tree: &Dependencies,
+        no_test: bool,
+    ) -> Result<()> {
         let is_in = |dep: &Dependency| crate::dist::version_satisfies(&dep.version, version);
-        for dep in self.resolved_requires(tree, self.no_test) {
+        for dep in self.resolved_requires(tree, no_test) {
             if dep.module == "perl" && !is_in(dep) {
                 bail!("{label} needs perl {}, but this is {version}", dep.version);
             }
         }
-        for dep in applicable_conflicts(tree, self.no_test) {
+        for dep in applicable_conflicts(tree, no_test) {
             if dep.module == "perl" && is_in(dep) {
                 bail!(
                     "{label} conflicts with perl {}, and this is {version}",
@@ -1672,7 +1705,8 @@ impl Installer {
     }
 
     /// Install what is `missing` of the prerequisites in `tree`, which were found in
-    /// the `step`, and then try the optional ones.
+    /// the `step`, and then try the optional ones. Returns the modules that were left out
+    /// because of a cycle: see [`install_dep`](Self::install_dep).
     async fn install_tree(
         &self,
         client: &Client,
@@ -1681,9 +1715,13 @@ impl Installer {
         tree: &Dependencies,
         missing: Vec<Dependency>,
         no_test: bool,
-    ) -> Result<()> {
+    ) -> Result<HashSet<String>> {
+        let mut left_out = HashSet::new();
         for dep in missing {
-            self.install_dep(client, dep).await?;
+            let module = dep.module.clone();
+            if self.install_dep(client, dep).await? == Installed::LeftOut {
+                left_out.insert(module);
+            }
         }
 
         // `--try-recommended` / `--try-suggested`: attempt these, but a build
@@ -1698,7 +1736,7 @@ impl Installer {
                 eprintln!("{label}  {step}  skipped optional {module}: {err:#}");
             }
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// Why `spec`, which resolved to `release`, need not be installed, if so.
@@ -1729,10 +1767,10 @@ impl Installer {
         &'a self,
         client: &'a Client,
         dep: Dependency,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Installed>> + 'a>> {
         Box::pin(async move {
             if dep.module == "perl" || satisfied(&self.perl, &dep) {
-                return Ok(());
+                return Ok(Installed::Done);
             }
             let resolved = self
                 .releases
@@ -1749,9 +1787,18 @@ impl Installer {
                     "warning: {} is not installed, because {}-{} {why}",
                     dep.module, resolved.distribution, resolved.version
                 );
-                return Ok(());
+                return Ok(Installed::LeftOut);
             }
-            self.build_resolved(client, resolved, Goal::Install).await
+            if self
+                .building
+                .lock()
+                .unwrap()
+                .contains(&resolved.distribution)
+            {
+                return Ok(Installed::LeftOut);
+            }
+            self.build_resolved(client, resolved, Goal::Install).await?;
+            Ok(Installed::Done)
         })
     }
 
@@ -1761,7 +1808,22 @@ impl Installer {
         if !self.mark_started(&resolved.distribution, goal) {
             return Ok(());
         }
+        let distribution = resolved.distribution.clone();
+        self.building.lock().unwrap().insert(distribution.clone());
+        let result = self.build_started(client, label, resolved, goal).await;
+        // Also if it failed: it can be an optional one.
+        self.building.lock().unwrap().remove(&distribution);
+        result
+    }
 
+    /// The part of that for a release that was not built before in this run.
+    async fn build_started(
+        &self,
+        client: &Client,
+        label: String,
+        resolved: Resolved,
+        goal: Goal,
+    ) -> Result<()> {
         let (name, target) = self
             .releases
             .unpack(client, &self.run_dir, &resolved)
@@ -1810,7 +1872,7 @@ impl Installer {
                 // Before anything is installed or run.
                 let mut tree = dist.dependencies();
                 cpanfile::merge(&mut tree, &found.prereqs);
-                self.check_perl(&label, &found.perl_version, &tree)?;
+                self.check_perl(&label, &found.perl_version, &tree, self.no_test)?;
                 // What is missing is reported along with the rest.
                 self.report(&label, "cpanfile", true, 0, &[]);
                 Some(found)
@@ -1820,8 +1882,25 @@ impl Installer {
         let perl_version = cpanfile.as_ref().map(|found| found.perl_version.as_str());
         let cpanfile = cpanfile.as_ref().map(|found| &found.prereqs);
 
+        // The metadata in a local directory can be older than the rest.
+        let native = if local.is_some() || self.no_static_install {
+            None
+        } else {
+            static_install::choose(&dist).unwrap_or_else(|why| {
+                // Not a warning: this is what the script is there for.
+                if let Err(err) = logs.note(&format!("{name}: no static install: {why}")) {
+                    eprintln!("warning: {err:#}");
+                }
+                None
+            })
+        };
+
         // --- pre-configure: compute configure prerequisites, install missing.
-        let pre = dist.execute_pre_configure();
+        let pre = match native {
+            // They are only for the script.
+            Some(_) => Vec::new(),
+            None => dist.execute_pre_configure(),
+        };
         self.write_step_json(
             &name,
             "pre-configure",
@@ -1855,7 +1934,19 @@ impl Installer {
         let is_static = goal == Goal::InstallDeps
             && local.is_none()
             && meta.is_some_and(|meta| !meta.dynamic_config);
-        let mut tree = if is_static {
+        let mut tree = if let Some(native) = &native {
+            let mut tree = dist.dependencies();
+            tree.configure = Default::default();
+            // Otherwise the script would do that.
+            self.check_perl(&label, native.perl_version(), &tree, no_test)?;
+            if goal != Goal::InstallDeps {
+                let outcome = logs.run_static(native, "configure")?;
+                step::prerequisites(&mut dist)?;
+                let prereqs = crate::dist::resolved_prereqs_json(&tree);
+                self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+            }
+            tree
+        } else if is_static {
             dist.dependencies()
         } else {
             let outcome = logs.run(&dist, "configure")?;
@@ -1883,15 +1974,26 @@ impl Installer {
         if is_static {
             println!("{label}  configure  skipped (static prerequisites)");
             report_missing(&label, "configure", &missing);
+        } else if native.is_some() {
+            println!("{label}  configure  ok (static install)");
+            report_missing(&label, "configure", &missing);
         } else {
             self.report(&label, "configure", true, 0, &missing);
         }
         if let Some(version) = perl_version {
             // Configuring may have added one.
-            self.check_perl(&label, version, &tree)?;
+            self.check_perl(&label, version, &tree, self.no_test)?;
         }
-        self.install_tree(client, &label, "configure", &tree, missing, no_test)
+        let left_out = self
+            .install_tree(client, &label, "configure", &tree, missing, no_test)
             .await?;
+        if native.is_some() {
+            // There is no script that would look at these.
+            let needed = self.resolved_requires(&tree, no_test).into_iter();
+            let needed = needed.filter(|dep| !left_out.contains(&dep.module));
+            self.check_installed(&label, needed)?;
+            self.check_conflicts(&label, applicable_conflicts(&tree, no_test))?;
+        }
         if cpanfile.is_some() {
             self.check_installed(&label, self.resolved_requires(&tree, self.no_test))?;
             self.check_conflicts(&label, applicable_conflicts(&tree, self.no_test))?;
@@ -1905,7 +2007,10 @@ impl Installer {
             Goal::Install => &["build", "test", "install"],
         };
         for step in steps {
-            let outcome = logs.run(&dist, step)?;
+            let outcome = match &native {
+                Some(native) => logs.run_static(native, step)?,
+                None => logs.run(&dist, step)?,
+            };
             self.finish_step(&logs, step, &outcome, None)?;
             self.report(&label, step, true, 0, &[]);
         }
@@ -1951,7 +2056,7 @@ impl Installer {
             bail!(
                 "{step} failed for {label} (exit {code}); see {}{}",
                 logs.path().display(),
-                logs.mode.hint()
+                outcome.hint
             );
         }
         Ok(())

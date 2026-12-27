@@ -201,6 +201,26 @@ The output still goes through `upt`, so a program that wants to write to a termi
 not ask, or may show its questions late. Neither mode sets `AUTOMATED_TESTING` or anything
 else that is about which tests to run.
 
+A distribution can say in its metadata that it can be installed without running its
+`Makefile.PL` or `Build.PL`: `x_static_install`. `upt` then does that itself, following
+version 1 of [`CPAN::Static::Spec`](https://metacpan.org/pod/CPAN::Static::Spec), and
+reports `configure  ok (static install)`:
+
+* What it needs only to be configured, such as `Module::Build::Tiny`, is not installed.
+* The modules, scripts, manual pages, `share` directory and packlist go where they would
+  have gone otherwise. Its tests are run as always, with `Test::Harness`.
+* The usual way is taken if it declares another version, has `dynamic_config`, has no
+  `META.json`, comes with a `blib`, or has `.xs` or `.PL` files to build; if the perl is
+  missing one of its core modules that this takes; for one with scripts on Windows; and
+  for local directories, whose metadata can be out of date. The log says why, except for
+  directories.
+* That is decided first. A step that fails is not tried again in the usual way.
+* As there is no script that could do it, `upt` checks the perl version, the versions of
+  the prerequisites once they are installed, and `conflicts`. It fails if any of them is
+  not as the metadata says, also with `installdeps`. Only a prerequisite that cannot be
+  there yet, since the two need each other, is let through.
+* `--no-static-install` always runs the script, for prerequisites too.
+
 stdout stays terse — one line per step per distribution, plus the missing
 prerequisites listed at `pre-configure` and `configure`. Everything else goes
 under a per-run cache directory `<cache>/upt/cpan/<run-id>/` (`<run-id>` is a
@@ -251,7 +271,8 @@ fails.
 A `SPEC` is configured, once its `configure`-phase prerequisites are installed, only
 if that could change its other prerequisites. If its metadata says that they are
 static (`dynamic_config` is false), they are taken from there, and `configure` is
-reported as skipped. A `SPEC` that is a local directory, as with `install`, is always
+reported as skipped. If it is eligible for a static install, its `configure`-phase
+prerequisites are left out too. A `SPEC` that is a local directory, as with `install`, is always
 configured, since its metadata can be out of date: `upt cpan installdeps .`.
 
 This is done even if the `SPEC` is already installed. Prerequisites that are already
@@ -286,7 +307,7 @@ upt cpan installdeps ./cpanfile
   allows, and then before it installs or configures anything if it can tell by then.
 * It fails too if a module is installed, once the prerequisites are, in a version that
   the `cpanfile`, or the metadata next to it, has under `conflicts`. Without a
-  `cpanfile`, `conflicts` is not looked at.
+  `cpanfile`, `conflicts` is only looked at for a static install.
 * Options that say where a module comes from, such as `git`, `url` or `dist`, are not
   supported. The command fails, before it installs anything for the `cpanfile`, if a
   module with one is needed, even if it is installed already. With `--try-recommended`

@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use cpan_distribution_build::{BuildTool, Dependencies, Distribution};
 
 use super::metadata;
+use super::static_install::StaticInstall;
 
 /// What the steps have to do with who runs `upt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,8 @@ pub(super) struct Outcome {
     pub status: ExitStatus,
     /// Its standard output and standard error, in the order it wrote them.
     pub output: String,
+    /// What to add to the message if it failed.
+    pub hint: &'static str,
 }
 
 /// The logs that a distribution's steps are written to, and maybe the console.
@@ -127,18 +130,42 @@ impl Logs {
 
     /// Run the `command` that is the `step`, if there is one to run.
     pub fn run_command(&self, step: &str, command: Result<Command>) -> Result<Outcome> {
+        self.run_with(step, self.mode.hint(), |_| command.map(Some))
+    }
+
+    /// Run `step` of a distribution that is installed without its own script.
+    pub fn run_static(&self, install: &StaticInstall, step: &str) -> Result<Outcome> {
+        const HINT: &str = " (--no-static-install uses its Makefile.PL or Build.PL instead)";
+        self.run_with(step, HINT, |output| install.prepare(step, output))
+            .with_context(|| format!("{step} failed for {}{HINT}", self.label))
+    }
+
+    /// Run a `step`: what `prepare` does, which it tells about in the string it gets, and
+    /// then the command that it returns, if any.
+    fn run_with(
+        &self,
+        step: &str,
+        hint: &'static str,
+        prepare: impl FnOnce(&mut String) -> Result<Option<Command>>,
+    ) -> Result<Outcome> {
         // The build of a prerequisite may have run since the last step.
         let mut tee = Tee::new([&self.own, &self.run], self.publish(), self.mode.verbose)?;
         tee.write(format!("===== {}  {step} =====\n", self.name).as_bytes());
-        let command = command.map(|mut command| {
-            self.mode.apply(&mut command);
-            command
-        });
+        let mut before = String::new();
+        let command = prepare(&mut before);
+        tee.write(before.as_bytes());
         let ran = command
-            .and_then(|command| execute(command, &mut tee))
+            .and_then(|command| match command {
+                Some(mut command) => {
+                    self.mode.apply(&mut command);
+                    execute(command, &mut tee)
+                }
+                None => Ok((ExitStatus::default(), Vec::new())),
+            })
             .with_context(|| format!("starting the {step} step for {}", self.label));
         match &ran {
             Ok((_, output)) if output.ends_with(b"\n") => {}
+            Ok((_, output)) if output.is_empty() && before.ends_with('\n') => {}
             Ok(_) => tee.write(b"\n"),
             Err(err) => tee.write(format!("{err:#}\n").as_bytes()),
         }
@@ -148,7 +175,8 @@ impl Logs {
         written?;
         Ok(Outcome {
             status,
-            output: String::from_utf8_lossy(&output).into_owned(),
+            output: before + &String::from_utf8_lossy(&output),
+            hint,
         })
     }
 

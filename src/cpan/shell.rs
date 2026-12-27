@@ -7,6 +7,8 @@ use std::process::Command;
 
 use anyhow::{Result, bail};
 
+use crate::pathsearch;
+
 /// The shell to use when the environment names none, or none that works.
 const FALLBACK: &str = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
 
@@ -16,13 +18,21 @@ const FALLBACK: &str = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
 /// shell alone deals with the terminal and its signals, and its exit status is ours.
 /// It only returns there if no shell can be started. Elsewhere it returns the exit
 /// code of the shell.
+///
+/// What is in `dir` is not trusted, so the shell is found from the current directory
+/// first, and nothing in `dir` can be run in its place.
 pub(super) fn run_in(dir: &Path) -> Result<i32> {
     let shells = candidates(cfg!(windows), |name| std::env::var_os(name));
     for shell in shells {
-        eprintln!("running {} in {}", shell.to_string_lossy(), dir.display());
-        match run(Command::new(&shell).current_dir(dir)) {
+        let Some(program) = pathsearch::find_program(&shell) else {
+            let shell = shell.to_string_lossy();
+            eprintln!("warning: could not run {shell}: there is no such executable");
+            continue;
+        };
+        eprintln!("running {} in {}", program.display(), dir.display());
+        match run(Command::new(&program).current_dir(dir)) {
             Ok(code) => return Ok(code),
-            Err(err) => eprintln!("warning: could not run {}: {err}", shell.to_string_lossy()),
+            Err(err) => eprintln!("warning: could not run {}: {err}", program.display()),
         }
     }
     bail!("there is no shell to run in {}", dir.display())

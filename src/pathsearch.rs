@@ -1,6 +1,7 @@
-//! Finding external subcommand implementations on `PATH`.
+//! Finding external subcommand implementations, and other programs, on `PATH`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Look for an external subcommand implementation named `upt-<subcommand>` on `PATH`.
@@ -12,6 +13,46 @@ pub fn find_external(subcommand: &str) -> Option<PathBuf> {
     std::env::split_paths(&path)
         .filter(|dir| !dir.as_os_str().is_empty())
         .find_map(|dir| match_in_dir(&dir, &stem))
+}
+
+/// The absolute path of the executable that `program` means here: a path, or else a
+/// name to look for on `PATH`, where an empty entry is the current directory on Unix.
+///
+/// This is for a program that is to run in another directory. It is not well defined
+/// which directory [`std::process::Command`] takes a relative path or entry to be in
+/// then, and what is in the other one may not be trusted.
+pub fn find_program(program: &OsStr) -> Option<PathBuf> {
+    let program = Path::new(program);
+    let name = program.file_name()?;
+    let found = match program.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => match_in_dir(dir, name),
+        _ => program_dirs()
+            .iter()
+            .find_map(|dir| match_in_dir(dir, name)),
+    };
+    std::path::absolute(found?).ok()
+}
+
+#[cfg(unix)]
+fn program_dirs() -> Vec<PathBuf> {
+    // The default is what the C library has without a `PATH`.
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    // Not left empty, since that is no path to make absolute.
+    std::env::split_paths(&path)
+        .map(|dir| Path::new(".").join(dir))
+        .collect()
+}
+
+#[cfg(windows)]
+fn program_dirs() -> Vec<PathBuf> {
+    // Windows itself looks there before it does in `PATH`.
+    let system = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    system
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect()
 }
 
 /// Every external subcommand on `PATH`: each `upt-<name>` executable, mapped
@@ -68,16 +109,17 @@ fn subcommand_name(file_name: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn match_in_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
+fn match_in_dir(dir: &Path, stem: impl AsRef<OsStr>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
-    let candidate = dir.join(stem);
+    let candidate = dir.join(stem.as_ref());
     let meta = std::fs::metadata(&candidate).ok()?;
     (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(candidate)
 }
 
 #[cfg(windows)]
-fn match_in_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
+fn match_in_dir(dir: &Path, stem: impl AsRef<OsStr>) -> Option<PathBuf> {
+    let stem = stem.as_ref();
     let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
 
     // Honor an explicit extension if one was somehow given.
@@ -89,7 +131,11 @@ fn match_in_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
         .split(';')
         .map(str::trim)
         .filter(|ext| !ext.is_empty())
-        .map(|ext| dir.join(format!("{stem}{ext}")))
+        .map(|ext| {
+            let mut name = stem.to_os_string();
+            name.push(ext);
+            dir.join(name)
+        })
         .find(|candidate| candidate.is_file())
 }
 

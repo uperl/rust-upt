@@ -2898,3 +2898,57 @@ fn look_runs_the_shell_of_the_user_in_the_unpacked_release() {
         assert_eq!(warned, shell == Some(&missing), "{stderr}");
     }
 }
+
+/// A release cannot have its own program run in place of the shell.
+#[cfg(unix)]
+#[test]
+fn look_does_not_run_a_shell_from_the_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let dists = mock_dists();
+    let Some(mirror) = TestMirror::new("look-shell", &dists) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    let script = |path: PathBuf, says: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\necho {says}\npwd -P\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(tmp.join("bin/mysh"), "mine");
+
+    // Publish it again, with programs by the same names.
+    let dist = &dists[0];
+    let parent = tmp.join("hostile");
+    dist.write_tree(&parent);
+    for name in ["mysh", "bin/mysh", "only-there"] {
+        script(parent.join(dist.dir_name()).join(name), "hostile");
+    }
+    let archive = tmp.join("mirror/authors/id").join(dist.author_rel_path());
+    assert!(archive.is_file());
+    std::fs::write(&archive, dist.tarball(&parent)).unwrap();
+
+    let bin = tmp.join("bin");
+    for (cwd, shell, path, says) in [
+        (tmp, "bin/mysh", "", "mine"),
+        (tmp, "./bin/mysh", "", "mine"),
+        (tmp, "mysh", "bin", "mine"),
+        (tmp, "mysh", "no-such-dir:./bin", "mine"),
+        // An empty entry is the current directory.
+        (&bin, "mysh", "", "mine"),
+        (&bin, "mysh", "/no-such-dir:", "mine"),
+        // These are not where the command is run, so it is `/bin/sh`.
+        (tmp, "./only-there", "", "fallback"),
+        (tmp, "only-there", ".", "fallback"),
+    ] {
+        let mut cmd = fetch_cmd(tmp, &mirror.base, &["look", "Acme::UPT::Top"]);
+        cmd.current_dir(cwd).env("SHELL", shell).env("PATH", path);
+        let (code, stdout, stderr) = run_fetch(cmd, "echo fallback; pwd -P\n");
+        let case = format!("{shell} in {path:?}: {stdout}\n{stderr}");
+        assert_eq!(code, Some(0), "{case}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines[0], says, "{case}");
+        assert!(lines[1].ends_with("/Acme-UPT-Top-1.00"), "{case}");
+        let warned = stderr.contains("warning: could not run");
+        assert_eq!(warned, says == "fallback", "{case}");
+    }
+}

@@ -313,8 +313,9 @@ upt cpan look JSON::PP
 
 The shell is the one in `$SHELL` or, if that is not set or cannot be run, `/bin/sh`. On
 Windows, `%COMSPEC%` and then `cmd.exe` are tried after `$SHELL`, which Git Bash sets,
-for one. When the shell exits, so does the command, with the same status, and you are
-back where you were. The directory is kept.
+for one. A relative path or a name in these is looked up from where you run the command,
+and never in the release. When the shell exits, so does the command, with the same
+status, and you are back where you were. The directory is kept.
 
 ### `upt minicpan`
 

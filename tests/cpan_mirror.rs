@@ -3390,7 +3390,15 @@ fn a_static_install_is_like_one_with_the_script() {
     let mut files = installed_files(&expected.install_base);
     // Only `make install` adds to this one.
     files.retain(|name, _| !name.ends_with("perllocal.pod"));
-    assert_eq!(installed_files(&ran.install_base), files);
+    let mut installed = installed_files(&ran.install_base);
+    // Debian's `make install` sets a umask of its own, so there this one can be written
+    // by the group, whatever the umask of the user is.
+    for (name, mode) in files.iter_mut().chain(installed.iter_mut()) {
+        if name.ends_with("/.packlist") {
+            *mode &= !0o020;
+        }
+    }
+    assert_eq!(installed, files);
     let names: Vec<&str> = files.keys().map(String::as_str).collect();
     for end in ["/.packlist", "/install.json", "/later.al", "bin/acme-full"] {
         assert!(

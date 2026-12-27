@@ -196,7 +196,7 @@ struct Tee {
     logs: Vec<(PathBuf, File)>,
     copy: Option<File>,
     failed: Option<anyhow::Error>,
-    console: bool,
+    console: Option<Box<dyn Write>>,
 }
 
 impl Tee {
@@ -214,15 +214,12 @@ impl Tee {
             logs,
             copy,
             failed: None,
-            console,
+            // Standard error, so that standard output is the same as without it.
+            console: console.then(|| Box::new(io::stderr()) as Box<dyn Write>),
         })
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        // Standard error, so that standard output is the same as without it.
-        if self.console && io::stderr().write_all(bytes).is_err() {
-            self.console = false;
-        }
         let failed = &mut self.failed;
         self.logs.retain_mut(|(path, file)| {
             let Err(err) = file.write_all(bytes) else {
@@ -233,6 +230,10 @@ impl Tee {
             false
         });
         self.copy.take_if(|copy| copy.write_all(bytes).is_err());
+        // Last, because it can block, and what the logs do not have by then is
+        // lost if that is interrupted.
+        self.console
+            .take_if(|console| console.write_all(bytes).is_err());
     }
 
     fn finish(self) -> Result<()> {
@@ -243,6 +244,40 @@ impl Tee {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A console that expects what it is given to be in the logs already.
+    struct AfterLogs(Vec<PathBuf>, Vec<u8>);
+
+    impl Write for AfterLogs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.1.extend_from_slice(bytes);
+            for log in &self.0 {
+                assert_eq!(fs::read(log).unwrap(), self.1, "{}", log.display());
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_logs_are_written_before_the_console() {
+        let name = format!("upt-step-order-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Acme-1.0")).unwrap();
+        let logs = Logs::create("Acme-1.0", &dir, &dir.join("run.log"), true).unwrap();
+        let mut tee = Tee::new([&logs.own, &logs.run], logs.publish(), true).unwrap();
+        let paths = vec![logs.own.clone(), logs.copy.clone(), logs.run.clone()];
+        tee.console = Some(Box::new(AfterLogs(paths, Vec::new())));
+        tee.write(b"one\n");
+        tee.write(b"two\n");
+        assert!(tee.console.is_some());
+        tee.finish().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Whatever is at the copy's path, only that is replaced.
     #[test]

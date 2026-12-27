@@ -1900,9 +1900,9 @@ impl Installer {
         let mut tree = if let Some(native) = &native {
             let mut tree = dist.dependencies();
             tree.configure = Default::default();
+            // Otherwise the script would do that.
+            self.check_perl_version(&label, native.perl_version(), &tree, no_test)?;
             if goal != Goal::InstallDeps {
-                // Otherwise the script would do that.
-                self.check_perl_version(&label, native.perl_version(), &tree, no_test)?;
                 let outcome = logs.run_static(native, "configure")?;
                 step::prerequisites(&mut dist)?;
                 let prereqs = crate::dist::resolved_prereqs_json(&tree);

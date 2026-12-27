@@ -3550,7 +3550,8 @@ fn the_commands_do_their_part_of_a_static_install() {
         ("t/deep/no.t", "print qq(1..1\\nnot ok 1\\n);\n"),
         ("t/yes.t", PASSING[0].1),
     ];
-    const OLD: &str = r#"{"runtime":{"requires":{"perl":"7.0"}}}"#;
+    const OLD: &str = r#"{"runtime":{"requires":{"perl":"7.0","Acme::UPT::ForUse":"0"}}}"#;
+    const OLD_TEST: &str = r#"{"test":{"requires":{"perl":"7.0"}}}"#;
     let dist = |name, prereqs| MockDist::new(name, DIES, prereqs, &[]).declares("1");
     let dists = [
         MockDist::new("Acme-UPT-Goal", DIES, NEEDS, PASSING).declares("1"),
@@ -3558,6 +3559,7 @@ fn the_commands_do_their_part_of_a_static_install() {
         dist("Acme-UPT-ForUse", "{}"),
         dist("Acme-UPT-Fails", "{}").with_files(FAILING),
         dist("Acme-UPT-Future", OLD),
+        dist("Acme-UPT-FutureTest", OLD_TEST),
     ];
     let Some(mirror) = TestMirror::new("static-goals", &dists) else {
         return;
@@ -3603,8 +3605,23 @@ fn the_commands_do_their_part_of_a_static_install() {
     let ran = mirror.run("fails-n", &["install", "-n", "Acme::UPT::Fails"], &[]);
     assert_eq!(ran.code, Some(0), "{}", ran.show());
 
-    // The script is what would have checked that.
-    let ran = mirror.run("future", &["install", "Acme::UPT::Future"], &[]);
-    assert_eq!(ran.code, Some(1), "{}", ran.show());
-    assert!(ran.stderr.contains("needs perl 7.0"), "{}", ran.show());
+    // The script is what would have checked that. Nothing is installed for it.
+    for command in ["install", "test", "installdeps"] {
+        let tag = format!("future-{command}");
+        let ran = mirror.run(&tag, &[command, "Acme::UPT::Future"], &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        assert!(ran.stderr.contains("needs perl 7.0"), "{}", ran.show());
+        assert!(!ran.installed("ForUse"), "{}", ran.show());
+    }
+    // The tests are not run, so it does not matter what they need.
+    for (command, flag, code) in [
+        ("installdeps", "-v", 1),
+        ("installdeps", "-n", 0),
+        ("install", "-n", 0),
+        ("test", "-n", 1),
+    ] {
+        let tag = format!("future-test-{command}{flag}");
+        let ran = mirror.run(&tag, &[command, flag, "Acme::UPT::FutureTest"], &[]);
+        assert_eq!(ran.code, Some(code), "{}", ran.show());
+    }
 }

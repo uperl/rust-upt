@@ -80,7 +80,7 @@ impl Logs {
         })
     }
 
-    /// Make the copy in the build directory complete, and open it to add to it.
+    /// Put a complete copy in the build directory, and open it to add to it.
     /// Failing to is no reason to stop, since the log itself is elsewhere.
     fn publish(&self) -> Option<File> {
         self.try_publish()
@@ -96,12 +96,9 @@ impl Logs {
 
     fn try_publish(&self) -> io::Result<File> {
         let log = fs::read(&self.own)?;
-        // About the path itself: a symbolic link is never what was put there,
-        // and writing to it would change some other file.
+        // Always a new file, even if what is there is complete: it can be a link,
+        // symbolic or hard, and adding to that would change some other file.
         match fs::symlink_metadata(&self.copy) {
-            Ok(meta) if meta.is_file() && fs::read(&self.copy).is_ok_and(|copy| copy == log) => {
-                return File::options().append(true).open(&self.copy);
-            }
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(&self.copy)?,
             Ok(_) => fs::remove_file(&self.copy)?,
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -276,6 +273,40 @@ mod tests {
         tee.write(b"two\n");
         assert!(tee.console.is_some());
         tee.finish().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Not even if the file it is a link to has just what the log has so far.
+    #[test]
+    fn the_copy_of_the_log_is_never_another_file() {
+        let name = format!("upt-step-twin-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Acme-1.0")).unwrap();
+        let copy = dir.join("Acme-1.0/install.log");
+        let twin = dir.join("twin");
+
+        // From the archive, empty like a new log.
+        fs::write(&twin, "").unwrap();
+        fs::hard_link(&twin, &copy).unwrap();
+        let logs = Logs::create("Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
+        let mut expected = String::new();
+        for step in ["one\n", "two\n"] {
+            let before = expected.clone();
+            let paths = [&logs.own, &logs.run];
+            let mut tee = Tee::new(paths, logs.publish(), false).unwrap();
+            tee.write(step.as_bytes());
+            tee.finish().unwrap();
+            expected += step;
+            assert_eq!(fs::read_to_string(&twin).unwrap(), before);
+            assert_eq!(fs::read_to_string(&copy).unwrap(), expected);
+            logs.publish();
+
+            // From the build, the same as the log after this step.
+            fs::write(&twin, &expected).unwrap();
+            fs::remove_file(&copy).unwrap();
+            fs::hard_link(&twin, &copy).unwrap();
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

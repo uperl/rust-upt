@@ -2504,6 +2504,31 @@ fn plain_dist(parent: &Path, name: &str) -> PathBuf {
     dir
 }
 
+/// Something else can be in a directory that is called like a prerequisite.
+#[test]
+fn a_directory_without_metadata_is_not_what_it_is_called() {
+    let mut dists = mock_dists();
+    dists.push(MockDist::new("Module-Build", "", ONLY_EUMM, &[]));
+    let Some(mirror) = TestMirror::new("called", &dists) else {
+        return;
+    };
+    let dir = plain_dist(mirror.tmp.path(), "Acme-UPT-Configure");
+    let cpanfile = "on configure => sub { requires 'Acme::UPT::Configure' };";
+    std::fs::write(dir.join("cpanfile"), cpanfile).unwrap();
+    let ran = mirror.run_in(&dir, "cpanfile", &["installdeps", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.installed("Configure"), "{}", ran.show());
+    assert!(!ran.stderr.contains("is not installed"), "{}", ran.show());
+
+    // The one that is assumed. A perl that has it does not need it installed.
+    let dir = mirror.tmp.path().join("Module-Build");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Build.PL"), PLAIN_BUILD_PL).unwrap();
+    let ran = mirror.run_in(&dir, "assumed", &["test", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(!ran.stderr.contains("is not installed"), "{}", ran.show());
+}
+
 /// Metadata that is optional still has to be valid if it is there.
 #[cfg(unix)]
 #[test]

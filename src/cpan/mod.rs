@@ -965,6 +965,17 @@ impl Target {
     }
 }
 
+/// What to call something that is being built, and what it is.
+struct Subject {
+    /// What it is called in messages and logs.
+    label: String,
+    /// What its files in the run directory are called.
+    name: String,
+    /// The release that it is, if that is known. Without metadata, a local directory
+    /// has only a label, since what the directory is called says nothing for sure.
+    release: Option<Resolved>,
+}
+
 /// What is special about a distribution in a local directory.
 struct Local {
     /// Its `cpanfile`, if the prerequisites in that are wanted and it has one.
@@ -994,12 +1005,8 @@ struct Resolved {
 }
 
 impl Resolved {
-    /// `<dist>-<version>`, or only the name of a local one that does not say its
-    /// version.
+    /// `<dist>-<version>`.
     fn label(&self) -> String {
-        if self.version.is_empty() {
-            return self.distribution.clone();
-        }
         format!("{}-{}", self.distribution, self.version)
     }
 }
@@ -1067,11 +1074,11 @@ impl Installer {
             }
         }
         let dist = self.open_distribution(dir)?;
-        let release = match &dist.distribution_meta {
-            Some(meta) => local_release(meta),
-            None => release_from_directory(dir),
+        let release = dist.distribution_meta.as_ref().map(local_release);
+        let label = match &release {
+            Some(release) => release.label(),
+            None => directory_label(dir),
         };
-        let label = release.label();
         println!("{label}  local  {}", dir.display());
         // Only for the logs and such: nothing by that name is made for a build.
         let name = free_name(&self.run_dir, &label);
@@ -1079,9 +1086,14 @@ impl Installer {
             cpanfile: has_cpanfile.then_some(cpanfile),
         };
         // Nor is it to be replaced with the one from CPAN while it is built.
-        *self.target.lock().unwrap() = Some(release.distribution.clone());
+        *self.target.lock().unwrap() = release.as_ref().map(|r| r.distribution.clone());
+        let subject = Subject {
+            label,
+            name,
+            release,
+        };
         let result = self
-            .run_steps(client, &release, &name, dist, self.goal, Some(local))
+            .run_steps(client, subject, dist, self.goal, Some(local))
             .await;
         *self.target.lock().unwrap() = None;
         result
@@ -1103,7 +1115,7 @@ impl Installer {
         let release = meta.map(local_release);
         let label = match &release {
             Some(release) => release.label(),
-            None => release_from_directory(path.parent().unwrap_or(path)).label(),
+            None => directory_label(path.parent().unwrap_or(path)),
         };
         println!("{label}  local  {}", path.display());
         let name = free_name(&self.run_dir, &label);
@@ -1442,28 +1454,35 @@ impl Installer {
         println!("{label}  fetch  ok");
 
         let dist = self.open_distribution(&target)?;
-        self.run_steps(client, &resolved, &name, dist, goal, None)
-            .await
+        let subject = Subject {
+            label,
+            name,
+            release: Some(resolved),
+        };
+        self.run_steps(client, subject, dist, goal, None).await
     }
 
-    /// Run the pipeline for a `release` that is unpacked, as far as the `goal` needs.
-    /// Its files in the run directory are called `name`. A `local` one is in a
-    /// directory of the user's, where nothing but its own build writes.
+    /// Run the pipeline for a distribution that is unpacked, as far as the `goal`
+    /// needs. A `local` one is in a directory of the user's, where nothing but its own
+    /// build writes.
     async fn run_steps(
         &self,
         client: &Client,
-        release: &Resolved,
-        name: &str,
+        subject: Subject,
         mut dist: Distribution,
         goal: Goal,
         local: Option<Local>,
     ) -> Result<()> {
-        let label = release.label();
+        let Subject {
+            label,
+            name,
+            mut release,
+        } = subject;
         // `--no-test` is not about what is there to be tested.
         let no_test = self.no_test && goal != Goal::Test;
         let logs = step::Logs::create(
             &label,
-            name,
+            &name,
             &self.run_dir,
             &self.log_path,
             local.is_none().then_some(dist.root.as_path()),
@@ -1489,7 +1508,7 @@ impl Installer {
         // --- pre-configure: compute configure prerequisites, install missing.
         let pre = dist.execute_pre_configure();
         self.write_step_json(
-            name,
+            &name,
             "pre-configure",
             envelope(
                 Some(crate::dist::pre_configure_prereqs_json(&pre)),
@@ -1532,13 +1551,12 @@ impl Installer {
         };
         // Without metadata, this is the first to say what is in a local directory. It is
         // still logged by the name it started with.
-        let configured = match (&local, &dist.distribution_meta, &dist.distribution_mymeta) {
-            (Some(_), None, Some(mymeta)) => Some(local_release(mymeta)),
-            _ => None,
-        };
-        let release = configured.as_ref().unwrap_or(release);
-        if configured.is_some() {
-            *self.target.lock().unwrap() = Some(release.distribution.clone());
+        if release.is_none()
+            && let Some(mymeta) = &dist.distribution_mymeta
+        {
+            let found = local_release(mymeta);
+            *self.target.lock().unwrap() = Some(found.distribution.clone());
+            release = Some(found);
         }
         if let Some(cpanfile) = cpanfile {
             cpanfile::merge(&mut tree, cpanfile);
@@ -1583,7 +1601,9 @@ impl Installer {
 
         // The release is installed either way; without the record, the next run
         // just installs it again.
-        if let Err(err) = installed::record(&self.perl, release, &dist.root, local.is_some()) {
+        if let Some(release) = &release
+            && let Err(err) = installed::record(&self.perl, release, &dist.root, local.is_some())
+        {
             eprintln!("warning: could not record that {label} is installed: {err:#}");
         }
 
@@ -1926,19 +1946,11 @@ fn local_release(meta: &cpan_distribution_meta::Meta) -> Resolved {
     }
 }
 
-/// The release that is most likely in a local directory without metadata, going by
-/// what that is called: `Foo-Bar-1.23`, or `Foo-Bar` for one without a version.
-fn release_from_directory(dir: &Path) -> Resolved {
+/// What to call what is in a local directory without metadata: what the directory is
+/// called. Even if that is like the name of a release, it need not be that one.
+fn directory_label(dir: &Path) -> String {
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let name = file_name_part(&dir.file_name().unwrap_or_default().to_string_lossy());
-    let (distribution, version) = split_release_name(&name).unwrap_or((name, String::new()));
-    Resolved {
-        distribution,
-        version,
-        url: String::new(),
-        checksum: None,
-        archive_name: String::new(),
-    }
+    file_name_part(&dir.file_name().unwrap_or_default().to_string_lossy())
 }
 
 /// `name` as it can be part of a file name, whatever a local distribution says it is
@@ -2829,18 +2841,14 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_can_be_called_like_a_release() {
-        for (dir, distribution, version, label) in [
-            ("/no/such/Foo-Bar-1.23", "Foo-Bar", "1.23", "Foo-Bar-1.23"),
-            ("/no/such/Foo-Bar-v1.2", "Foo-Bar", "v1.2", "Foo-Bar-v1.2"),
-            ("/no/such/Foo-Bar", "Foo-Bar", "", "Foo-Bar"),
-            ("/no/such/my project", "my-project", "", "my-project"),
-            ("/", "unknown", "", "unknown"),
+    fn the_label_of_a_directory_is_what_it_is_called() {
+        for (dir, label) in [
+            ("/no/such/Foo-Bar-1.23", "Foo-Bar-1.23"),
+            ("/no/such/Foo-Bar", "Foo-Bar"),
+            ("/no/such/my project", "my-project"),
+            ("/", "unknown"),
         ] {
-            let release = release_from_directory(Path::new(dir));
-            assert_eq!(release.distribution, distribution);
-            assert_eq!(release.version, version);
-            assert_eq!(release.label(), label);
+            assert_eq!(directory_label(Path::new(dir)), label);
         }
     }
 

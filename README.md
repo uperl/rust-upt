@@ -247,7 +247,8 @@ upt cpan installdeps ./cpanfile
 
 * **A `cpanfile` is Perl code, and is run** with the selected perl, so only use one that
   you trust. That is done like `Module::CPANfile` does it, but that need not be
-  installed.
+  installed. What it prints is logged, and shown with `--verbose`, like the output of
+  the other steps.
 * For a directory with metadata (`META.json` or `META.yml`) and a `Makefile.PL` or
   `Build.PL`, what is in the `cpanfile` is added to what configuring it finds. With
   only the metadata, it is added to that. With only the script, that is not run, and

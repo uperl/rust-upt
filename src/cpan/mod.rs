@@ -965,8 +965,8 @@ impl Target {
 
 /// What is special about a distribution in a local directory.
 struct Local {
-    /// The prerequisites in its `cpanfile`, if those are wanted and it has one.
-    cpanfile: Option<Dependencies>,
+    /// Its `cpanfile`, if the prerequisites in that are wanted and it has one.
+    cpanfile: Option<PathBuf>,
 }
 
 /// What a SPEC turned out to be the name of. `Moo` could be either.
@@ -1073,12 +1073,9 @@ impl Installer {
         println!("{label}  local  {}", dir.display());
         // Only for the logs and such: nothing by that name is made for a build.
         let name = free_name(&self.run_dir, &label);
-        let mut local = Local { cpanfile: None };
-        if has_cpanfile {
-            local.cpanfile = Some(self.load_cpanfile(&label, &name, &cpanfile)?);
-            // What is missing is reported along with the rest.
-            self.report(&label, "cpanfile", true, 0, &[]);
-        }
+        let local = Local {
+            cpanfile: has_cpanfile.then_some(cpanfile),
+        };
         // Nor is it to be replaced with the one from CPAN while it is built.
         *self.target.lock().unwrap() = Some(release.distribution.clone());
         let result = self
@@ -1113,7 +1110,15 @@ impl Installer {
         };
         println!("{label}  local  {}", path.display());
         let name = free_name(&self.run_dir, &label);
-        let mut tree = self.load_cpanfile(&label, &name, path)?;
+        let logs = step::Logs::create(
+            &label,
+            &name,
+            &self.run_dir,
+            &self.log_path,
+            None,
+            self.verbose,
+        )?;
+        let mut tree = self.load_cpanfile(&logs, path)?;
         if let Some(meta) = meta {
             cpanfile::merge(&mut tree, &Dependencies::from_meta(meta));
         }
@@ -1131,27 +1136,44 @@ impl Installer {
         self.check_installed(&label, &tree)
     }
 
-    /// Run the `cpanfile` at `path`, for the distribution or project `label`, whose
-    /// files in the run directory are called `name`.
-    fn load_cpanfile(&self, label: &str, name: &str, path: &Path) -> Result<Dependencies> {
-        let evaluated = cpanfile::evaluate(&self.perl, path)?;
-        let ok = evaluated.result.is_ok();
-        let code = exit_code_parts(ok, evaluated.exit);
-        let prereqs = evaluated.result.as_ref().ok();
+    /// Run the `cpanfile` at `path`, as a step of the distribution or project that the
+    /// `logs` are for.
+    fn load_cpanfile(&self, logs: &step::Logs, path: &Path) -> Result<Dependencies> {
+        let records = self.run_dir.join(format!("{}.cpanfile.records", logs.name));
+        let records = std::path::absolute(&records)
+            .with_context(|| format!("the path of {}", records.display()))?;
+        let command = cpanfile::command(&self.perl, path, &records);
+        let mut outcome = logs.run_command("cpanfile", Ok(command))?;
+        let result = cpanfile::read(&records);
+        let ok = outcome.status.success() && result.is_ok();
+        let code = exit_code_parts(ok, outcome.status.code());
+        if let Err(err) = &result
+            && outcome.status.success()
+        {
+            // Perl had nothing to say about this one.
+            let line = format!("{err:#}");
+            logs.note(&line)?;
+            outcome.output += &format!("{line}\n");
+        }
+        let prereqs = result.as_ref().ok();
         let prereqs = prereqs.map(|found| crate::dist::resolved_prereqs_json(&found.prereqs));
         self.write_step_json(
-            name,
+            &logs.name,
             "cpanfile",
-            envelope(prereqs, &evaluated.output, code, ok),
+            envelope(prereqs, &outcome.output, code, ok),
         )?;
-        let found = match evaluated.result {
-            Ok(found) => found,
-            Err(err) => {
-                self.report(label, "cpanfile", false, code, &[]);
-                return Err(err.context(format!("{} failed", path.display())));
-            }
+        let failed = || {
+            self.report(&logs.label, "cpanfile", false, code, &[]);
+            format!(
+                "cpanfile failed for {} (exit {code}); see {}",
+                logs.label,
+                logs.path().display()
+            )
         };
-        eprint!("{}", evaluated.output);
+        let found = result.with_context(failed)?;
+        if !ok {
+            bail!(failed());
+        }
         for warning in &found.warnings {
             eprintln!("warning: {}: {warning}", path.display());
         }
@@ -1379,6 +1401,17 @@ impl Installer {
             self.verbose,
         )?;
 
+        let cpanfile = match local.as_ref().and_then(|local| local.cpanfile.as_ref()) {
+            Some(path) => {
+                let tree = self.load_cpanfile(&logs, path)?;
+                // What is missing is reported along with the rest.
+                self.report(&label, "cpanfile", true, 0, &[]);
+                Some(tree)
+            }
+            None => None,
+        };
+        let cpanfile = cpanfile.as_ref();
+
         // --- pre-configure: compute configure prerequisites, install missing.
         let pre = dist.execute_pre_configure();
         self.write_step_json(
@@ -1391,7 +1424,6 @@ impl Installer {
                 true,
             ),
         )?;
-        let cpanfile = local.as_ref().and_then(|local| local.cpanfile.as_ref());
         let more = cpanfile.map_or(&[][..], |tree| &tree.configure.requires);
         let missing = self.missing(&dist.perl, pre.iter().chain(more));
         self.report(&label, "pre-configure", true, 0, &missing);

@@ -77,10 +77,15 @@ impl Logs {
     /// Run `step` of `dist`. A step that cannot be started is an error, which is
     /// logged too, but one that fails is not.
     pub fn run(&self, dist: &Distribution, step: &str) -> Result<Outcome> {
+        self.run_command(step, command(dist, step))
+    }
+
+    /// Run the `command` that is the `step`, if there is one to run.
+    pub fn run_command(&self, step: &str, command: Result<Command>) -> Result<Outcome> {
         // The build of a prerequisite may have run since the last step.
         let mut tee = Tee::new([&self.own, &self.run], self.publish(), self.verbose)?;
         tee.write(format!("===== {}  {step} =====\n", self.name).as_bytes());
-        let ran = command(dist, step)
+        let ran = command
             .and_then(|command| execute(command, &mut tee))
             .with_context(|| format!("starting the {step} step for {}", self.label));
         match &ran {
@@ -96,6 +101,13 @@ impl Logs {
             status,
             output: String::from_utf8_lossy(&output).into_owned(),
         })
+    }
+
+    /// Add a `line` that is not from the output of a step to the logs.
+    pub fn note(&self, line: &str) -> Result<()> {
+        let mut tee = Tee::new([&self.own, &self.run], self.publish(), false)?;
+        tee.write(format!("{line}\n").as_bytes());
+        tee.finish()
     }
 
     /// Put a complete copy in the build directory, and open it to add to it.

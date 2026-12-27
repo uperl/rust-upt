@@ -2093,3 +2093,63 @@ fn cpanfile_and_metadata() {
     );
     assert!(ran.installed("Build") && !ran.installed("Runtime"));
 }
+
+#[test]
+fn cpanfile_output_is_logged_like_that_of_a_step() {
+    let Some(mirror) = TestMirror::new("cpanfile-log", &mock_dists()) else {
+        return;
+    };
+    let good = "print \"to stdout\\n\"; warn \"to stderr\\n\";\n";
+    let only = cpanfile_project(&mirror, "only", good);
+    let bad = cpanfile_project(&mirror, "bad", &format!("{good}die 'no good';"));
+    let version = cpanfile_project(&mirror, "version", "requires 'A', 'latest';");
+    let both = local_dist(mirror.tmp.path(), &here_dist());
+    std::fs::write(both.join("cpanfile"), good).unwrap();
+
+    for (dir, name, seen) in [
+        (&only, "only", &["to stdout", "to stderr"][..]),
+        (&both, "Acme-UPT-Here-1.00", &["to stdout", "to stderr"]),
+        (&bad, "bad", &["to stdout", "to stderr", "no good at"]),
+        (&version, "version", &["\"latest\" for A is not valid"]),
+    ] {
+        for verbose in [false, true] {
+            let args = if verbose { "-v" } else { "-n" };
+            let ran = mirror.run_in(dir, name, &["installdeps", args, "."], &[]);
+            let ok = !["bad", "version"].contains(&name);
+            assert_eq!(ran.code, Some(i32::from(!ok)), "{}", ran.show());
+
+            let own = ran.run_dir.join(format!("{name}.install.log"));
+            for log in [&own, &ran.run_dir.join("install.log")] {
+                let text = std::fs::read_to_string(log).unwrap();
+                let header = format!("===== {name}  cpanfile =====\n");
+                assert!(text.contains(&header), "{text}");
+                assert!(seen.iter().all(|s| text.contains(s)), "{text}");
+                assert_eq!(text.contains("  configure ====="), name.starts_with("Acme"));
+            }
+            assert!(!ran.stdout.contains("to std"), "{}", ran.show());
+            assert_eq!(
+                ran.stderr.contains("to stdout"),
+                verbose && name != "version"
+            );
+            assert_eq!(
+                ran.stderr.contains("to stderr"),
+                verbose && name != "version"
+            );
+            if !ok {
+                assert!(ran.stderr.contains(own.to_str().unwrap()), "{}", ran.show());
+                assert!(ran.stderr.contains(seen.last().unwrap()), "{}", ran.show());
+            }
+            let json = ran.run_dir.join(format!("{name}.cpanfile.json"));
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+            assert_eq!(json["success"], ok);
+            let output = json["output"].as_str().unwrap();
+            assert!(seen.iter().all(|s| output.contains(s)), "{output}");
+            assert!(
+                !ran.run_dir
+                    .join(format!("{name}.cpanfile.records"))
+                    .exists()
+            );
+        }
+    }
+}

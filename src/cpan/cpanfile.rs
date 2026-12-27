@@ -5,10 +5,12 @@
 //! `Module::CPANfile`, but needs nothing to be installed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use cpan_distribution_build::{Dependencies, Dependency, Perl, PhaseDependencies};
 
 const SCRIPT: &str = include_str!("cpanfile.pl");
@@ -23,14 +25,6 @@ pub(super) struct Cpanfile {
     pub warnings: Vec<String>,
 }
 
-/// How running one went.
-pub(super) struct Evaluated {
-    pub result: Result<Cpanfile>,
-    /// What it printed, on either stream.
-    pub output: String,
-    pub exit: Option<i32>,
-}
-
 /// Whether a file is a `cpanfile`, going by its name: `cpanfile`, or e.g.
 /// `cpanfile.dev` or `dev.cpanfile`. Nothing else is to be run by accident.
 pub(super) fn is_cpanfile(path: &Path) -> bool {
@@ -41,32 +35,30 @@ pub(super) fn is_cpanfile(path: &Path) -> bool {
         })
 }
 
-/// Run the `cpanfile` at the absolute `path`, in its directory.
-pub(super) fn evaluate(perl: &Perl, path: &Path) -> Result<Evaluated> {
+/// The command to run the `cpanfile` at the absolute `path`, in its directory. What is
+/// in it goes to the file `records`, for [`read`].
+pub(super) fn command(perl: &Perl, path: &Path, records: &Path) -> Command {
     let dir = path.parent().unwrap_or(path);
-    let out = perl
-        .clone()
-        .with_current_dir(dir)
-        .perl_command()
+    let mut command = perl.clone().with_current_dir(dir).perl_command();
+    command
         .args(["-e", SCRIPT])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("running perl for {}", path.display()))?;
-    let output = String::from_utf8_lossy(&out.stderr).into_owned();
-    let result = if out.status.success() {
-        parse(&String::from_utf8_lossy(&out.stdout))
-    } else {
-        Err(anyhow!("{}", output.trim_end()))
-    };
-    Ok(Evaluated {
-        result,
-        output,
-        exit: out.status.code(),
-    })
+        .args([path, records])
+        .stdin(Stdio::null());
+    command
 }
 
-/// Read what the script prints.
+/// Read, and remove, the file `records` that [`command`] left.
+pub(super) fn read(records: &Path) -> Result<Cpanfile> {
+    let text = match fs::read_to_string(records) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", records.display())),
+    };
+    let _ = fs::remove_file(records);
+    parse(&text)
+}
+
+/// Read what the script writes.
 fn parse(records: &str) -> Result<Cpanfile> {
     let mut found = Cpanfile::default();
     // By phase and relation. The last one for a module counts.
@@ -97,6 +89,7 @@ fn parse(records: &str) -> Result<Cpanfile> {
                 .warnings
                 .push(format!("the option `{name}` of {module} is ignored")),
             ["mirror", url] => found.warnings.push(format!("the mirror {url} is ignored")),
+            ["error", error] => bail!("{}", error.trim_end()),
             ["done"] => done = true,
             _ => bail!("unexpected output from perl"),
         }
@@ -175,9 +168,7 @@ pub(super) fn merge(tree: &mut Dependencies, more: &Dependencies) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::path::PathBuf;
-    use std::process::Command;
 
     /// A directory with a `cpanfile`, deleted when dropped.
     struct Dir(PathBuf);
@@ -192,8 +183,16 @@ mod tests {
             Dir(dir)
         }
 
-        fn evaluate(&self) -> Evaluated {
-            evaluate(&Perl::with_perl("perl"), &self.0.join("cpanfile")).unwrap()
+        /// What is in it, and what it printed.
+        fn evaluate(&self) -> (Result<Cpanfile>, String) {
+            let records = self.0.join("records");
+            let out = command(&Perl::with_perl("perl"), &self.0.join("cpanfile"), &records)
+                .output()
+                .unwrap();
+            let found = read(&records);
+            assert!(!records.exists());
+            let text = [out.stdout, out.stderr].concat();
+            (found, String::from_utf8(text).unwrap())
         }
     }
 
@@ -268,9 +267,9 @@ feature short => sub { requires 'F::Short' };
             return;
         }
         let dir = Dir::new("full", FULL);
-        let evaluated = dir.evaluate();
-        assert_eq!(evaluated.output, "noise\n");
-        let found = evaluated.result.unwrap();
+        let (found, output) = dir.evaluate();
+        assert_eq!(output, "noise\n");
+        let found = found.unwrap();
         let expected = "\
 build requires B::On 0
 build requires B::Short 0
@@ -337,7 +336,7 @@ test requires T::Short 2";
         let text = "mirror 'http://example.com/';\n\
                     requires 'A', '1', git => 'git://example.com/a.git', ref => 'x';\n\
                     on tset => sub { requires 'B' };\n__END__\nnot perl\n";
-        let found = Dir::new("ignored", text).evaluate().result.unwrap();
+        let found = Dir::new("ignored", text).evaluate().0.unwrap();
         assert_eq!(list(&found.prereqs), ["runtime requires A 1"]);
         assert_eq!(
             found.warnings,
@@ -350,7 +349,7 @@ test requires T::Short 2";
             .map(String::from)
             .to_vec()
         );
-        let empty = Dir::new("empty", "").evaluate().result.unwrap();
+        let empty = Dir::new("empty", "").evaluate().0.unwrap();
         assert!(list(&empty.prereqs).is_empty() && empty.warnings.is_empty());
     }
 
@@ -368,7 +367,7 @@ test requires T::Short 2";
             ("osname", "osname 'MSWin32';", "osname is not supported"),
         ] {
             let dir = Dir::new(tag, text);
-            let err = format!("{:#}", dir.evaluate().result.unwrap_err());
+            let err = format!("{:#}", dir.evaluate().0.unwrap_err());
             assert!(err.contains(expected), "{tag}: {err}");
         }
     }

@@ -345,10 +345,16 @@ and with `cpanm`:
 cpanm --mirror file:///home/me/minicpan --mirror-only Foo::Bar
 ```
 
-The mirror has `modules/02packages.details.txt.gz`, and the archives that this index
-refers to in `authors/id/`, both as they are upstream. That is all those two need.
-There are no other releases, and nothing else for other clients; `cpanm --verify`
-does not work, as there are no `CHECKSUMS`.
+The mirror has `modules/02packages.details.txt.gz` and, in `authors/id/`, the archives
+that this index refers to and the `CHECKSUMS` of each directory with any of them, all
+as they are upstream. That is all those two need, also for `cpanm --verify`. (That needs
+`Module::Signature`: without it, `cpanm` has a warning, and does not verify anything.)
+There are no other releases, and nothing else for other clients.
+
+`CHECKSUMS` are copied unchanged, whether signed or not, so they also list archives that
+the mirror does not have. `upt` itself neither verifies archives with them nor checks
+their signatures. If they do not have the right checksum of an archive in the index,
+there is a warning.
 
 The upstream is `cpan.mirror-base-url`, whatever `cpan.source` is, unless
 `--mirror-base-url` gives another: an `http(s)://`, `ftp://` or `file://` URL, or the
@@ -357,13 +363,20 @@ update, as in the example above, `https://www.cpan.org/` is used instead. If
 `--mirror-base-url` is the mirror to update, that is an error.
 
 Run it again to update the mirror. Only archives that are missing or damaged are
-downloaded. The new index is put in place once they are all there, and after that
-the archives it does not refer to are removed. If anything fails, so does the
-command. The mirror can still be used with the index it had, and another run goes on
-from there.
+downloaded, and only `CHECKSUMS` that are missing or changed, or that do not have all
+the archives of the index in their directory. The new index is put in place once they
+are all there, together with the `CHECKSUMS` that replace others, and after that what
+the index does not refer to is removed. If anything fails, such as when the upstream
+does not have some `CHECKSUMS`, so does the command. The mirror can still be used with
+the index and `CHECKSUMS` it had, and another run goes on from there. If a run is
+interrupted while it replaces those, the next one first puts the old ones back.
 
-Only archives that belong to the mirror are removed: those `upt minicpan`
-downloaded, or found there when an index referred to them. If you use it on a mirror
+A mirror that an earlier `upt` made without `CHECKSUMS` gets them the next time it is
+updated. That earlier `upt` cannot update it anymore.
+
+Only archives and `CHECKSUMS` that belong to the mirror are removed: those `upt minicpan`
+downloaded, or found there when an index referred to them. `CHECKSUMS` stay as long as
+the index refers to any archive in their directory. If you use it on a mirror
 made by another tool, that mirror's older releases stay, unless you use
 `--prune-untracked`. The list is in `.upt-minicpan/` in the mirror; leave that there.
 `authors/id` can be a symbolic link, to have the archives elsewhere, but nothing is
@@ -376,8 +389,8 @@ These options are about what is removed. They can be combined:
 * `--prune-dry-run` lists what would be removed, and does not remove it. The mirror is
   still updated, unless there is `--prune-only` too: then nothing is changed at all.
 * `--prune-untracked` also removes **everything else** in the mirror's `authors/` and
-  `modules/`: all files there that are neither the index nor archives it refers to,
-  such as `CHECKSUMS`. Files outside of those two are left alone, and symbolic links
+  `modules/`: all files there that are neither the index, nor archives it refers to, nor
+  the `CHECKSUMS` for those. Files outside of those two are left alone, and symbolic links
   are not followed. It still updates the mirror first, without `--prune-only`. It
   refuses to work if either directory exists but there is no index yet.
 

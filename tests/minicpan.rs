@@ -5,9 +5,10 @@
 //! as the CPAN mirror, so nothing here gets to the real one.
 //!
 //! Installing from the result requires `perl`, `make` and `tar` on `PATH`, and
-//! `cpanm` for the part about that; those are skipped otherwise.
+//! `cpanm` for the part about that; those are skipped otherwise. With
+//! `UPT_TEST_REQUIRE_CPANM` set, as in CI, they fail instead.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,29 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The `CHECKSUMS` for these files, by name and content. PAUSE signs those it makes; the
+/// signature here is not a real one.
+fn checksums(files: &[(&str, &[u8])], signed: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let mut entries = String::new();
+    for (name, content) in files {
+        let sha256 = hex::encode(Sha256::digest(content));
+        let size = content.len();
+        entries += &format!(
+            "  '{name}' => {{\n    'sha256' => '{sha256}',\n    'size' => {size}\n  }},\n"
+        );
+    }
+    let text = format!("# CHECKSUMS file written by a test\n$cksum = {{\n{entries}}};\n");
+    if !signed {
+        return text;
+    }
+    format!(
+        "0&&<<''; # this PGP-signed message is also valid perl\n\
+         -----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n{text}__END__\n\
+         -----BEGIN PGP SIGNATURE-----\n\nnot really\n-----END PGP SIGNATURE-----\n"
+    )
 }
 
 /// An upstream, a home directory and a mirror to be.
@@ -111,6 +135,7 @@ const ONE: &str = "A/AC/ACME/One-1.00.tar.gz";
 const TWO: &str = "A/AC/ACME/Two-1.00.tgz";
 const TWO_NEW: &str = "A/AC/ACME/Two-1.01.tgz";
 const ZIP: &str = "B/BO/BOB/sub/Zip-1.00.zip";
+const ZIP_SUMS: &str = "authors/id/B/BO/BOB/sub/CHECKSUMS";
 
 impl Fixture {
     fn new(tag: &str) -> Self {
@@ -153,7 +178,32 @@ impl Fixture {
         write(&self.upstream.join("authors/id").join(path), &gz(path));
     }
 
-    /// Give the upstream an index with these packages and archives.
+    /// Write the upstream's `CHECKSUMS` for what is in each directory with archives.
+    /// Only those of `LOCAL` are not signed.
+    fn checksums(&self) {
+        let root = self.upstream.join("authors/id");
+        let mut dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for path in files(&root) {
+            let (dir, name) = path.rsplit_once('/').unwrap();
+            if name != "CHECKSUMS" {
+                dirs.entry(dir.to_string()).or_default().push(name.into());
+            }
+        }
+        for (dir, names) in dirs {
+            let content = |name| std::fs::read(root.join(&dir).join(name)).unwrap();
+            let contents: Vec<Vec<u8>> = names.iter().map(content).collect();
+            let files: Vec<(&str, &[u8])> = names
+                .iter()
+                .zip(&contents)
+                .map(|(name, content)| (name.as_str(), content.as_slice()))
+                .collect();
+            let text = checksums(&files, !dir.ends_with("/LOCAL"));
+            std::fs::write(root.join(&dir).join("CHECKSUMS"), text).unwrap();
+        }
+    }
+
+    /// Give the upstream an index with these packages and archives, and `CHECKSUMS` for
+    /// all the archives it has by now.
     fn index(&self, packages: &[(&str, &str)]) {
         let mut index = PackageDetails::new();
         for (package, path) in packages {
@@ -161,6 +211,7 @@ impl Fixture {
             index.add_entry(entry).unwrap();
         }
         write(&self.upstream.join(INDEX), &index.to_gz_bytes().unwrap());
+        self.checksums();
     }
 
     fn upt(&self) -> Command {
@@ -217,16 +268,40 @@ impl Fixture {
         self.mirror.join("authors/id").join(path)
     }
 
-    /// Assert that the mirror has the upstream's index and exactly these archives.
+    /// The directories in the mirror that have `CHECKSUMS`.
+    fn sums(&self) -> Vec<String> {
+        files(&self.mirror.join("authors/id"))
+            .iter()
+            .filter_map(|path| path.strip_suffix("/CHECKSUMS"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Assert that the `CHECKSUMS` in `dir` are those that the upstream has.
+    fn same_sums(&self, dir: &str) {
+        let path = format!("authors/id/{dir}/CHECKSUMS");
+        let read = |root: &Path| std::fs::read(root.join(&path)).unwrap();
+        assert!(read(&self.mirror) == read(&self.upstream), "{dir}");
+    }
+
+    /// Assert that the mirror has the upstream's index and exactly these archives, and
+    /// `CHECKSUMS` for all that the index has.
     fn has(&self, archives: &[&str]) {
         let read = |dir: &Path| std::fs::read(dir.join(INDEX)).unwrap();
         assert!(read(&self.mirror) == read(&self.upstream), "another index");
         self.has_archives(archives);
+        let index = PackageDetails::load_bytes(&read(&self.mirror)).unwrap();
+        for entry in index.entries() {
+            let sums = self.in_mirror(entry.path()).with_file_name("CHECKSUMS");
+            assert!(sums.is_file(), "{}", sums.display());
+        }
     }
 
     fn has_archives(&self, archives: &[&str]) {
         let expected: BTreeSet<String> = archives.iter().map(|path| path.to_string()).collect();
-        assert_eq!(files(&self.mirror.join("authors/id")), expected);
+        let mut found = files(&self.mirror.join("authors/id"));
+        found.retain(|path| !path.ends_with("/CHECKSUMS"));
+        assert_eq!(found, expected);
     }
 }
 
@@ -243,7 +318,7 @@ fn has_only_the_index_and_its_archives() {
     let state = files(&fixture.mirror.join(".upt-minicpan"));
     let expected = ["lock", "state.json"].map(str::to_string);
     assert_eq!(state, BTreeSet::from(expected));
-    assert_eq!(files(&fixture.mirror).len(), 3 + 1 + 2);
+    assert_eq!(files(&fixture.mirror).len(), 3 + 2 + 1 + 2);
 }
 
 #[test]
@@ -379,7 +454,7 @@ fn an_unusable_index_changes_nothing() {
     fixture.index(&[]);
     fixture.update().failed("no packages");
     fixture.index(&[("One", "../../../escaped.tar.gz")]);
-    fixture.update().failed("unsafe archive path");
+    fixture.update().failed("unsafe path");
     std::fs::remove_file(fixture.upstream.join(INDEX)).unwrap();
     fixture.update().failed("package index");
 
@@ -437,7 +512,9 @@ fn unpruned(tag: &str) -> Fixture {
     ran.lines(&[
         &two,
         &zip,
+        &format!("would prune: {ZIP_SUMS}"),
         "archives: 1 (0 downloaded, 0 B; 1 reused; 2 to prune)",
+        "checksums: 1 (0 downloaded, 0 B; 1 reused; 1 to prune)",
     ]);
     // The rest of the update was real.
     fixture.has(&[ONE, TWO, ZIP]);
@@ -460,16 +537,22 @@ fn prune_only_goes_by_the_index_in_the_mirror() {
     let zip = format!("would prune: authors/id/{ZIP}");
     for _ in 0..2 {
         let ran = fixture.minicpan(&["--prune-only", "--prune-dry-run"]);
-        ran.lines(&[&two, &zip, "archives: 1 (2 to prune)"]);
+        ran.lines(&[
+            &two,
+            &zip,
+            &format!("would prune: {ZIP_SUMS}"),
+            "archives: 1 (2 to prune)",
+            "checksums: 1 to prune",
+        ]);
         assert!((files(&fixture.mirror), state()) == before);
     }
 
     let ran = fixture.minicpan(&["--prune-only"]);
-    ran.lines(&["archives: 1 (2 pruned)"]);
+    ran.lines(&["archives: 1 (2 pruned)", "checksums: 1 pruned"]);
     fixture.has_archives(&[ONE, own]);
     assert!(std::fs::read(fixture.mirror.join(INDEX)).unwrap() == index);
     let ran = fixture.minicpan(&["--prune-only"]);
-    ran.lines(&["archives: 1 (0 pruned)"]);
+    ran.lines(&["archives: 1 (0 pruned)", "checksums: 0 pruned"]);
 }
 
 #[test]
@@ -513,24 +596,30 @@ fn prune_untracked_removes_what_is_not_part_of_the_mirror() {
     let two = format!("would prune: authors/id/{TWO}");
     let zip = format!("would prune: authors/id/{ZIP}");
     let size = gz(new).len();
+    let sums = std::fs::read(fixture.in_mirror("C/CA/CAROL/CHECKSUMS")).unwrap();
+    let sums = sums.len();
     ran.lines(&[
         &two,
         &zip,
+        &format!("would prune: {ZIP_SUMS}"),
         "would prune: authors/01mailrc.txt.gz",
         "would prune: authors/empty/",
         &format!("would prune: {old}"),
         "would prune: modules/x/y",
         "would prune: modules/x/",
         &format!("archives: 2 (1 downloaded, {size} B; 1 reused; 2 to prune)"),
+        &format!("checksums: 2 (1 downloaded, {sums} B; 1 reused; 1 to prune)"),
         "untracked: 3 to prune",
     ]);
     let mut expected = before;
     expected.insert(format!("authors/id/{new}"));
+    expected.insert("authors/id/C/CA/CAROL/CHECKSUMS".to_string());
     assert_eq!(files(&fixture.mirror), expected);
 
     let ran = fixture.update_with(&["--prune-untracked"]);
     ran.lines(&[
         "archives: 2 (0 downloaded, 0 B; 2 reused; 2 pruned)",
+        "checksums: 2 (0 downloaded, 0 B; 2 reused; 1 pruned)",
         "untracked: 3 pruned",
     ]);
     fixture.has(&[ONE, new]);
@@ -539,6 +628,8 @@ fn prune_untracked_removes_what_is_not_part_of_the_mirror() {
         ".upt-minicpan/state.json",
         &format!("authors/id/{ONE}"),
         &format!("authors/id/{new}"),
+        "authors/id/A/AC/ACME/CHECKSUMS",
+        "authors/id/C/CA/CAROL/CHECKSUMS",
         INDEX,
     ];
     let expected = expected.iter().chain(&rest).map(|path| path.to_string());
@@ -548,7 +639,11 @@ fn prune_untracked_removes_what_is_not_part_of_the_mirror() {
 
     write(&fixture.mirror.join("modules/06perms.txt"), b"mine");
     let ran = fixture.minicpan(&["--prune-only", "--prune-untracked"]);
-    ran.lines(&["archives: 2 (0 pruned)", "untracked: 1 pruned"]);
+    ran.lines(&[
+        "archives: 2 (0 pruned)",
+        "checksums: 0 pruned",
+        "untracked: 1 pruned",
+    ]);
     fixture.update().counts(0, 2, 0);
 }
 
@@ -558,10 +653,14 @@ fn prune_untracked_for_a_mirror_from_another_tool() {
     let mut fixture = Fixture::usual("other");
     fixture.mirror = fixture.upstream.clone();
     let ran = fixture.minicpan(&["--prune-only"]);
-    ran.lines(&["archives: 3 (0 pruned)"]);
+    ran.lines(&["archives: 3 (0 pruned)", "checksums: 0 pruned"]);
     let ran = fixture.minicpan(&["--prune-only", "--prune-untracked"]);
-    ran.lines(&["archives: 3 (0 pruned)", "untracked: 1 pruned"]);
-    fixture.has_archives(&[ONE, TWO, ZIP]);
+    ran.lines(&[
+        "archives: 3 (0 pruned)",
+        "checksums: 0 pruned",
+        "untracked: 1 pruned",
+    ]);
+    fixture.has(&[ONE, TWO, ZIP]);
 }
 
 #[test]
@@ -606,6 +705,7 @@ fn prune_untracked_does_not_follow_symbolic_links() {
     let ran = fixture.update_with(&["--prune-untracked"]);
     ran.lines(&[
         "archives: 3 (0 downloaded, 0 B; 3 reused; 0 pruned)",
+        "checksums: 2 (0 downloaded, 0 B; 2 reused; 0 pruned)",
         "untracked: 1 pruned",
     ]);
     fixture.has(&[ONE, TWO, ZIP, "mine"]);
@@ -624,6 +724,7 @@ fn pruning_does_not_follow_a_link_in_place_of_a_directory() {
     write(&external, b"mine");
     let parent = fixture.mirror.join("authors/id/B/BO");
     std::fs::remove_dir_all(&parent).unwrap();
+    std::fs::write(elsewhere.join("BOB/sub/CHECKSUMS"), "mine").unwrap();
     std::os::unix::fs::symlink(&elsewhere, &parent).unwrap();
 
     // The other obsolete archive is still removed, once.
@@ -635,8 +736,9 @@ fn pruning_does_not_follow_a_link_in_place_of_a_directory() {
         &["--prune-only", "--prune-untracked"],
     ] {
         let ran = fixture.minicpan(args);
-        ran.failed("1 obsolete files could not be removed");
+        ran.failed("2 obsolete files could not be removed");
         ran.failed("B/BO is a symbolic link");
+        assert!(elsewhere.join("BOB/sub/CHECKSUMS").exists());
         assert_eq!(std::fs::read(&external).unwrap(), b"mine");
         assert!(parent.is_symlink());
         assert!(!fixture.in_mirror(TWO).exists());
@@ -646,8 +748,273 @@ fn pruning_does_not_follow_a_link_in_place_of_a_directory() {
     std::fs::remove_file(&parent).unwrap();
     write(&fixture.in_mirror(ZIP), b"PK");
     let ran = fixture.minicpan(&["--prune-only"]);
-    ran.lines(&["archives: 1 (1 pruned)"]);
+    ran.lines(&["archives: 1 (1 pruned)", "checksums: 0 pruned"]);
     fixture.has(&[ONE]);
+}
+
+const ACME: &str = "A/AC/ACME";
+
+/// What the upstream has, signed or not, with entries for what the mirror does not have.
+#[test]
+fn checksums_are_those_of_the_upstream() {
+    let fixture = Fixture::usual("sums");
+    let local = "L/LO/LOCAL/Mine-1.00.tar.gz";
+    fixture.archive(local);
+    fixture.index(&[("One", ONE), ("Two", TWO), ("Zip", ZIP), ("Mine", local)]);
+    let ran = fixture.update();
+    ran.counts(4, 0, 0);
+    // Two of the archives share one.
+    assert!(ran.stdout.contains("\nchecksums: 3 (3 downloaded, "));
+    let dirs = [ACME, "B/BO/BOB/sub", "L/LO/LOCAL"];
+    assert_eq!(fixture.sums(), dirs);
+    dirs.iter().for_each(|dir| fixture.same_sums(dir));
+    let read = |dir| std::fs::read_to_string(fixture.in_mirror(dir).join("CHECKSUMS")).unwrap();
+    assert!(read(ACME).contains("-----BEGIN PGP SIGNATURE-----"));
+    assert!(read(ACME).contains("One-0.99.tar.gz"));
+    assert!(!read("L/LO/LOCAL").contains("PGP"));
+}
+
+/// A later one is only of use if it has something that this one does not.
+#[test]
+fn checksums_are_refreshed_when_archives_need_it() {
+    let fixture = Fixture::usual("refresh");
+    fixture.update().counts(3, 0, 0);
+    let upstream = |dir: &str| {
+        fixture
+            .upstream
+            .join("authors/id")
+            .join(dir)
+            .join("CHECKSUMS")
+    };
+    let before = std::fs::read(fixture.in_mirror(ACME).join("CHECKSUMS")).unwrap();
+    // Not even looked at.
+    std::fs::remove_file(upstream("B/BO/BOB/sub")).unwrap();
+    fixture.archive("A/AC/ACME/Unrelated-1.00.tar.gz");
+    fixture.checksums();
+    std::fs::remove_file(upstream("B/BO/BOB/sub")).unwrap();
+    let ran = fixture.update();
+    ran.counts(0, 3, 0);
+    assert!(ran.stdout.contains("\nchecksums: 2 (0 downloaded, "));
+    let after = std::fs::read(fixture.in_mirror(ACME).join("CHECKSUMS")).unwrap();
+    assert!(after == before);
+
+    // A new archive in the same directory.
+    fixture.archive(TWO_NEW);
+    fixture.index(&[("One", ONE), ("Two", TWO_NEW), ("Zip", ZIP)]);
+    let ran = fixture.update();
+    ran.counts(1, 2, 1);
+    assert!(ran.stdout.contains("\nchecksums: 2 (1 downloaded, "));
+    fixture.same_sums(ACME);
+
+    // Those that are missing, damaged or changed.
+    let sums = fixture.in_mirror(ACME).join("CHECKSUMS");
+    let changed = std::fs::read_to_string(&sums).unwrap() + "\n";
+    for bad in [None, Some(""), Some("<html>Sorry</html>"), Some(&changed)] {
+        std::fs::remove_file(&sums).unwrap();
+        if let Some(bad) = bad {
+            std::fs::write(&sums, bad).unwrap();
+        }
+        fixture.update().counts(0, 3, 0);
+        fixture.same_sums(ACME);
+    }
+}
+
+/// The mirror can still be used with those it had, and nothing is pruned.
+#[test]
+fn an_update_without_all_checksums_fails() {
+    let fixture = Fixture::usual("no-sums");
+    fixture.update().counts(3, 0, 0);
+    let index = std::fs::read(fixture.mirror.join(INDEX)).unwrap();
+    let sums = std::fs::read(fixture.in_mirror(ACME).join("CHECKSUMS")).unwrap();
+
+    // Those for `ACME` no longer have `TWO`, which the old index refers to, and there is
+    // something wrong with the others.
+    let new = "C/CA/CAROL/New-1.00.tar.gz";
+    fixture.archive(new);
+    fixture.archive(TWO_NEW);
+    std::fs::remove_file(fixture.upstream.join("authors/id").join(TWO)).unwrap();
+    fixture.index(&[("One", ONE), ("Two", TWO_NEW), ("New", new)]);
+    let carol = fixture.upstream.join("authors/id/C/CA/CAROL/CHECKSUMS");
+    let whole = std::fs::read_to_string(&carol).unwrap();
+    let start = &whole[..whole.len() / 2];
+    for bad in [None, Some("<html>Sorry</html>"), Some(start)] {
+        std::fs::remove_file(&carol).unwrap();
+        if let Some(bad) = bad {
+            std::fs::write(&carol, bad).unwrap();
+        }
+        let ran = fixture.update_with(&["--prune-untracked"]);
+        ran.failed("C/CA/CAROL/CHECKSUMS");
+        ran.failed("1 of 2 checksums are missing, so the index was not updated");
+        assert_eq!(std::fs::read(fixture.mirror.join(INDEX)).unwrap(), index);
+        let found = std::fs::read(fixture.in_mirror(ACME).join("CHECKSUMS")).unwrap();
+        assert!(found == sums, "replaced");
+        fixture.has_archives(&[ONE, TWO, TWO_NEW, ZIP, new]);
+        std::fs::write(&carol, "").unwrap();
+    }
+
+    std::fs::write(&carol, &whole).unwrap();
+    fixture.update().counts(0, 3, 2);
+    fixture.has(&[ONE, TWO_NEW, new]);
+    assert_eq!(fixture.sums(), [ACME, "C/CA/CAROL"]);
+    fixture.same_sums(ACME);
+}
+
+/// Not even if only one of them cannot be.
+#[test]
+fn checksums_and_the_index_are_replaced_together() {
+    let fixture = Fixture::usual("together");
+    fixture.update().counts(3, 0, 0);
+    let index = std::fs::read(fixture.mirror.join(INDEX)).unwrap();
+    let sums = std::fs::read(fixture.in_mirror(ACME).join("CHECKSUMS")).unwrap();
+    let zip = "B/BO/BOB/sub/Zip-1.01.zip";
+    write(
+        &fixture.upstream.join("authors/id").join(zip),
+        b"PK\x03\x04 1.01 PK\x05\x06",
+    );
+    fixture.archive(TWO_NEW);
+    fixture.index(&[("One", ONE), ("Two", TWO_NEW), ("Zip", zip)]);
+
+    let blocked = fixture.mirror.join(ZIP_SUMS);
+    std::fs::remove_file(&blocked).unwrap();
+    write(&blocked.join("x"), b"mine");
+    fixture.update().failed("CHECKSUMS");
+    let unchanged = || {
+        assert_eq!(std::fs::read(fixture.mirror.join(INDEX)).unwrap(), index);
+        let found = std::fs::read(fixture.in_mirror(ACME).join("CHECKSUMS")).unwrap();
+        assert!(found == sums, "replaced");
+    };
+    unchanged();
+    std::fs::remove_dir_all(&blocked).unwrap();
+
+    // As if a run had ended after it replaced both, but before it was done.
+    let work = fixture.mirror.join(".upt-minicpan/publishing");
+    let acme = format!("authors/id/{ACME}/CHECKSUMS");
+    let interrupt = || {
+        write(&work.join("old-0"), &sums);
+        write(&work.join("old-1"), &index);
+        let journal = format!(
+            r#"{{"files":[{{"path":"{acme}","existed":true}},{{"path":"{INDEX}","existed":true}}]}}"#
+        );
+        write(&work.join("journal.json"), journal.as_bytes());
+        for path in [acme.as_str(), INDEX] {
+            std::fs::copy(fixture.upstream.join(path), fixture.mirror.join(path)).unwrap();
+        }
+    };
+    interrupt();
+    // A dry run goes by the old index, but leaves putting that back to others.
+    let before = files(&fixture.mirror);
+    let ran = fixture.minicpan(&["--prune-only", "--prune-dry-run"]);
+    ran.lines(&[
+        &format!("would prune: authors/id/{TWO_NEW}"),
+        &format!("would prune: authors/id/{zip}"),
+        "archives: 3 (2 to prune)",
+        "checksums: 0 to prune",
+    ]);
+    assert_eq!(files(&fixture.mirror), before);
+    let ran = fixture.minicpan(&["--prune-only"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.stderr.contains("interrupted"), "{}", ran.show());
+    unchanged();
+    assert!(!work.exists());
+    fixture.has_archives(&[ONE, TWO, ZIP]);
+
+    interrupt();
+    let ran = fixture.update();
+    ran.counts(2, 1, 2);
+    assert!(ran.stderr.contains("interrupted"), "{}", ran.show());
+    fixture.has(&[ONE, TWO_NEW, zip]);
+    fixture.same_sums(ACME);
+    fixture.same_sums("B/BO/BOB/sub");
+    assert!(!work.exists());
+}
+
+/// Such as when an archive was replaced by another of the same name.
+#[test]
+fn archives_that_the_checksums_do_not_have() {
+    let fixture = Fixture::usual("unlisted");
+    let acme = fixture.upstream.join("authors/id/A/AC/ACME/CHECKSUMS");
+    let text = checksums(&[("One-1.00.tar.gz", b"another")], true);
+    std::fs::write(&acme, text).unwrap();
+    // It is not for `upt` to say which one is right.
+    for _ in 0..2 {
+        let ran = fixture.update();
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        let warning = "warning: 2 archives do not have the right checksum upstream, such as \
+                       One-1.00.tar.gz in A/AC/ACME/CHECKSUMS";
+        assert!(ran.stderr.contains(warning), "{}", ran.show());
+        fixture.has(&[ONE, TWO, ZIP]);
+        fixture.same_sums(ACME);
+    }
+    fixture.checksums();
+    let ran = fixture.update();
+    assert!(!ran.stderr.contains("warning"), "{}", ran.show());
+    fixture.same_sums(ACME);
+}
+
+#[test]
+fn checksums_are_pruned_with_the_last_archive_of_their_directory() {
+    let fixture = Fixture::usual("prune-sums");
+    fixture.update().counts(3, 0, 0);
+    // These are not the mirror's, and there is one in a directory that is.
+    for path in ["B/BO/BOB/sub/mine", "D/DA/DAVE/CHECKSUMS"] {
+        write(&fixture.in_mirror(path), b"mine");
+    }
+
+    // One of two is not the last.
+    fixture.index(&[("One", ONE), ("Zip", ZIP)]);
+    fixture.update().counts(0, 2, 1);
+    let dirs = [ACME, "B/BO/BOB/sub", "D/DA/DAVE"];
+    assert_eq!(fixture.sums(), dirs);
+
+    fixture.index(&[("One", ONE)]);
+    let ran = fixture.update();
+    ran.counts(0, 1, 1);
+    assert!(ran.stdout.contains("; 1 reused; 1 pruned)\nchecksums: 1 ("));
+    assert_eq!(fixture.sums(), [ACME, "D/DA/DAVE"]);
+    fixture.has(&[ONE, "B/BO/BOB/sub/mine"]);
+
+    let ran = fixture.update_with(&["--prune-untracked"]);
+    assert!(ran.stdout.contains("untracked: 2 pruned"), "{}", ran.show());
+    assert_eq!(fixture.sums(), [ACME]);
+}
+
+/// One that an `upt` made that did not have `CHECKSUMS` yet.
+#[test]
+fn a_mirror_without_checksums_gets_them() {
+    let fixture = Fixture::usual("migrate");
+    fixture.update().counts(3, 0, 0);
+    let state_path = fixture.mirror.join(".upt-minicpan/state.json");
+    let state = std::fs::read(&state_path).unwrap();
+    let mut state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    state["version"] = 1.into();
+    state.as_object_mut().unwrap().remove("checksums").unwrap();
+    let old = state.to_string();
+    let downgrade = || {
+        std::fs::write(&state_path, &old).unwrap();
+        for dir in fixture.sums() {
+            std::fs::remove_file(fixture.in_mirror(&dir).join("CHECKSUMS")).unwrap();
+        }
+    };
+
+    // Pruning alone does not get them.
+    downgrade();
+    let ran = fixture.minicpan(&["--prune-only"]);
+    ran.lines(&["archives: 3 (0 pruned)", "checksums: 0 pruned"]);
+    assert!(fixture.sums().is_empty());
+
+    downgrade();
+    // Not all are there at first. The ones that are need not be downloaded again.
+    let bob = fixture.upstream.join(ZIP_SUMS);
+    let sums = std::fs::read(&bob).unwrap();
+    std::fs::remove_file(&bob).unwrap();
+    fixture.update().failed("1 of 2 checksums are missing");
+    std::fs::write(&bob, sums).unwrap();
+    let ran = fixture.update();
+    ran.counts(0, 3, 0);
+    assert!(ran.stdout.contains("\nchecksums: 2 (1 downloaded, "));
+    fixture.has(&[ONE, TWO, ZIP]);
+    fixture.same_sums(ACME);
+    fixture.same_sums("B/BO/BOB/sub");
 }
 
 #[test]
@@ -833,7 +1200,9 @@ fn release(fixture: &Fixture, leaf: &str, prereqs: &[&str]) -> (String, String) 
 /// Both clients get by with what the mirror has, and nothing else.
 #[test]
 fn clients_can_install_from_the_mirror_alone() {
+    let required = std::env::var_os("UPT_TEST_REQUIRE_CPANM").is_some();
     if ["perl", "make", "tar"].iter().any(|t| !tool_available(t)) {
+        assert!(!required, "`perl`, `make` or `tar` not on PATH");
         eprintln!("skipping: `perl`, `make` or `tar` not on PATH");
         return;
     }
@@ -873,13 +1242,58 @@ fn clients_can_install_from_the_mirror_alone() {
     installed(&base, &ran);
 
     if !tool_available("cpanm") {
+        assert!(!required, "cpanm not on PATH");
         eprintln!("skipping the part about cpanm: not on PATH");
         return;
     }
-    let base = fixture.tmp.0.join("by-cpanm");
-    let mut cmd = Command::new("cpanm");
-    fixture.offline(&mut cmd);
-    cmd.args(["--mirror", &mirror, "--mirror-only", "--local-lib"]);
-    let ran = Ran::new(cmd.arg(&base).arg("Acme::Mini::Top"));
+    // Without these two, `cpanm --verify` has a warning, and does not verify anything.
+    // They are for signatures in distributions, which these do not have, so it is enough
+    // if they are there.
+    let stub = fixture.tmp.0.join("stub");
+    if !required {
+        write(
+            &stub.join("Module/Signature.pm"),
+            b"package Module::Signature; 1;\n",
+        );
+        write(&stub.join("cpansign"), b"#!/bin/sh\nexit 1\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(stub.join("cpansign"), mode).unwrap();
+        }
+    }
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::split_paths(&path).chain([stub.clone()]);
+    let path = std::env::join_paths(path).unwrap();
+    let cpanm = |tag: &str, args: &[&str]| {
+        let base = fixture.tmp.0.join(tag);
+        let mut cmd = Command::new("cpanm");
+        fixture.offline(&mut cmd);
+        cmd.env("PATH", &path).env("PERL5LIB", &stub);
+        // Not to have what an earlier one downloaded.
+        cmd.env("PERL_CPANM_HOME", fixture.tmp.0.join(format!("{tag}-home")));
+        cmd.args(["--mirror", &mirror, "--mirror-only", "--local-lib"]);
+        let ran = Ran::new(cmd.arg(&base).args(args).arg("Acme::Mini::Top"));
+        (base, ran)
+    };
+    let (base, ran) = cpanm("by-cpanm", &[]);
     installed(&base, &ran);
+
+    let (base, ran) = cpanm("verified", &["--verify", "--verbose"]);
+    installed(&base, &ran);
+    for leaf in ["Top", "Middle", "Base"] {
+        let line = format!("Checksum for Acme-Mini-{leaf}-1.00.tar.gz: Verified!");
+        let said = ran.stdout.contains(&line) || ran.stderr.contains(&line);
+        assert!(said, "{line}: {}", ran.show());
+    }
+
+    // It really is these `CHECKSUMS` that it goes by.
+    let sums = fixture.in_mirror("A/AC/ACME/CHECKSUMS");
+    let bad = checksums(&[("Acme-Mini-Top-1.00.tar.gz", b"another")], true);
+    std::fs::write(&sums, bad).unwrap();
+    let (_, ran) = cpanm("mismatch", &["--verify", "--verbose"]);
+    assert_ne!(ran.code, Some(0), "{}", ran.show());
+    let output = format!("{}{}", ran.stdout, ran.stderr);
+    assert!(output.contains("Checksum mismatch"), "{}", ran.show());
 }

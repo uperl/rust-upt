@@ -17,3 +17,17 @@ jobs:
   ci:
     uses: uperl/action-rust-ci/.github/workflows/ci.yml@v1
 
+  # The job above skips what needs cpanm, as it does not have that.
+  cpanm:
+    name: cpanm with a minicpan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Without Module::Signature, `cpanm --verify` does not verify anything.
+      - run: sudo apt-get update && sudo apt-get install -y cpanminus libmodule-signature-perl
+      - run: cargo test --locked --test minicpan clients_can_install_from_the_mirror_alone -- --exact
+        env:
+          UPT_TEST_REQUIRE_CPANM: 1
+

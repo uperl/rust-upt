@@ -580,6 +580,43 @@ fn prune_all_does_not_follow_symbolic_links() {
     assert!(other.join("mine").exists());
 }
 
+/// What is there is not the mirror's, even if it has the same name.
+#[cfg(unix)]
+#[test]
+fn pruning_does_not_follow_a_link_in_place_of_a_directory() {
+    let fixture = Fixture::usual("replaced");
+    fixture.update().counts(3, 0, 0);
+    let elsewhere = fixture.tmp.0.join("elsewhere");
+    let external = elsewhere.join("BOB/sub/Zip-1.00.zip");
+    write(&external, b"mine");
+    let parent = fixture.mirror.join("authors/id/B/BO");
+    std::fs::remove_dir_all(&parent).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &parent).unwrap();
+
+    // The other obsolete archive is still removed, once.
+    fixture.index(&[("One", ONE)]);
+    for args in [
+        &["--mirror-base-url", &file_url(&fixture.upstream)][..],
+        &["--prune-only"],
+        &["--prune-only", "--prune-dry-run"],
+        &["--prune-only", "--prune-all"],
+    ] {
+        let ran = fixture.minicpan(args);
+        ran.failed("1 obsolete files could not be removed");
+        ran.failed("B/BO is a symbolic link");
+        assert_eq!(std::fs::read(&external).unwrap(), b"mine");
+        assert!(parent.is_symlink());
+        assert!(!fixture.in_mirror(TWO).exists());
+    }
+
+    // It was not forgotten.
+    std::fs::remove_file(&parent).unwrap();
+    write(&fixture.in_mirror(ZIP), b"PK");
+    let ran = fixture.minicpan(&["--prune-only"]);
+    ran.lines(&["archives: 1 (1 pruned)"]);
+    fixture.has(&[ONE]);
+}
+
 #[test]
 fn one_update_at_a_time() {
     let fixture = Fixture::usual("lock");

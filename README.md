@@ -242,6 +242,8 @@ Only archives that belong to the mirror are removed: those `upt minicpan`
 downloaded, or found there when an index referred to them. If you use it on a mirror
 made by another tool, that mirror's older releases stay, unless you use
 `--prune-all`. The list is in `.upt-minicpan/` in the mirror; leave that there.
+`authors/id` can be a symbolic link, to have the archives elsewhere, but nothing is
+removed through one further down: that is an error, and is tried again next time.
 
 These options are about what is removed. They can be combined:
 

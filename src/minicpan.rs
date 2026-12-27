@@ -715,6 +715,10 @@ fn prune(
             return true;
         }
         let file = archives.join(path);
+        if let Err(err) = check_parents(&archives, path) {
+            pruned.failed.push((file, err));
+            return true;
+        }
         if pruning.dry_run {
             if fs::symlink_metadata(&file).is_ok() {
                 println!("would prune: {ARCHIVES}/{path}");
@@ -765,6 +769,31 @@ fn prune(
         }
     }
     pruned
+}
+
+/// Fail if a directory that `path` has below `archives` is a symbolic link, as what
+/// that leads to is not the mirror's to remove. `archives` itself can be one, to have
+/// them elsewhere.
+fn check_parents(archives: &Path, path: &str) -> std::io::Result<()> {
+    let parents: Vec<&Path> = Path::new(path)
+        .ancestors()
+        .skip(1)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .collect();
+    // From the top, so as not to look through a link.
+    for parent in parents.into_iter().rev() {
+        match fs::symlink_metadata(archives.join(parent)) {
+            Ok(meta) if meta.is_symlink() => {
+                let message = format!("{} is a symbolic link", parent.display());
+                return Err(std::io::Error::other(message));
+            }
+            Ok(_) => {}
+            // Then neither is the archive.
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Removes everything from directories in a mirror's `directory` that is not part of

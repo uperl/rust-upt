@@ -1,23 +1,21 @@
-//! Which *release* of a distribution is installed, as opposed to which version
-//! of a module.
+//! Whether what `upt cpan install` was asked for is already installed.
 //!
-//! Perl itself keeps no such record, and a distribution's version need not be
+//! For a module, that is when the one perl loads has the version it has in the
+//! latest release: [`module_is_current`]. For a distribution, it is when all of
+//! the latest release is installed: [`distribution_is_current`].
+//!
+//! The latter takes more than looking at the modules. Perl itself keeps no such record, and a distribution's version need not be
 //! the version of any module in it. So this uses the convention `cpanm` set:
 //! each install leaves `<archlib>/.meta/<dist>-<version>/install.json`, naming
 //! the release and the modules (with versions) it provided. [`record`] writes
-//! one after each `upt cpan install`, and [`is_current`] reads them, whichever
-//! tool they came from.
+//! one after each `upt cpan install`, and they are read whichever tool they came
+//! from.
 //!
 //! A record can go stale: another tool may since have installed a different
 //! release without touching it, or perl can load the modules of a release in
 //! another library first. One is believed only while no other release of the
 //! distribution has a newer record in the same library, and the modules that
 //! perl would load are the ones it lists, from that library.
-//!
-//! Failing that, the main module's own version will do, read from its source
-//! like `cpanm` does, but only when it equals the version of the release. (To
-//! `cpanm` it is enough that the module has the version it has in the latest
-//! release, which misses releases that did not change it.)
 //!
 //! Any doubt means "not known to be installed".
 
@@ -91,9 +89,26 @@ impl Provided {
     }
 }
 
-/// Whether `release`, which `spec` resolved to, is known to be what `perl` has
-/// installed.
-pub(super) fn is_current(perl: &Perl, spec: &str, release: &Resolved) -> bool {
+/// Whether the `module` that `perl` loads is current, given the `latest` version:
+/// the one it has in `release`, not the version of `release` itself.
+pub(super) fn module_is_current(
+    perl: &Perl,
+    module: &str,
+    latest: Option<&str>,
+    release: &Resolved,
+) -> bool {
+    let Some(found) = perl.clone().with_lib(search_path(perl)).module(module) else {
+        return false;
+    };
+    match (found.version, latest) {
+        (Some(installed), Some(latest)) => same_version(&installed, latest),
+        // Without versions to compare, all of the release will do.
+        _ => distribution_is_current(perl, release),
+    }
+}
+
+/// Whether all of `release` is known to be what `perl` has installed.
+pub(super) fn distribution_is_current(perl: &Perl, release: &Resolved) -> bool {
     let dirs = search_path(perl);
     let libraries = libraries(perl, &dirs);
     // This looks through `dirs` first, in their order.
@@ -101,7 +116,6 @@ pub(super) fn is_current(perl: &Perl, spec: &str, release: &Resolved) -> bool {
     libraries
         .iter()
         .any(|library| recorded(&perl, release, library))
-        || module_matches(&perl, spec, release, &libraries)
 }
 
 /// Whether the records in `library` show that `release` is installed there, and
@@ -119,31 +133,6 @@ fn recorded(perl: &Perl, release: &Resolved, library: &Library) -> bool {
         .iter()
         .any(|(other, version, _)| other > when && !same_version(version, &release.version));
     !superseded && still_there(perl, record, library)
-}
-
-/// Whether the version of the main module on disk is that of `release`. The main
-/// module is the one the distribution is named after or, when there is none or
-/// it has no version, the one asked for: `LWP` for `libwww-perl`.
-fn module_matches(perl: &Perl, spec: &str, release: &Resolved, libraries: &[Library]) -> bool {
-    let main = release.distribution.replace('-', "::");
-    let version = [main.as_str(), spec]
-        .iter()
-        .find_map(|name| perl.module(name)?.version);
-    let is_release = |version: &str| same_version(version, &release.version);
-    if !version.as_deref().is_some_and(is_release) {
-        return false;
-    }
-    // The module asked for can be missing even so.
-    if spec.contains("::") && perl.module(spec).is_none() {
-        return false;
-    }
-    // The record of another release can fit what is on disk just as well.
-    !libraries.iter().any(|library| {
-        library
-            .records(&release.distribution)
-            .iter()
-            .any(|(_, version, record)| !is_release(version) && still_there(perl, record, library))
-    })
 }
 
 /// Whether the modules in `record`, which is from `library`, are the ones `perl`
@@ -450,13 +439,15 @@ mod tests {
             file.set_modified(when).unwrap();
         }
 
+        /// Whether this release of the distribution is known to be installed.
         fn has(&self, version: &str) -> bool {
-            self.has_dist("Acme-UPT-Mod", "Acme::UPT::Mod", version)
+            distribution_is_current(&self.perl(), &release("Acme-UPT-Mod", version))
         }
 
-        fn has_dist(&self, distribution: &str, spec: &str, version: &str) -> bool {
-            let release = release(distribution, version);
-            is_current(&self.perl(), spec, &release)
+        /// Whether the module is current when release 2.0 has this version of it.
+        fn has_module(&self, module: &str, latest: Option<&str>) -> bool {
+            let release = release("Acme-UPT-Mod", "2.0");
+            module_is_current(&self.perl(), module, latest, &release)
         }
     }
 
@@ -509,11 +500,11 @@ mod tests {
         let config = [("sitelibexp", lib.as_path()), ("sitearchexp", &arch)];
         let perl = fake_perl(&base, &[&arch, &lib], &config);
         let release = release("Acme-Mod", "2.0");
-        assert!(!is_current(&perl, "Acme-Mod", &release));
+        assert!(!distribution_is_current(&perl, &release));
         record(&perl, &release, &dist).unwrap();
         assert!(arch.join(".meta/Acme-Mod-2.0/install.json").is_file());
         assert!(!lib.join("arch").exists());
-        assert!(is_current(&perl, "Acme-Mod", &release));
+        assert!(distribution_is_current(&perl, &release));
 
         // An install base always has the same layout.
         let install = base.0.join("base");
@@ -560,8 +551,11 @@ mod tests {
                 let [a, b] = inc.map(|dir| dir.as_path());
                 let (a_arch, b_arch) = (a.join("arch"), b.join("arch"));
                 let perl = fake_perl(&base, &[&a_arch, a, &b_arch, b], &[]);
-                assert!(is_current(&perl, "Acme-Mod", &release("Acme-Mod", first)));
-                assert!(!is_current(&perl, "Acme-Mod", &release("Acme-Mod", second)));
+                assert!(distribution_is_current(&perl, &release("Acme-Mod", first)));
+                assert!(!distribution_is_current(
+                    &perl,
+                    &release("Acme-Mod", second)
+                ));
             }
         }
 
@@ -569,9 +563,8 @@ mod tests {
         fs::remove_file(old.join("Acme/Other.pm")).unwrap();
         let perl = fake_perl(&base, &[&old, &new], &[]);
         for version in ["1.0", "2.0"] {
-            assert!(!is_current(
+            assert!(!distribution_is_current(
                 &perl,
-                "Acme-Mod",
                 &release("Acme-Mod", version)
             ));
         }
@@ -579,7 +572,7 @@ mod tests {
         // A module can as well be in the architecture's directory.
         fs::rename(new.join("Acme"), new.join("arch/Acme")).unwrap();
         let perl = fake_perl(&base, &[&new.join("arch"), &new], &[]);
-        assert!(is_current(&perl, "Acme-Mod", &release("Acme-Mod", "2.0")));
+        assert!(distribution_is_current(&perl, &release("Acme-Mod", "2.0")));
     }
 
     #[test]
@@ -623,30 +616,47 @@ mod tests {
     }
 
     #[test]
-    fn the_main_module_serves_when_there_is_no_record() {
+    fn a_distribution_needs_a_record() {
         let base = Base::new("module");
-        base.record("Acme-UPT-Mod-1.0", r#""1.0""#, 0);
         base.module("our $VERSION = '2.0';");
-        assert!(base.has("2.0"), "the old record does not matter");
-        assert!(!base.has("2.1"), "outdated");
-        base.record("Acme-UPT-Mod-1.0", r#""2.0""#, 0);
-        assert!(!base.has("2.0"), "another release fits as well");
+        assert!(!base.has("2.0"), "the module's version is not enough");
+        base.record("Acme-UPT-Mod-1.0", r#""1.0""#, 0);
+        assert!(!base.has("2.0"), "nor with another record");
+        base.record("Acme-UPT-Mod-2.0", r#""1.0""#, 0);
+        assert!(!base.has("2.0"), "nor with a wrong one");
     }
 
     #[test]
-    fn the_module_asked_for_serves_when_the_name_differs() {
+    fn a_module_needs_only_its_own_version() {
         let base = Base::new("spec");
-        base.module("our $VERSION = '2.0';");
-        assert!(base.has_dist("libacme-perl", "Acme::UPT::Mod", "2.0"));
-        assert!(!base.has_dist("libacme-perl", "Acme::UPT::Mod", "2.1"));
-        assert!(!base.has_dist("libacme-perl", "libacme-perl", "2.0"));
-        // Not in the release that is installed, whatever that is.
-        assert!(!base.has_dist("Acme-UPT-Mod", "Acme::UPT::New", "2.0"));
-        // The module that the distribution is named after comes first.
-        let other = "package Acme::UPT::Other;\nour $VERSION = '3.0';\n1;\n";
-        fs::write(base.0.join("lib/perl5/Acme/UPT/Other.pm"), other).unwrap();
-        assert!(!base.has_dist("Acme-UPT-Mod", "Acme::UPT::Other", "3.0"));
-        assert!(base.has_dist("Acme-UPT-Mod", "Acme::UPT::Other", "2.0"));
+        let module = "Acme::UPT::Mod";
+        assert!(!base.has_module(module, Some("0.5")), "absent");
+        base.module("our $VERSION = '0.5';");
+        assert!(base.has_module(module, Some("0.5")));
+        assert!(base.has_module(module, Some("0.50")), "the same to perl");
+        assert!(!base.has_module(module, Some("0.6")), "outdated");
+        assert!(
+            !base.has_module(module, Some("2.0")),
+            "the release's version"
+        );
+        // Even if the rest of the release is not there.
+        base.record("Acme-UPT-Mod-1.0", r#""0.5""#, 0);
+        assert!(base.has_module(module, Some("0.5")));
+        assert!(!base.has("2.0"));
+        // A record does not make up for the wrong version.
+        base.record("Acme-UPT-Mod-2.0", r#""0.5""#, 0);
+        assert!(!base.has_module(module, Some("0.6")));
+    }
+
+    #[test]
+    fn a_module_without_a_version_needs_the_whole_release() {
+        let base = Base::new("versionless");
+        let module = "Acme::UPT::Mod";
+        base.module("our $VERSION = '0.5';");
+        assert!(!base.has_module(module, None), "nothing to compare with");
+        base.record("Acme-UPT-Mod-2.0", r#""0.5""#, 0);
+        assert!(base.has_module(module, None));
+        assert!(!base.has_module("Acme::UPT::Gone", None), "absent");
     }
 
     #[test]

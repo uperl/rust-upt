@@ -18,8 +18,10 @@
 //!   and `--try-suggested` attempt the same prerequisites but log and skip any
 //!   that fail to install. `--pure-perl` builds every distribution without
 //!   compiling XS (`PUREPERL_ONLY=1` / `--pureperl-only` at the configure step).
-//!   A SPEC whose latest release is already installed is skipped, unless
-//!   `--reinstall` is given; see [`installed`] for how that is determined.
+//!   A SPEC that is already current is skipped, unless `--reinstall` is given:
+//!   a module when it has the version it has in the latest release, and a
+//!   distribution when that whole release is known to be installed. See
+//!   [`installed`].
 //!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
@@ -268,7 +270,7 @@ struct InstallArgs {
     #[arg(long = "pure-perl", visible_alias = "pureperl")]
     pure_perl: bool,
 
-    /// Install each SPEC even when its latest release is already installed.
+    /// Install each SPEC even when it is already current.
     /// Prerequisites that are already satisfied are still left alone.
     #[arg(long)]
     reinstall: bool,
@@ -359,7 +361,6 @@ fn install(cx: &crate::Cx, args: InstallArgs) -> Result<i32> {
             try_suggest: args.try_suggest,
             pure_perl: args.pure_perl,
             reinstall: args.reinstall,
-            source: resolved.source,
             mirror_base_url: resolved.mirror_base_url,
             packages,
             started: Mutex::new(HashSet::new()),
@@ -796,12 +797,18 @@ struct Installer {
     pure_perl: bool,
     /// Install top-level SPECs even when they are current (`--reinstall`).
     reinstall: bool,
-    source: CpanSource,
     mirror_base_url: String,
     /// The mirror's `02packages.details.txt` index, loaded once when
-    /// `source = "mirror"`; `None` in MetaCPAN mode.
+    /// `source = "mirror"`; `None` in MetaCPAN mode, which is how to tell.
     packages: Option<PackageDetails>,
     started: Mutex<HashSet<String>>,
+}
+
+/// What a SPEC turned out to be the name of. `Moo` could be either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Module,
+    Distribution,
 }
 
 /// A resolved release, ready to download and build.
@@ -820,28 +827,70 @@ struct Resolved {
 }
 
 impl Installer {
-    /// Install one top-level SPEC (a module *or* distribution name), unless its
-    /// latest release is already installed. `--reinstall` skips that check.
+    /// Install one top-level SPEC (a module *or* distribution name), unless it is
+    /// already current. `--reinstall` skips that check.
     fn install_spec<'a>(
         &'a self,
         client: &'a Client,
         spec: String,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         Box::pin(async move {
-            let resolved = self.resolve_spec(client, &spec).await?;
+            let (resolved, kind) = self.resolve_spec(client, &spec).await?;
             // What this run has itself installed was reported already.
             if !self.reinstall
                 && !self.is_started(&resolved.distribution)
-                && installed::is_current(&self.perl, &spec, &resolved)
+                && let Some(why) = self.current(client, &spec, kind, &resolved).await
             {
                 println!(
-                    "{}-{}  install  skipped (already installed)",
+                    "{}-{}  install  skipped ({why})",
                     resolved.distribution, resolved.version
                 );
                 return Ok(());
             }
             self.install_resolved(client, resolved).await
         })
+    }
+
+    /// Why `spec`, which resolved to `release`, need not be installed, if so.
+    async fn current(
+        &self,
+        client: &Client,
+        spec: &str,
+        kind: Kind,
+        release: &Resolved,
+    ) -> Option<String> {
+        match kind {
+            Kind::Module => {
+                let latest = self.module_version(client, spec, release).await;
+                installed::module_is_current(&self.perl, spec, latest.as_deref(), release)
+                    .then(|| format!("{spec} is up to date"))
+            }
+            Kind::Distribution => installed::distribution_is_current(&self.perl, release)
+                .then(|| "already installed".to_string()),
+        }
+    }
+
+    /// The version that `module` itself has in `release`, or `None` if the source
+    /// does not tell.
+    async fn module_version(
+        &self,
+        client: &Client,
+        module: &str,
+        release: &Resolved,
+    ) -> Option<String> {
+        if let Some(index) = &self.packages {
+            return index.get(module)?.version().map(str::to_string);
+        }
+        // The version from `download_url` is that of the release.
+        let file = client.module(module).await.ok()?;
+        let name = format!("{}-{}", release.distribution, release.version);
+        if file.release.as_deref() != Some(name.as_str()) {
+            return None;
+        }
+        file.module
+            .into_iter()
+            .find(|info| info.name.as_deref() == Some(module))?
+            .version
     }
 
     /// Install the distribution that provides `dep.module`, unless it is already
@@ -1075,17 +1124,19 @@ impl Installer {
             .with_context(|| format!("opening the distribution in {}", dir.display()))
     }
 
-    /// Resolve a top-level SPEC (a module *or* distribution name).
-    async fn resolve_spec(&self, client: &Client, spec: &str) -> Result<Resolved> {
-        match self.source {
-            CpanSource::Mirror => self.resolve_from_index(spec),
-            CpanSource::Metacpan => match client.download_url(spec).await {
-                Ok(d) => self.resolved_from_download_url(spec, &d),
+    /// Resolve a top-level SPEC: a module name or, when there is no such module, a
+    /// distribution name.
+    async fn resolve_spec(&self, client: &Client, spec: &str) -> Result<(Resolved, Kind)> {
+        match &self.packages {
+            Some(index) => resolve_index_entry(index, &self.mirror_base_url, spec),
+            None => match client.download_url(spec).await {
+                Ok(d) => Ok((self.resolved_from_download_url(spec, &d)?, Kind::Module)),
                 Err(err) if err.is_not_found() => {
                     let release = client.release(spec).await.with_context(|| {
                         format!("`{spec}` is not a known module or distribution")
                     })?;
-                    self.resolved_from_release(spec, &release)
+                    let resolved = self.resolved_from_release(spec, &release)?;
+                    Ok((resolved, Kind::Distribution))
                 }
                 Err(err) => Err(anyhow::Error::new(err).context(format!("resolving `{spec}`"))),
             },
@@ -1094,9 +1145,9 @@ impl Installer {
 
     /// Resolve a module name to its providing release.
     async fn resolve_module(&self, client: &Client, module: &str) -> Result<Resolved> {
-        match self.source {
-            CpanSource::Mirror => self.resolve_from_index(module),
-            CpanSource::Metacpan => {
+        match &self.packages {
+            Some(index) => resolve_index_module(index, &self.mirror_base_url, module),
+            None => {
                 let d = client
                     .download_url(module)
                     .await
@@ -1104,15 +1155,6 @@ impl Installer {
                 self.resolved_from_download_url(module, &d)
             }
         }
-    }
-
-    /// Resolve `query` against the mirror's `02packages` index.
-    fn resolve_from_index(&self, query: &str) -> Result<Resolved> {
-        let index = self
-            .packages
-            .as_ref()
-            .expect("the package index is loaded in mirror mode");
-        resolve_index_entry(index, &self.mirror_base_url, query)
     }
 
     fn resolved_from_download_url(&self, query: &str, d: &DownloadUrl) -> Result<Resolved> {
@@ -1399,20 +1441,33 @@ fn find_distribution<'a>(index: &'a PackageDetails, dist: &str) -> Option<&'a st
         .map(|(_, path)| path)
 }
 
-/// Resolve `query` (a module name or, failing that, a distribution name)
-/// against a `02packages` index and build the [`Resolved`] pointing at
-/// `<mirror_base_url>/authors/id/<path>`.
+/// Resolve a module name against a `02packages` index.
+fn resolve_index_module(
+    index: &PackageDetails,
+    mirror_base_url: &str,
+    module: &str,
+) -> Result<Resolved> {
+    let entry = index
+        .get(module)
+        .with_context(|| format!("module `{module}` is not in the mirror package index"))?;
+    resolved_from_index_path(entry.path(), mirror_base_url, module)
+}
+
+/// Resolve `query`, a module name or, when there is no such module, a
+/// distribution name, against a `02packages` index.
 fn resolve_index_entry(
     index: &PackageDetails,
     mirror_base_url: &str,
     query: &str,
-) -> Result<Resolved> {
-    let path = index
-        .get(query)
-        .map(|entry| entry.path())
-        .or_else(|| find_distribution(index, query))
+) -> Result<(Resolved, Kind)> {
+    if index.get(query).is_some() {
+        let resolved = resolve_index_module(index, mirror_base_url, query)?;
+        return Ok((resolved, Kind::Module));
+    }
+    let path = find_distribution(index, query)
         .with_context(|| format!("`{query}` is not in the mirror package index"))?;
-    resolved_from_index_path(path, mirror_base_url, query)
+    let resolved = resolved_from_index_path(path, mirror_base_url, query)?;
+    Ok((resolved, Kind::Distribution))
 }
 
 /// The [`Resolved`] for an archive `path` in a `02packages` index, which is
@@ -2043,7 +2098,7 @@ mod tests {
     #[test]
     fn resolve_index_entry_by_module_name() {
         let pd = index(&[("JSON::PP", "4.16", "H/HA/HAARG/JSON-PP-4.16.tar.gz")]);
-        let r = resolve_index_entry(&pd, "https://mirror.example/cpan/", "JSON::PP").unwrap();
+        let (r, _) = resolve_index_entry(&pd, "https://mirror.example/cpan/", "JSON::PP").unwrap();
         assert_eq!(r.distribution, "JSON-PP");
         assert_eq!(r.version, "4.16");
         assert_eq!(r.archive_name, "JSON-PP-4.16.tar.gz");
@@ -2060,16 +2115,34 @@ mod tests {
             ("LWP", "6.77", "O/OA/OALDERS/libwww-perl-6.77.tar.gz"),
             ("Try::Tiny", "0.31", "E/ET/ETHER/Try-Tiny-0.31.tar.gz"),
         ]);
-        let r = resolve_index_entry(&pd, "https://m/", "Try-Tiny").unwrap();
+        let (r, _) = resolve_index_entry(&pd, "https://m/", "Try-Tiny").unwrap();
         assert_eq!(r.distribution, "Try-Tiny");
         // Its main module does not have to correspond.
-        let r = resolve_index_entry(&pd, "https://m/", "libwww-perl").unwrap();
+        let (r, _) = resolve_index_entry(&pd, "https://m/", "libwww-perl").unwrap();
         assert_eq!(r.distribution, "libwww-perl");
         assert_eq!(r.version, "6.77");
         assert_eq!(
             r.url,
             "https://m/authors/id/O/OA/OALDERS/libwww-perl-6.77.tar.gz"
         );
+    }
+
+    #[test]
+    fn an_ambiguous_name_is_a_module_by_default() {
+        let pd = index(&[
+            ("Moo", "0.5", "A/AA/AAA/Cow-1.0.tar.gz"),
+            ("Moo::Other", "0.5", "B/BB/BBB/Moo-2.0.tar.gz"),
+            ("Sheep::Main", "0.5", "B/BB/BBB/Sheep-3.0.tar.gz"),
+        ]);
+        let resolve = |spec| {
+            let (r, kind) = resolve_index_entry(&pd, "https://m/", spec).unwrap();
+            (r.archive_name, kind)
+        };
+        assert_eq!(resolve("Moo"), ("Cow-1.0.tar.gz".to_string(), Kind::Module));
+        let sheep = ("Sheep-3.0.tar.gz".to_string(), Kind::Distribution);
+        assert_eq!(resolve("Sheep"), sheep);
+        // Prerequisites are always modules.
+        assert!(resolve_index_module(&pd, "https://m/", "Sheep").is_err());
     }
 
     #[test]
@@ -2081,7 +2154,7 @@ mod tests {
             ("Acme::Older", "0.1", "A/AA/AAA/Acme-Dist-1.8.tar.gz"),
         ]);
         // As versions, 1.9 is v1.900.
-        let r = resolve_index_entry(&pd, "https://m/", "Acme-Dist").unwrap();
+        let (r, _) = resolve_index_entry(&pd, "https://m/", "Acme-Dist").unwrap();
         assert_eq!(
             (r.distribution.as_str(), r.version.as_str()),
             ("Acme-Dist", "1.9")
@@ -2097,12 +2170,12 @@ mod tests {
             ("YAML::PP", "v0.43.0", "T/TI/TINITA/YAML-PP-v0.43.0.tar.gz"),
             ("Foo::Main", "v1.2.3", "A/AA/AAA/Foo-Dist-v1.2.3.tar.gz"),
         ]);
-        let r = resolve_index_entry(&pd, "https://m/", "YAML::PP").unwrap();
+        let (r, _) = resolve_index_entry(&pd, "https://m/", "YAML::PP").unwrap();
         assert_eq!(r.distribution, "YAML-PP");
         assert_eq!(r.version, "v0.43.0");
         assert_eq!(r.archive_name, "YAML-PP-v0.43.0.tar.gz");
         // Found by scan.
-        let r = resolve_index_entry(&pd, "https://m/", "Foo-Dist").unwrap();
+        let (r, _) = resolve_index_entry(&pd, "https://m/", "Foo-Dist").unwrap();
         assert_eq!(r.distribution, "Foo-Dist");
         assert_eq!(r.version, "v1.2.3");
     }

@@ -681,6 +681,12 @@ fn publish_again(dir: &Path, src: &Path, version: &str) {
         "package Acme::UPT::Again;\nour $VERSION = '0.5';\n1;\n",
     )
     .unwrap();
+    std::fs::create_dir_all(root.join("lib/Acme/UPT/Again")).unwrap();
+    std::fs::write(
+        root.join("lib/Acme/UPT/Again/Extra.pm"),
+        "package Acme::UPT::Again::Extra;\nour $VERSION = '0.5';\n1;\n",
+    )
+    .unwrap();
     let rel = format!("A/AC/ACME/{name}.tar.gz");
     let archive = dir.join("authors/id").join(&rel);
     let status = Command::new("tar")
@@ -715,7 +721,7 @@ fn publish_again(dir: &Path, src: &Path, version: &str) {
 }
 
 #[test]
-fn a_current_release_is_skipped_unless_reinstalling() {
+fn what_is_current_is_skipped_unless_reinstalling() {
     for tool in ["perl", "make", "tar"] {
         if !tool_available(tool) {
             eprintln!("skipping cpan reinstall integration test: `{tool}` not on PATH");
@@ -758,12 +764,15 @@ fn a_current_release_is_skipped_unless_reinstalling() {
     assert!(installed(&out, "Acme-UPT-Runtime-1.00"), "{out}");
 
     // By module or by distribution name.
-    for spec in ["Acme::UPT::Again", "Acme-UPT-Again"] {
+    let module_skipped = "install  skipped (Acme::UPT::Again is up to date)";
+    let dist_skipped = "install  skipped (already installed)";
+    for (spec, skipped) in [
+        ("Acme::UPT::Again", module_skipped),
+        ("Acme-UPT-Again", dist_skipped),
+    ] {
         let (out, _) = run(&[spec]);
-        assert!(
-            out.contains("Acme-UPT-Again-1.9  install  skipped (already installed)"),
-            "current\n{out}"
-        );
+        let line = format!("Acme-UPT-Again-1.9  {skipped}");
+        assert!(out.contains(&line), "current\n{out}");
         assert!(!out.contains("fetch"), "nothing is downloaded\n{out}");
     }
 
@@ -774,20 +783,30 @@ fn a_current_release_is_skipped_unless_reinstalling() {
         "prerequisites are not reinstalled\n{out}"
     );
 
-    // A new release, in which the module still has the same version.
+    // A new release, in which the module still has the same version: that is
+    // current, but the distribution is not.
     publish_again(&mirror_dir, &src, "1.91");
     let (out, _) = run(&["Acme::UPT::Again"]);
+    assert!(out.contains(module_skipped), "unchanged\n{out}");
+    let (out, _) = run(&["Acme-UPT-Again"]);
     assert!(installed(&out, "Acme-UPT-Again-1.91"), "outdated\n{out}");
-    let (out, _) = run(&["Acme::UPT::Again"]);
-    assert!(
-        out.contains("Acme-UPT-Again-1.91  install  skipped"),
-        "{out}"
-    );
+    let (out, _) = run(&["Acme-UPT-Again"]);
+    assert!(out.contains(dist_skipped), "{out}");
 
-    // Without a version in the module, the record cannot be confirmed.
-    let module = install.join("lib/perl5/Acme/UPT/Again.pm");
-    std::fs::remove_file(&module).unwrap();
-    std::fs::write(&module, "package Acme::UPT::Again;\n1;\n").unwrap();
+    // Another module of the release has gone missing.
+    let lib = install.join("lib/perl5/Acme/UPT");
+    std::fs::remove_file(lib.join("Again/Extra.pm")).unwrap();
     let (out, _) = run(&["Acme::UPT::Again"]);
-    assert!(installed(&out, "Acme-UPT-Again-1.91"), "unknown\n{out}");
+    assert!(out.contains(module_skipped), "still there\n{out}");
+    let (out, _) = run(&["Acme-UPT-Again"]);
+    assert!(installed(&out, "Acme-UPT-Again-1.91"), "incomplete\n{out}");
+
+    // Without a version in the module, neither can be confirmed.
+    for spec in ["Acme::UPT::Again", "Acme-UPT-Again"] {
+        let module = lib.join("Again.pm");
+        std::fs::remove_file(&module).unwrap();
+        std::fs::write(&module, "package Acme::UPT::Again;\n1;\n").unwrap();
+        let (out, _) = run(&[spec]);
+        assert!(installed(&out, "Acme-UPT-Again-1.91"), "unknown\n{out}");
+    }
 }

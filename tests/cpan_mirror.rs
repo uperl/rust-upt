@@ -2153,3 +2153,69 @@ fn cpanfile_output_is_logged_like_that_of_a_step() {
         }
     }
 }
+
+#[test]
+fn cpanfile_sources_are_not_substituted() {
+    let Some(mirror) = TestMirror::new("cpanfile-git", &mock_dists()) else {
+        return;
+    };
+    let message = "says where to get these from, which is not supported";
+    for (n, (text, option, code)) in [
+        (
+            "requires 'Acme::UPT::Build', git => 'x', ref => 'y';",
+            "-v",
+            1,
+        ),
+        ("requires 'Acme::UPT::Build', '1', url => 'x';", "-v", 1),
+        (
+            "on test => sub { requires 'Acme::UPT::Build', dist => 'x' };",
+            "-v",
+            1,
+        ),
+        (
+            "on test => sub { requires 'Acme::UPT::Build', dist => 'x' };",
+            "-n",
+            0,
+        ),
+        (
+            "on develop => sub { requires 'Acme::UPT::Build', git => 'x' };",
+            "-v",
+            0,
+        ),
+        ("recommends 'Acme::UPT::Build', git => 'x';", "-v", 0),
+        (
+            "recommends 'Acme::UPT::Build', git => 'x';",
+            "--recommended",
+            1,
+        ),
+        (
+            "recommends 'Acme::UPT::Build', git => 'x';",
+            "--try-recommended",
+            0,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = format!("source-{n}");
+        let text = format!("requires 'Acme::UPT::Runtime';\n{text}");
+        let dir = cpanfile_project(&mirror, &tag, &text);
+        let ran = mirror.run_in(&dir, &tag, &["installdeps", option, "."], &[]);
+        assert_eq!(ran.code, Some(code), "{text}: {}", ran.show());
+        // All or nothing.
+        assert_eq!(
+            ran.installed("Runtime"),
+            code == 0,
+            "{text}: {}",
+            ran.show()
+        );
+        assert!(!ran.installed("Build"), "{text}: {}", ran.show());
+        let said = ran.stderr.contains(message) && ran.stderr.contains("Acme::UPT::Build (");
+        assert_eq!(
+            said,
+            code == 1 || option.starts_with("--try"),
+            "{}",
+            ran.show()
+        );
+    }
+}

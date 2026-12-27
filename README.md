@@ -260,8 +260,12 @@ upt cpan installdeps ./cpanfile
 * The latest release of a module is installed. If that does not satisfy the version in
   the `cpanfile`, such as `< 2` or `== 1.5`, the command fails after installing it. It
   also fails if the perl is too old.
+* Options that say where a module comes from, such as `git`, `url` or `dist`, are not
+  supported. The command fails, before it installs anything for the `cpanfile`, if a
+  module with one is needed, even if it is installed already. With `--try-recommended`
+  or `--try-suggested`, such a module is skipped with a warning.
 * Not supported, with a warning: optional features (`feature`), which are not
-  installed, `mirror`, and options of a module such as `git`, `url` or `dist`.
+  installed, and `mirror`.
 * Only `installdeps` uses a `cpanfile`, and not the one in a release from CPAN.
 
 As with `test`, a `SPEC` is not installed for itself or for one of its own

@@ -93,7 +93,7 @@
 //! * `<dist>-<version>.<step>.json` — written as each step completes, with the
 //!   same JSON body `upt dist <step> --json` produces.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::future::Future;
@@ -1156,7 +1156,11 @@ impl Installer {
             outcome.output += &format!("{line}\n");
         }
         let prereqs = result.as_ref().ok();
-        let prereqs = prereqs.map(|found| crate::dist::resolved_prereqs_json(&found.prereqs));
+        let prereqs = prereqs.map(|found| {
+            let mut all = found.prereqs.clone();
+            cpanfile::merge(&mut all, &found.elsewhere);
+            crate::dist::resolved_prereqs_json(&all)
+        });
         self.write_step_json(
             &logs.name,
             "cpanfile",
@@ -1176,6 +1180,34 @@ impl Installer {
         }
         for warning in &found.warnings {
             eprintln!("warning: {}: {warning}", path.display());
+        }
+        // The release on CPAN need not be what these ask for, so it is no substitute.
+        let describe = |deps: Vec<&Dependency>| {
+            let modules: BTreeSet<&str> = deps.iter().map(|dep| dep.module.as_str()).collect();
+            let each = modules.into_iter().map(|module| {
+                let options: Vec<&str> = found.options[module].iter().map(String::as_str).collect();
+                format!("{module} ({})", options.join(", "))
+            });
+            each.collect::<Vec<_>>().join(", ")
+        };
+        let unsupported = self.resolved_requires(&found.elsewhere, self.no_test);
+        if !unsupported.is_empty() {
+            let line = format!(
+                "{} says where to get these from, which is not supported: {}",
+                path.display(),
+                describe(unsupported)
+            );
+            logs.note(&line)?;
+            bail!(line);
+        }
+        let skipped = self.resolved_optional(&found.elsewhere, self.no_test);
+        if !skipped.is_empty() {
+            eprintln!(
+                "warning: {} says where to get these from, which is not supported, so they are \
+                 skipped: {}",
+                path.display(),
+                describe(skipped)
+            );
         }
         // The one that cannot be installed.
         for dep in self.resolved_requires(&found.prereqs, self.no_test) {

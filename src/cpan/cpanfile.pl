@@ -28,7 +28,7 @@ sub add {
     }
     push @prereqs, ['prereq', $phase, $relation, $module, $version];
     my %options = @args;
-    push @notes, ['option', $module, $_] for sort keys %options;
+    push @prereqs, ['option', $phase, $relation, $module, $_] for sort keys %options;
 }
 
 sub in_phase {

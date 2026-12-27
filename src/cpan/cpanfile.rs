@@ -19,6 +19,11 @@ const SCRIPT: &str = include_str!("cpanfile.pl");
 #[derive(Debug, Default)]
 pub(super) struct Cpanfile {
     pub prereqs: Dependencies,
+    /// Those that are to come from somewhere else than CPAN, or from a certain release
+    /// there, which is not supported. They are not in `prereqs`.
+    pub elsewhere: Dependencies,
+    /// The options that say so, such as `git`, for each module in `elsewhere`.
+    pub options: BTreeMap<String, BTreeSet<String>>,
     /// The version of the perl that ran it, as in `$]`.
     pub perl_version: String,
     /// What is in there but not taken into account.
@@ -58,11 +63,14 @@ pub(super) fn read(records: &Path) -> Result<Cpanfile> {
     parse(&text)
 }
 
+/// The version of a prerequisite, and the names of its options.
+type Prereq = (String, BTreeSet<String>);
+
 /// Read what the script writes.
 fn parse(records: &str) -> Result<Cpanfile> {
     let mut found = Cpanfile::default();
     // By phase and relation. The last one for a module counts.
-    let mut prereqs: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
+    let mut prereqs: BTreeMap<(String, String), BTreeMap<String, Prereq>> = BTreeMap::new();
     let mut features = BTreeSet::new();
     let mut done = false;
     for line in records.lines() {
@@ -80,14 +88,20 @@ fn parse(records: &str) -> Result<Cpanfile> {
                 prereqs
                     .entry((phase.to_string(), relation.to_string()))
                     .or_default()
-                    .insert(module.to_string(), version.to_string());
+                    .insert(module.to_string(), (version.to_string(), BTreeSet::new()));
             }
             ["feature", name] => {
                 features.insert(name.to_string());
             }
-            ["option", module, name] => found
-                .warnings
-                .push(format!("the option `{name}` of {module} is ignored")),
+            // Of the last prerequisite.
+            ["option", phase, relation, module, name] => {
+                prereqs
+                    .get_mut(&(phase.to_string(), relation.to_string()))
+                    .and_then(|modules| modules.get_mut(module))
+                    .context("unexpected output from perl")?
+                    .1
+                    .insert(name.to_string());
+            }
             ["mirror", url] => found.warnings.push(format!("the mirror {url} is ignored")),
             ["error", error] => bail!("{}", error.trim_end()),
             ["done"] => done = true,
@@ -99,33 +113,26 @@ fn parse(records: &str) -> Result<Cpanfile> {
     }
 
     for ((phase, relation), modules) in prereqs {
-        let tree = &mut found.prereqs;
-        let group = match phase.as_str() {
-            "configure" => &mut tree.configure,
-            "build" => &mut tree.build,
-            "test" => &mut tree.test,
-            "runtime" => &mut tree.runtime,
-            "develop" => &mut tree.develop,
-            _ => {
-                let warning =
-                    format!("the prerequisites for the unknown phase `{phase}` are ignored");
-                if !found.warnings.contains(&warning) {
-                    found.warnings.push(warning);
-                }
-                continue;
+        if group(&mut found.prereqs, &phase, &relation).is_none() {
+            let warning = format!("the prerequisites for the unknown phase `{phase}` are ignored");
+            if !found.warnings.contains(&warning) {
+                found.warnings.push(warning);
             }
-        };
-        let list = match relation.as_str() {
-            "requires" => &mut group.requires,
-            "recommends" => &mut group.recommends,
-            "suggests" => &mut group.suggests,
-            _ => &mut group.conflicts,
-        };
-        list.extend(
-            modules
-                .into_iter()
-                .map(|(module, version)| Dependency { module, version }),
-        );
+            continue;
+        }
+        for (module, (version, options)) in modules {
+            // Nothing is to be installed for a conflict.
+            let tree = if options.is_empty() || relation == "conflicts" {
+                &mut found.prereqs
+            } else {
+                let all = found.options.entry(module.clone()).or_default();
+                all.extend(options);
+                &mut found.elsewhere
+            };
+            group(tree, &phase, &relation)
+                .expect("the phase is known")
+                .push(Dependency { module, version });
+        }
     }
     if !features.is_empty() {
         let names: Vec<String> = features.into_iter().collect();
@@ -135,6 +142,28 @@ fn parse(records: &str) -> Result<Cpanfile> {
         ));
     }
     Ok(found)
+}
+
+/// The part of `tree` for a phase and relation, if there is such a phase.
+fn group<'a>(
+    tree: &'a mut Dependencies,
+    phase: &str,
+    relation: &str,
+) -> Option<&'a mut Vec<Dependency>> {
+    let phase = match phase {
+        "configure" => &mut tree.configure,
+        "build" => &mut tree.build,
+        "test" => &mut tree.test,
+        "runtime" => &mut tree.runtime,
+        "develop" => &mut tree.develop,
+        _ => return None,
+    };
+    Some(match relation {
+        "requires" => &mut phase.requires,
+        "recommends" => &mut phase.recommends,
+        "suggests" => &mut phase.suggests,
+        _ => &mut phase.conflicts,
+    })
 }
 
 fn unhex(field: &str) -> Option<String> {
@@ -334,7 +363,7 @@ test requires T::Short 2";
             return;
         }
         let text = "mirror 'http://example.com/';\n\
-                    requires 'A', '1', git => 'git://example.com/a.git', ref => 'x';\n\
+                    requires 'A', '1';\n\
                     on tset => sub { requires 'B' };\n__END__\nnot perl\n";
         let found = Dir::new("ignored", text).evaluate().0.unwrap();
         assert_eq!(list(&found.prereqs), ["runtime requires A 1"]);
@@ -342,8 +371,6 @@ test requires T::Short 2";
             found.warnings,
             [
                 "the mirror http://example.com/ is ignored",
-                "the option `git` of A is ignored",
-                "the option `ref` of A is ignored",
                 "the prerequisites for the unknown phase `tset` are ignored",
             ]
             .map(String::from)
@@ -351,6 +378,35 @@ test requires T::Short 2";
         );
         let empty = Dir::new("empty", "").evaluate().0.unwrap();
         assert!(list(&empty.prereqs).is_empty() && empty.warnings.is_empty());
+    }
+
+    #[test]
+    fn what_comes_from_elsewhere_is_kept_apart() {
+        if no_perl() {
+            return;
+        }
+        let text = "requires 'A', '1', git => 'git://example.com/a.git', ref => 'x';\n\
+                    requires 'B', dist => 'ME/B-1.tar.gz';\n\
+                    requires 'C', url => 'http://example.com/C-1.tar.gz';\n\
+                    requires 'C', '2';\n\
+                    conflicts 'D', '3', git => 'x';\n\
+                    on test => sub { recommends 'B', '4', mirror => 'x' };\n";
+        let found = Dir::new("elsewhere", text).evaluate().0.unwrap();
+        // The last one counts, and that has no option.
+        let here = ["runtime conflicts D 3", "runtime requires C 2"];
+        assert_eq!(list(&found.prereqs), here);
+        let elsewhere = [
+            "runtime requires A 1",
+            "runtime requires B 0",
+            "test recommends B 4",
+        ];
+        assert_eq!(list(&found.elsewhere), elsewhere);
+        let options = [("A", vec!["git", "ref"]), ("B", vec!["dist", "mirror"])];
+        let options = options.map(|(module, names)| {
+            let names = names.into_iter().map(String::from).collect();
+            (module.to_string(), names)
+        });
+        assert_eq!(found.options, BTreeMap::from(options));
     }
 
     #[test]

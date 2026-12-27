@@ -299,7 +299,7 @@ struct Known {
 #[serde(deny_unknown_fields)]
 struct State {
     version: u32,
-    /// Nothing is known of an archive that was yet to be downloaded.
+    /// Nothing is known of an archive that was yet to be downloaded or checked.
     archives: BTreeMap<String, Option<Known>>,
 }
 
@@ -435,13 +435,10 @@ async fn update(
         archives: directory.join(ARCHIVES),
         staging,
     });
+    // Before any of them is touched, so that none is forgotten if this does not get to
+    // its end. That includes those that somebody else put there.
     for path in &wanted {
-        // One that somebody else put there is not the mirror's, for now.
-        if !state.archives.contains_key(path)
-            && fs::symlink_metadata(update.archives.join(path)).is_err()
-        {
-            state.archives.insert(path.clone(), None);
-        }
+        state.archives.entry(path.clone()).or_default();
     }
     state.save(&state_path)?;
     let got = get_archives(&update, &wanted, &mut state).await;

@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -286,6 +286,39 @@ fn takes_over_archives_that_are_there() {
     fixture.index(&[("Zip", ZIP)]);
     fixture.update().counts(0, 1, 2);
     fixture.has(&[ZIP, old]);
+}
+
+/// Even if the run that takes them over does not get to its end.
+#[test]
+fn remembers_archives_it_was_taking_over() {
+    let fixture = Fixture::usual("interrupted");
+    let old = "A/AC/ACME/Old-1.00.tar.gz";
+    write(&fixture.in_mirror(ONE), b"damaged");
+    write(&fixture.in_mirror(TWO), &gz(TWO));
+    write(&fixture.in_mirror(old), &gz(old));
+
+    // The upstream never gets to send the last one.
+    let base = serve(fixture.upstream.clone(), Some(ZIP));
+    let mut cmd = fixture.upt();
+    cmd.args(["minicpan", "--mirror-base-url", &base, "--directory"]);
+    cmd.stdout(std::process::Stdio::null());
+    let mut child = cmd.arg(&fixture.mirror).spawn().unwrap();
+    let start = std::time::Instant::now();
+    let repaired = || std::fs::read(fixture.in_mirror(ONE)).unwrap() == gz(ONE);
+    while !repaired() && start.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(repaired());
+    assert!(!fixture.mirror.join(INDEX).exists());
+
+    // Now nothing refers to them anymore. Nothing ever did to the old one.
+    let new = "C/CA/CAROL/New-1.00.tar.gz";
+    fixture.archive(new);
+    fixture.index(&[("New", new)]);
+    fixture.update().counts(1, 0, 2);
+    fixture.has(&[new, old]);
 }
 
 #[test]
@@ -666,7 +699,7 @@ fn upstream_selection() {
     fixture.update_from(&path).counts(3, 0, 0);
 
     std::fs::remove_dir_all(&fixture.mirror).unwrap();
-    let base = serve(fixture.upstream.clone());
+    let base = serve(fixture.upstream.clone(), None);
     fixture.update_from(&base).counts(3, 0, 0);
     fixture.has(&[ONE, TWO, ZIP]);
     std::fs::remove_file(fixture.upstream.join("authors/id").join(TWO)).unwrap();
@@ -686,35 +719,45 @@ fn the_default_directory_is_in_the_home_directory() {
     fixture.has(&[ONE, TWO, ZIP]);
 }
 
-/// Serve the files in `dir` over HTTP; returns the base URL.
-fn serve(dir: PathBuf) -> String {
+/// Serve the files in `dir` over HTTP, but never answer for the archive `hang`.
+/// Returns the base URL.
+fn serve(dir: PathBuf, hang: Option<&'static str>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-            let request = lines
-                .next()
-                .unwrap_or(Ok(String::new()))
-                .unwrap_or_default();
-            while lines
-                .next()
-                .is_some_and(|line| line.is_ok_and(|l| !l.is_empty()))
-            {}
-            let path = request.split(' ').nth(1).unwrap_or("/");
-            let (status, body) = match std::fs::read(dir.join(path.trim_start_matches('/'))) {
-                Ok(body) => ("200 OK", body),
-                Err(_) => ("404 Not Found", Vec::new()),
-            };
-            let length = body.len();
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
-            );
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(&body);
+        for stream in listener.incoming().flatten() {
+            let dir = dir.clone();
+            std::thread::spawn(move || answer(stream, &dir, hang));
         }
     });
     base
+}
+
+fn answer(mut stream: TcpStream, dir: &Path, hang: Option<&str>) {
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    let request = lines
+        .next()
+        .unwrap_or(Ok(String::new()))
+        .unwrap_or_default();
+    while lines
+        .next()
+        .is_some_and(|line| line.is_ok_and(|l| !l.is_empty()))
+    {}
+    let path = request.split(' ').nth(1).unwrap_or("/");
+    if hang.is_some_and(|hang| path.ends_with(hang)) {
+        // Until the client is gone.
+        lines.for_each(drop);
+        return;
+    }
+    let (status, body) = match std::fs::read(dir.join(path.trim_start_matches('/'))) {
+        Ok(body) => ("200 OK", body),
+        Err(_) => ("404 Not Found", Vec::new()),
+    };
+    let length = body.len();
+    let head =
+        format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&body);
 }
 
 fn tool_available(bin: &str) -> bool {

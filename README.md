@@ -236,6 +236,42 @@ satisfied are left alone. The options are those of `install`, except that there 
 leaves out the `test`-phase prerequisites of the `SPEC` as well as those of its
 prerequisites, which are then installed untested.
 
+If a local directory has a `cpanfile`, the prerequisites in that are installed as
+well. There need not be anything else, so this also works for a project that is not a
+distribution. A `SPEC` can be such a file itself, too:
+
+```
+upt cpan installdeps .
+upt cpan installdeps ./cpanfile
+```
+
+* **A `cpanfile` is Perl code, and is run** with the selected perl, so only use one that
+  you trust. That is done like `Module::CPANfile` does it, but that need not be
+  installed. What it prints is logged, and shown with `--verbose`, like the output of
+  the other steps.
+* For a directory with metadata (`META.json` or `META.yml`) and a `Makefile.PL` or
+  `Build.PL`, what is in the `cpanfile` is added to what configuring it finds. With
+  only the metadata, it is added to that. With only the script, that is not run, and
+  there is a warning. A module that is in both has to satisfy both.
+* For a file, only what is in there counts, whatever is next to it. It has to be called
+  `cpanfile`, `cpanfile.*` or `*.cpanfile`.
+* The `configure`, `build`, `test` and `runtime` phases are used, but not `develop`.
+  `--no-test`, `--recommended` and such work as for a distribution.
+* The latest release of a module is installed. If that does not satisfy the version in
+  the `cpanfile`, such as `< 2` or `== 1.5`, the command fails after installing it.
+* It also fails if the perl is not one that the `cpanfile`, or the metadata next to it,
+  allows, and then before it installs or configures anything if it can tell by then.
+* It fails too if a module is installed, once the prerequisites are, in a version that
+  the `cpanfile`, or the metadata next to it, has under `conflicts`. Without a
+  `cpanfile`, `conflicts` is not looked at.
+* Options that say where a module comes from, such as `git`, `url` or `dist`, are not
+  supported. The command fails, before it installs anything for the `cpanfile`, if a
+  module with one is needed, even if it is installed already. With `--try-recommended`
+  or `--try-suggested`, such a module is skipped with a warning.
+* Not supported, with a warning: optional features (`feature`), which are not
+  installed, and `mirror`.
+* Only `installdeps` uses a `cpanfile`, and not the one in a release from CPAN.
+
 As with `test`, a `SPEC` is not installed for itself or for one of its own
 prerequisites, with a warning, but it is if another `SPEC` needs it.
 

@@ -1998,6 +1998,7 @@ dependencies = [
  "comfy-table",
  "cpan-distribution-build",
  "cpan-distribution-extractor",
+ "cpan-distribution-meta",
  "cpan-packagedetails",
  "dirs",
  "env_logger",

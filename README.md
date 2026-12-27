@@ -186,6 +186,21 @@ invocation.
 install steps on stderr while they run, for prerequisites too. Nothing else
 changes: stdout and the logs are the same with or without it.
 
+What is built cannot ask for input, like with `cpanm`, so that nothing waits for an
+answer. All steps of all distributions, and a `cpanfile`, run with
+`NONINTERACTIVE_TESTING=1` and `PERL_MM_USE_DEFAULT=1`, whatever these were, so that they
+use their defaults, and find the end of the input if they read any. (One that opens the
+terminal itself can still ask.) If something needs an answer:
+
+* `--interactive` leaves these variables as they are and lets the steps read from stdin.
+  It implies `--verbose`, to show what they ask, and the logs are kept as always.
+* `interactive = true` in the `[cpan]` section of the config makes that the default, and
+  `--non-interactive` overrides it.
+
+The output still goes through `upt`, so a program that wants to write to a terminal may
+not ask, or may show its questions late. Neither mode sets `AUTOMATED_TESTING` or anything
+else that is about which tests to run.
+
 stdout stays terse — one line per step per distribution, plus the missing
 prerequisites listed at `pre-configure` and `configure`. Everything else goes
 under a per-run cache directory `<cache>/upt/cpan/<run-id>/` (`<run-id>` is a
@@ -590,6 +605,9 @@ prefer = "auto"
 source = "metacpan"
 mirror-base-url = "https://www.cpan.org/"          # used when source = "mirror"
 metacpan-base-url = "https://fastapi.metacpan.org/v1/"  # used when source = "metacpan"
+# Whether what `upt cpan install`, `test` and `installdeps` build can ask for input;
+# `--interactive` and `--non-interactive` override it
+interactive = false
 
 # Named perl-wrapper configurations for `upt perl`. Each [perl.<name>] table
 # builds one perl-wrapper object.

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use cpan_distribution_build::{Dependencies, Dependency, Perl, PhaseDependencies};
@@ -45,10 +45,7 @@ pub(super) fn is_cpanfile(path: &Path) -> bool {
 pub(super) fn command(perl: &Perl, path: &Path, records: &Path) -> Command {
     let dir = path.parent().unwrap_or(path);
     let mut command = perl.clone().with_current_dir(dir).perl_command();
-    command
-        .args(["-e", SCRIPT])
-        .args([path, records])
-        .stdin(Stdio::null());
+    command.args(["-e", SCRIPT]).args([path, records]);
     command
 }
 

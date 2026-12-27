@@ -129,6 +129,8 @@ const OPTIONS: &[&str] = &[
     "no-test",
     "reinstall",
     "verbose",
+    "interactive",
+    "non-interactive",
     "module",
     "dist",
     "directory",

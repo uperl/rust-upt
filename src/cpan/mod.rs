@@ -24,7 +24,8 @@
 //!   [`installed`]. A SPEC is taken for a module if there is one by that name,
 //!   and else for a distribution; `--module` and `--dist` allow only the one.
 //!   `--verbose` shows the output of the build steps on standard error while
-//!   they run; the logs have it either way.
+//!   they run; the logs have it either way. The steps cannot ask for input, and are
+//!   told to use their defaults, unless there is `--interactive`: see [`step::Mode`].
 //!
 //! * `upt cpan test <SPEC>...` does the same, with the same options, except that
 //!   each SPEC is tested and not installed. It is always built and tested, even
@@ -322,6 +323,17 @@ struct BuildArgs {
     #[arg(long, short = 'v')]
     verbose: bool,
 
+    /// Let the configure, build, test and install steps ask for input, also those of
+    /// prerequisites. This implies --verbose, to see what they ask.
+    #[arg(long, conflicts_with = "non_interactive")]
+    interactive: bool,
+
+    /// Do not let the steps ask for input, but have them use their defaults: they run
+    /// with `NONINTERACTIVE_TESTING=1` and `PERL_MM_USE_DEFAULT=1`, and with nothing to
+    /// read. This is the default, unless `cpan.interactive` is true.
+    #[arg(long = "non-interactive")]
+    non_interactive: bool,
+
     /// Install without running the test suite first, and without installing
     /// `test`-phase prerequisites. With `upt cpan test`, this is only for
     /// prerequisites: each SPEC is still tested. With `upt cpan installdeps`, it
@@ -364,6 +376,14 @@ struct BuildArgs {
     /// name. This is not about directories.
     #[arg(long)]
     dist: bool,
+}
+
+impl BuildArgs {
+    /// How to run the steps. `configured` is `cpan.interactive`.
+    fn mode(&self, configured: bool) -> step::Mode {
+        let interactive = self.interactive || (configured && !self.non_interactive);
+        step::Mode::new(self.verbose, interactive)
+    }
 }
 
 /// Arguments for `upt cpan download` and `upt cpan look`. What is only about building
@@ -458,7 +478,7 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             run_dir,
             perl,
             prefer,
-            verbose: args.verbose,
+            mode: args.mode(cx.cpan.interactive),
             no_test: args.no_test,
             recommend: args.recommend,
             suggest: args.suggest,
@@ -1018,8 +1038,8 @@ struct Installer {
     /// Build-tool preference for a dual-config distribution (`dist.prefer`);
     /// `None` means "the build library's own choice".
     prefer: Option<BuildTool>,
-    /// Show the output of each step as it runs (`--verbose`).
-    verbose: bool,
+    /// Whether to show the output of the steps, and let them ask for input.
+    mode: step::Mode,
     no_test: bool,
     /// Promote every phase's `recommends` prerequisites to install like a
     /// `requires` (`--recommended`).
@@ -1472,7 +1492,7 @@ impl Installer {
             &self.run_dir,
             &self.log_path,
             None,
-            self.verbose,
+            self.mode,
         )?;
         let found = self.load_cpanfile(&logs, path)?;
         let mut tree = found.prereqs;
@@ -1557,9 +1577,10 @@ impl Installer {
         let failed = || {
             self.report(&logs.label, "cpanfile", false, code, &[]);
             format!(
-                "cpanfile failed for {} (exit {code}); see {}",
+                "cpanfile failed for {} (exit {code}); see {}{}",
                 logs.label,
-                logs.path().display()
+                logs.path().display(),
+                logs.mode.hint()
             )
         };
         let found = result.with_context(failed)?;
@@ -1780,7 +1801,7 @@ impl Installer {
             &self.run_dir,
             &self.log_path,
             local.is_none().then_some(dist.root.as_path()),
-            self.verbose,
+            self.mode,
         )?;
 
         let cpanfile = match local.as_ref().and_then(|local| local.cpanfile.as_ref()) {
@@ -1928,8 +1949,9 @@ impl Installer {
             let label = &logs.label;
             self.report(label, step, false, code, &[]);
             bail!(
-                "{step} failed for {label} (exit {code}); see {}",
-                logs.path().display()
+                "{step} failed for {label} (exit {code}); see {}{}",
+                logs.path().display(),
+                logs.mode.hint()
             );
         }
         Ok(())
@@ -2672,6 +2694,46 @@ mod tests {
         assert!(!install_args(&["install", "Moo"]).verbose);
         assert!(install_args(&["install", "-v", "Moo"]).verbose);
         assert!(install_args(&["install", "--verbose", "Moo"]).verbose);
+    }
+
+    #[test]
+    fn the_command_line_decides_about_interactivity_before_the_config() {
+        let mode = step::Mode::new;
+        for (flags, by_default, configured) in [
+            (&[][..], mode(false, false), mode(true, true)),
+            (&["-v"], mode(true, false), mode(true, true)),
+            (&["--interactive"], mode(true, true), mode(true, true)),
+            (
+                &["--non-interactive"],
+                mode(false, false),
+                mode(false, false),
+            ),
+            (
+                &["--non-interactive", "-v"],
+                mode(true, false),
+                mode(true, false),
+            ),
+        ] {
+            let args = install_args(&[&["install", "Moo"], flags].concat());
+            assert_eq!(args.mode(false), by_default, "{flags:?}");
+            assert_eq!(args.mode(true), configured, "{flags:?}");
+        }
+        // It cannot be asked for what cannot be seen.
+        assert_eq!(mode(false, true), mode(true, true));
+
+        let both = ["--interactive", "--non-interactive"];
+        for command in ["install", "test", "installdeps"] {
+            let argv = [&["upt cpan", command, "Moo"], &both[..]].concat();
+            let err = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        for (command, flag) in ["download", "look", "upload"]
+            .iter()
+            .flat_map(|command| both.map(|flag| (command, flag)))
+        {
+            let err = Cli::try_parse_from(["upt cpan", command, "Moo", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
     }
 
     #[test]

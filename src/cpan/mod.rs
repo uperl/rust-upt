@@ -1310,10 +1310,11 @@ fn name_and_version(
 
 /// Split a release name like `JSON-PP-4.16` into `("JSON-PP", "4.16")`. The last
 /// `-`-separated segment is only taken as the version when it starts with a
-/// digit; otherwise `None`.
+/// digit, or with a `v` and a digit (`YAML-PP-v0.43.0`); otherwise `None`.
 fn split_release_name(release: &str) -> Option<(String, String)> {
     let (name, version) = release.rsplit_once('-')?;
-    if version.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() {
+    let number = version.strip_prefix('v').unwrap_or(version);
+    if number.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() {
         Some((name.to_string(), version.to_string()))
     } else {
         None
@@ -1925,7 +1926,21 @@ mod tests {
             split_release_name("Foo-Bar-1.23_04"),
             Some(("Foo-Bar".to_string(), "1.23_04".to_string()))
         );
-        // No trailing numeric segment: not a release-name split.
+        // A leading `v` is part of the version.
+        assert_eq!(
+            split_release_name("YAML-PP-v0.43.0"),
+            Some(("YAML-PP".to_string(), "v0.43.0".to_string()))
+        );
+        assert_eq!(
+            split_release_name("true-v1.0.2"),
+            Some(("true".to_string(), "v1.0.2".to_string()))
+        );
+        // No trailing version segment: not a release-name split.
+        assert_eq!(split_release_name("Foo-validator"), None);
+        assert_eq!(split_release_name("Foo-v"), None);
+        // The digit must come right after the `v`.
+        assert_eq!(split_release_name("Foo-vNext"), None);
+        assert_eq!(split_release_name("Foo-vBeta1"), None);
         assert_eq!(split_release_name("Acme-Foo"), None);
         assert_eq!(split_release_name("nodash"), None);
     }
@@ -2013,6 +2028,22 @@ mod tests {
             r.url,
             "https://m/authors/id/O/OA/OALDERS/libwww-perl-6.77.tar.gz"
         );
+    }
+
+    #[test]
+    fn resolve_index_entry_accepts_a_version_with_a_leading_v() {
+        let pd = index(&[
+            ("YAML::PP", "v0.43.0", "T/TI/TINITA/YAML-PP-v0.43.0.tar.gz"),
+            ("Foo::Main", "v1.2.3", "A/AA/AAA/Foo-Dist-v1.2.3.tar.gz"),
+        ]);
+        let r = resolve_index_entry(&pd, "https://m/", "YAML::PP").unwrap();
+        assert_eq!(r.distribution, "YAML-PP");
+        assert_eq!(r.version, "v0.43.0");
+        assert_eq!(r.archive_name, "YAML-PP-v0.43.0.tar.gz");
+        // Found by scan.
+        let r = resolve_index_entry(&pd, "https://m/", "Foo-Dist").unwrap();
+        assert_eq!(r.distribution, "Foo-Dist");
+        assert_eq!(r.version, "v1.2.3");
     }
 
     #[test]

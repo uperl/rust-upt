@@ -1133,7 +1133,7 @@ impl Installer {
             .await;
         *self.target.lock().unwrap() = None;
         result?;
-        self.check_installed(&label, &tree)
+        self.check_installed(&label, self.resolved_requires(&tree, self.no_test))
     }
 
     /// Run the `cpanfile` at `path`, as a step of the distribution or project that the
@@ -1225,13 +1225,14 @@ impl Installer {
         Ok(found.prereqs)
     }
 
-    /// Fail if a prerequisite in `tree` is still missing after all were installed. The
-    /// latest release may not have the version that it takes.
-    fn check_installed(&self, label: &str, tree: &Dependencies) -> Result<()> {
-        let missing = self.missing(
-            &self.perl,
-            self.resolved_requires(tree, self.no_test).into_iter(),
-        );
+    /// Fail if one of the prerequisites `deps` is still missing after all were
+    /// installed. The latest release may not have the version that it takes.
+    fn check_installed<'a>(
+        &self,
+        label: &str,
+        deps: impl IntoIterator<Item = &'a Dependency>,
+    ) -> Result<()> {
+        let missing = self.missing(&self.perl, deps.into_iter());
         if missing.is_empty() {
             return Ok(());
         }
@@ -1462,6 +1463,10 @@ impl Installer {
         for dep in missing {
             self.install_dep(client, dep).await?;
         }
+        if cpanfile.is_some() {
+            // Before anything is run with the wrong version.
+            self.check_installed(&label, pre.iter().chain(more))?;
+        }
 
         // --- configure.
         // That is all for the sake of the prerequisites if there is nothing to build,
@@ -1494,7 +1499,7 @@ impl Installer {
         self.install_tree(client, &label, "configure", &tree, missing, no_test)
             .await?;
         if cpanfile.is_some() {
-            self.check_installed(&label, &tree)?;
+            self.check_installed(&label, self.resolved_requires(&tree, self.no_test))?;
         }
 
         // --- build / test / install.

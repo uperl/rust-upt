@@ -2219,3 +2219,25 @@ fn cpanfile_sources_are_not_substituted() {
         );
     }
 }
+
+#[test]
+fn cpanfile_configure_prerequisites_are_checked_before_configuring() {
+    let Some(mirror) = TestMirror::new("cpanfile-early", &mock_dists()) else {
+        return;
+    };
+    let dir = local_dist(mirror.tmp.path(), &here_dist());
+    let script = std::fs::read_to_string(dir.join("Makefile.PL")).unwrap();
+    let script = format!("open my $fh, '>', 'configured' or die;\n{script}");
+    std::fs::write(dir.join("Makefile.PL"), script).unwrap();
+    for (tag, version, ok) in [("bad", "< 1.0", false), ("good", "< 2.0", true)] {
+        let text = format!("configure_requires 'Acme::UPT::Configure', '{version}';\n");
+        std::fs::write(dir.join("cpanfile"), text).unwrap();
+        let ran = mirror.run_in(&dir, tag, &["installdeps", "."], &[]);
+        assert_eq!(ran.code, Some(i32::from(!ok)), "{}", ran.show());
+        assert_eq!(dir.join("configured").exists(), ok, "{}", ran.show());
+        assert_eq!(ran.steps("Here").contains(&"configure"), ok);
+        assert_eq!(ran.installed("Runtime"), ok, "{}", ran.show());
+        let why = "Acme::UPT::Configure (< 1.0) is installed as 1.00";
+        assert_eq!(ran.stderr.contains(why), !ok, "{}", ran.show());
+    }
+}

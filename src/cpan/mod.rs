@@ -967,7 +967,8 @@ fn ftp_redact(command: &str) -> String {
     }
 }
 
-/// `url` as it can be shown: without a password, or a query, which can have a signature.
+/// `url` as it can be shown: without what can be a secret. That is a user name too, since
+/// some services take a token as that, and a query, which can have a signature.
 fn url_redact(url: &str) -> String {
     // `me:secret@host` is one, with the scheme `me`.
     let url = Url::parse(url).ok().filter(|url| !url.cannot_be_a_base());
@@ -975,11 +976,15 @@ fn url_redact(url: &str) -> String {
         // It is going to fail, but there is no telling what is in it.
         return "an invalid URL".to_string();
     };
-    if url.password().is_some() {
-        let _ = url.set_password(Some("***"));
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_password(None);
+        let _ = url.set_username("***");
     }
     if url.query().is_some() {
         url.set_query(Some("***"));
+    }
+    if url.fragment().is_some() {
+        url.set_fragment(Some("***"));
     }
     url.to_string()
 }
@@ -2769,7 +2774,11 @@ mod tests {
     fn a_url_is_shown_without_secrets() {
         for (url, shown) in [
             ("https://m/a/B-1.0.tar.gz", "https://m/a/B-1.0.tar.gz"),
-            ("ftp://me:secret@m/cpan", "ftp://me:***@m/cpan"),
+            ("ftp://me:secret@m/cpan", "ftp://***@m/cpan"),
+            ("https://token@m/cpan", "https://***@m/cpan"),
+            ("https://:secret@m/cpan", "https://***@m/cpan"),
+            ("https://m/B.tgz#secret", "https://m/B.tgz#***"),
+            ("https://token:x@m/B?a=b#c", "https://***@m/B?***#***"),
             ("https://m/B.tgz?Signature=secret", "https://m/B.tgz?***"),
             ("me:secret@m", "an invalid URL"),
         ] {

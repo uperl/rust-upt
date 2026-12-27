@@ -195,7 +195,7 @@ that, and the build goes on without it.
 
 If one `SPEC` is a prerequisite of another, it is installed for that as well. It is
 then built twice, and the files of the second build are named
-`<dist>-<version>_2`.
+`<dist>-<version>.attempt-2`.
 
 ### `upt perl <SUBCOMMAND>`
 

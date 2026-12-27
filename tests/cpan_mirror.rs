@@ -1369,7 +1369,7 @@ fn test_targets_can_be_prerequisites_of_each_other() {
         assert!(ran.installed("Runtime") && !ran.installed("Top"));
 
         // Each build has its own files.
-        for (name, steps) in ["", "_2"].iter().zip(steps) {
+        for (name, steps) in ["", ".attempt-2"].iter().zip(steps) {
             let name = format!("Acme-UPT-Runtime-1.00{name}");
             for log in [format!("{name}/install.log"), format!("{name}.install.log")] {
                 let log = std::fs::read_to_string(ran.run_dir.join(log)).unwrap();

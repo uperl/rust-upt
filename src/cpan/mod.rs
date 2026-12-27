@@ -75,7 +75,7 @@
 //! * `<dist>-<version>/` — the unpacked tarball (its `Makefile.PL` / `Build.PL`
 //!   sits directly in here), with an `install.log` of its own.
 //!   If `upt cpan test` builds a release twice, the second one's files are named
-//!   `<dist>-<version>_2`.
+//!   `<dist>-<version>.attempt-2`.
 //! * `<dist>-<version>.install.log` — the original of that, which the build does
 //!   not touch. The one in the build directory is restored from it after each
 //!   step.
@@ -1024,11 +1024,7 @@ impl Installer {
             .with_context(|| format!("writing {}", archive_path.display()))?;
 
         // A build for the other goal, and its logs, can be there already.
-        let name = if self.run_dir.join(&label).exists() {
-            format!("{label}_2")
-        } else {
-            label.clone()
-        };
+        let name = free_name(&self.run_dir, &label);
         let target = self.run_dir.join(&name);
         // Not directly into the run directory, for the same reason.
         let unpacking = self.run_dir.join(format!("{name}.unpacking"));
@@ -1397,6 +1393,28 @@ fn unique_run_dir(base: &Path, stamp: &str) -> Result<PathBuf> {
         }
     }
     bail!("{stamp}: 100 run directories already exist for this second")
+}
+
+/// What to name the files of a build of the release `label` in `run_dir`: that or,
+/// if there are any of an earlier build, `<label>.attempt-2` and so on. That is
+/// no release's name, unlike `Foo-1.00_2`.
+fn free_name(run_dir: &Path, label: &str) -> String {
+    let taken = |name: &str| {
+        let steps = ["pre-configure", "configure", "build", "test", "install"];
+        ["", ".unpacking", ".install.log"]
+            .map(str::to_string)
+            .into_iter()
+            .chain(steps.map(|step| format!(".{step}.json")))
+            // Not `exists`, which is false for a broken link.
+            .any(|end| fs::symlink_metadata(run_dir.join(format!("{name}{end}"))).is_ok())
+    };
+    let mut name = label.to_string();
+    let mut attempt = 1;
+    while taken(&name) {
+        attempt += 1;
+        name = format!("{label}.attempt-{attempt}");
+    }
+    name
 }
 
 /// Point `base/latest` at `run_dir` (by its final component, so the link stays
@@ -2147,6 +2165,37 @@ mod tests {
     }
 
     // -- resolve helpers -----------------------------------------------
+
+    #[test]
+    fn free_name_avoids_other_builds_and_releases() {
+        let dir = std::env::temp_dir().join(format!("upt-free-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let name = |label: &str| free_name(&dir, label);
+        assert_eq!(name("Foo-1.00"), "Foo-1.00");
+
+        // Another build of 1.00 is not taken for release 1.00_2, nor the other
+        // way around.
+        fs::create_dir(dir.join("Foo-1.00")).unwrap();
+        assert_eq!(name("Foo-1.00"), "Foo-1.00.attempt-2");
+        fs::create_dir(dir.join("Foo-1.00.attempt-2")).unwrap();
+        assert_eq!(name("Foo-1.00_2"), "Foo-1.00_2");
+        fs::create_dir(dir.join("Foo-1.00_2")).unwrap();
+        assert_eq!(name("Foo-1.00"), "Foo-1.00.attempt-3");
+
+        // Any file of a build counts, such as when it could not be unpacked.
+        for end in [
+            ".unpacking",
+            ".install.log",
+            ".configure.json",
+            ".test.json",
+        ] {
+            let label = format!("Bar{}-1.00", end.replace('.', ""));
+            fs::write(dir.join(format!("{label}{end}")), "").unwrap();
+            assert_eq!(name(&label), format!("{label}.attempt-2"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn split_release_name_splits_on_the_version() {

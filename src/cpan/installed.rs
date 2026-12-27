@@ -1,0 +1,459 @@
+//! Which *release* of a distribution is installed, as opposed to which version
+//! of a module.
+//!
+//! Perl itself keeps no such record, and a distribution's version need not be
+//! the version of any module in it. So this uses the convention `cpanm` set:
+//! each install leaves `<archlib>/.meta/<dist>-<version>/install.json`, naming
+//! the release and the modules (with versions) it provided. [`record`] writes
+//! one after each `upt cpan install`, and [`is_current`] reads them, whichever
+//! tool they came from.
+//!
+//! A record can go stale: another tool may since have installed a different
+//! release without touching it. One is believed only while no other release of
+//! the distribution has a newer record, and the modules that perl would load
+//! are still the ones it lists.
+//!
+//! Failing that, the main module's own version will do, read from its source
+//! like `cpanm` does, but only when it equals the version of the release. (To
+//! `cpanm` it is enough that the module has the version it has in the latest
+//! release, which misses releases that did not change it.)
+//!
+//! Any doubt means "not known to be installed".
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result, bail};
+use cpan_distribution_build::Perl;
+use serde::{Deserialize, Serialize};
+
+use super::Resolved;
+use crate::dist::same_version;
+
+/// The parts of `install.json` used here. `cpanm` writes the same fields.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record {
+    /// The release, e.g. `JSON-PP-4.16`.
+    dist: String,
+    #[serde(default)]
+    provides: BTreeMap<String, Provided>,
+    /// The distribution's main module, and that module's version: *not*
+    /// necessarily the version of the release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<serde_json::Value>,
+    /// The archive's path under `authors/id/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pathname: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Provided {
+    #[serde(default)]
+    file: String,
+    /// Usually a string, but nothing stops a tool from writing a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<serde_json::Value>,
+}
+
+impl Provided {
+    fn version(&self) -> Option<String> {
+        match self.version.as_ref()? {
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Whether `file` is the one perl loads for `module`, rather than another
+    /// module's file that happens to declare the package too.
+    fn is_main_package(&self, module: &str) -> bool {
+        let file = self.file.replace('\\', "/");
+        let relative = format!("{}.pm", module.replace("::", "/"));
+        match file.rsplit_once('/') {
+            Some(_) => file == relative || file.ends_with(&format!("/{relative}")),
+            // Old distributions keep `Bar.pm`, for `Foo::Bar`, at the top.
+            None => relative.rsplit('/').next() == Some(file.as_str()),
+        }
+    }
+}
+
+/// Whether `release`, which `spec` resolved to, is known to be what `perl` has
+/// installed.
+pub(super) fn is_current(perl: &Perl, spec: &str, release: &Resolved) -> bool {
+    let records = records(&lib_dirs(perl), &release.distribution);
+    recorded(perl, release, &records) || module_matches(perl, spec, release, &records)
+}
+
+/// Whether `records` show that `release` is installed.
+fn recorded(perl: &Perl, release: &Resolved, records: &[Found]) -> bool {
+    let Some((when, _, record)) = records
+        .iter()
+        .filter(|(_, version, _)| same_version(version, &release.version))
+        .max_by_key(|(when, _, _)| *when)
+    else {
+        return false;
+    };
+    let superseded = records
+        .iter()
+        .any(|(other, version, _)| other > when && !same_version(version, &release.version));
+    !superseded && still_there(perl, record)
+}
+
+/// Whether the version of the main module on disk is that of `release`. The main
+/// module is the one the distribution is named after or, when there is none or
+/// it has no version, the one asked for: `LWP` for `libwww-perl`.
+fn module_matches(perl: &Perl, spec: &str, release: &Resolved, records: &[Found]) -> bool {
+    let main = release.distribution.replace('-', "::");
+    let version = [main.as_str(), spec]
+        .iter()
+        .find_map(|name| perl.module(name)?.version);
+    let is_release = |version: &str| same_version(version, &release.version);
+    if !version.as_deref().is_some_and(is_release) {
+        return false;
+    }
+    // The module asked for can be missing even so.
+    if spec.contains("::") && perl.module(spec).is_none() {
+        return false;
+    }
+    // The record of another release can fit what is on disk just as well.
+    !records
+        .iter()
+        .any(|(_, version, record)| !is_release(version) && still_there(perl, record))
+}
+
+/// Whether the modules in `record` are the ones `perl` would load. At least one
+/// has to have a version that confirms it.
+fn still_there(perl: &Perl, record: &Record) -> bool {
+    let mut confirmed = false;
+    for (module, provided) in &record.provides {
+        if !provided.is_main_package(module) {
+            continue;
+        }
+        let Some(found) = perl.module(module) else {
+            return false;
+        };
+        // A version missing on either side says nothing: it can be one that
+        // only running the module would tell.
+        if let (Some(recorded), Some(installed)) = (provided.version(), found.version) {
+            if !same_version(&recorded, &installed) {
+                return false;
+            }
+            confirmed = true;
+        }
+    }
+    confirmed
+}
+
+/// A record: `(when it was written, release version, record)`.
+type Found = (SystemTime, String, Record);
+
+/// Every readable record of a release of `distribution` in `dirs`.
+fn records(dirs: &[PathBuf], distribution: &str) -> Vec<Found> {
+    let prefix = format!("{distribution}-");
+    let mut out = Vec::new();
+    for entry in dirs
+        .iter()
+        .filter_map(|dir| fs::read_dir(dir.join(".meta")).ok())
+        .flatten()
+        .flatten()
+    {
+        // Only a shortcut, to not read every record: `dist` is what counts.
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path().join("install.json");
+        let Ok(when) = fs::metadata(&path).and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let Some(record) = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+        else {
+            continue;
+        };
+        // `Foo-Bar-1.0` is not a release of `Foo`.
+        let Some(version) = record.dist.strip_prefix(&prefix).filter(|version| {
+            let number = version.strip_prefix('v').unwrap_or(version);
+            number.starts_with(|c: char| c.is_ascii_digit())
+        }) else {
+            continue;
+        };
+        out.push((when, version.to_string(), record));
+    }
+    out
+}
+
+/// `perl`'s module search path, including the architecture-specific directories
+/// that did not exist when it started.
+fn lib_dirs(perl: &Perl) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = perl.lib.clone();
+    roots.extend(perl.install_base.iter().map(|b| b.join("lib/perl5")));
+    roots.extend(perl.inc().iter().cloned());
+
+    let mut dirs = Vec::new();
+    for root in roots {
+        let arch = perl.archname().map(|arch| root.join(arch));
+        for dir in arch.into_iter().chain([root]) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// Record that `release`, built in `dist_dir`, has just been installed.
+pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path) -> Result<()> {
+    let label = format!("{}-{}", release.distribution, release.version);
+    let provides = built_modules(perl, dist_dir);
+    let name = release.distribution.replace('-', "::");
+    let version = provides
+        .get(&name)
+        .and_then(Provided::version)
+        .unwrap_or_else(|| release.version.clone());
+    let record = Record {
+        dist: label.clone(),
+        provides,
+        target: Some(name.clone()),
+        name: Some(name),
+        version: Some(version.into()),
+        pathname: release
+            .url
+            .split_once("/authors/id/")
+            .map(|(_, path)| path.to_string()),
+    };
+
+    let dir = install_lib(perl)?
+        .join(
+            perl.archname()
+                .context("perl did not report its archname")?,
+        )
+        .join(".meta")
+        .join(label);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join("install.json");
+    fs::write(&path, serde_json::to_vec(&record)?)
+        .with_context(|| format!("writing {}", path.display()))?;
+    let mymeta = dist_dir.join("MYMETA.json");
+    if mymeta.is_file() {
+        fs::copy(&mymeta, dir.join("MYMETA.json"))
+            .with_context(|| format!("copying {}", mymeta.display()))?;
+    }
+    Ok(())
+}
+
+/// The library directory the install step writes to.
+fn install_lib(perl: &Perl) -> Result<PathBuf> {
+    if let Some(base) = &perl.install_base {
+        return Ok(base.join("lib/perl5"));
+    }
+    let output = perl
+        .perl_command()
+        .args(["-MConfig", "-e", "print $Config{sitelibexp}"])
+        .output()
+        .context("asking perl for its site library")?;
+    let dir = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() || dir.is_empty() {
+        bail!("perl did not report its site library");
+    }
+    Ok(PathBuf::from(dir))
+}
+
+/// The modules in `dist_dir`'s `blib`, which is what gets installed.
+fn built_modules(perl: &Perl, dist_dir: &Path) -> BTreeMap<String, Provided> {
+    let mut provides = BTreeMap::new();
+    for root in ["blib/lib", "blib/arch"].map(|dir| dist_dir.join(dir)) {
+        let blib = perl.clone().with_lib([&root]);
+        let mut files = Vec::new();
+        find_modules(&root, &mut files);
+        for file in files {
+            let Ok(relative) = file.strip_prefix(&root) else {
+                continue;
+            };
+            let parts: Vec<_> = relative
+                .with_extension("")
+                .iter()
+                .map(|part| part.to_string_lossy().into_owned())
+                .collect();
+            let module = parts.join("::");
+            // `None` when the path does not make a module name.
+            let Some(found) = blib.module(&module) else {
+                continue;
+            };
+            let provided = Provided {
+                file: format!("lib/{}.pm", parts.join("/")),
+                version: found.version.map(Into::into),
+            };
+            provides.insert(module, provided);
+        }
+    }
+    provides
+}
+
+/// Collect the `.pm` files under `dir`.
+fn find_modules(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        // Not following links, which could go in circles.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            find_modules(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "pm") {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// An install base, deleted when dropped.
+    struct Base(PathBuf);
+
+    impl Drop for Base {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Base {
+        fn new(tag: &str) -> Self {
+            let name = format!("upt-installed-{tag}-{}", std::process::id());
+            let base = Base(std::env::temp_dir().join(name));
+            let _ = fs::remove_dir_all(&base.0);
+            fs::create_dir_all(base.0.join("lib/perl5/Acme/UPT")).unwrap();
+            base
+        }
+
+        /// No interpreter to run, so only this base is searched.
+        fn perl(&self) -> Perl {
+            Perl::with_perl("/nonexistent/perl").with_lib([self.0.join("lib/perl5")])
+        }
+
+        fn module(&self, version: &str) {
+            let text = format!("package Acme::UPT::Mod;\n{version}\n1;\n");
+            fs::write(self.0.join("lib/perl5/Acme/UPT/Mod.pm"), text).unwrap();
+        }
+
+        /// Write a record like cpanm's, `age` seconds old.
+        fn record(&self, dist: &str, module_version: &str, age: u64) {
+            let dir = self.0.join("lib/perl5/.meta").join(dist);
+            fs::create_dir_all(&dir).unwrap();
+            let json = format!(
+                r#"{{"dist":"{dist}","name":"Acme::UPT::Mod","version":{module_version},
+                    "provides":{{
+                      "Acme::UPT::Mod":{{"file":"lib/Acme/UPT/Mod.pm","version":{module_version}}},
+                      "Acme::UPT::Inner":{{"file":"lib/Acme/UPT/Mod.pm","version":"9"}}
+                    }}}}"#
+            );
+            let path = dir.join("install.json");
+            fs::write(&path, json).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(age);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(when).unwrap();
+        }
+
+        fn has(&self, version: &str) -> bool {
+            self.has_dist("Acme-UPT-Mod", "Acme::UPT::Mod", version)
+        }
+
+        fn has_dist(&self, distribution: &str, spec: &str, version: &str) -> bool {
+            let release = Resolved {
+                distribution: distribution.to_string(),
+                version: version.to_string(),
+                url: String::new(),
+                checksum: None,
+                archive_name: String::new(),
+            };
+            is_current(&self.perl(), spec, &release)
+        }
+    }
+
+    #[test]
+    fn the_release_version_counts_and_not_the_modules() {
+        let base = Base::new("release");
+        base.module("our $VERSION = '0.5';");
+        assert!(!base.has("2.10"), "nothing says so");
+        base.record("Acme-UPT-Mod-2.10", r#""0.5""#, 0);
+        assert!(base.has("2.10"));
+        assert!(base.has("2.100"), "the same number to perl");
+        assert!(!base.has("2.11"), "outdated");
+        assert!(!base.has("0.5"), "the module's version");
+    }
+
+    #[test]
+    fn v_strings_compare_like_perl_does() {
+        let base = Base::new("vstring");
+        base.module("our $VERSION = 'v1.2.0';");
+        base.record("Acme-UPT-Mod-v1.10.0", r#""1.2.0""#, 0);
+        assert!(base.has("v1.10.0"));
+        assert!(base.has("1.10.0"));
+        assert!(!base.has("v1.9.0"));
+        assert!(!base.has("v1.11.0"));
+    }
+
+    #[test]
+    fn a_stale_record_is_not_believed() {
+        let base = Base::new("stale");
+        base.record("Acme-UPT-Mod-2.0", r#""2.0""#, 60);
+        assert!(!base.has("2.0"), "the module is gone");
+        base.module("our $VERSION = '1.0';");
+        assert!(!base.has("2.0"), "another version replaced it");
+        base.module("our $VERSION = '2.0';");
+        assert!(base.has("2.0"));
+        base.record("Acme-UPT-Mod-1.0", r#""2.0""#, 120);
+        assert!(base.has("2.0"), "an older record does not matter");
+        base.record("Acme-UPT-Mod-Extra-1.0", r#""2.0""#, 0);
+        assert!(base.has("2.0"), "nor another distribution's");
+        base.record("Acme-UPT-Mod-1.0", r#""2.0""#, 0);
+        assert!(!base.has("2.0"), "a newer record of another release does");
+    }
+
+    #[test]
+    fn the_main_module_serves_when_there_is_no_record() {
+        let base = Base::new("module");
+        base.record("Acme-UPT-Mod-1.0", r#""1.0""#, 0);
+        base.module("our $VERSION = '2.0';");
+        assert!(base.has("2.0"), "the old record does not matter");
+        assert!(!base.has("2.1"), "outdated");
+        base.record("Acme-UPT-Mod-1.0", r#""2.0""#, 0);
+        assert!(!base.has("2.0"), "another release fits as well");
+    }
+
+    #[test]
+    fn the_module_asked_for_serves_when_the_name_differs() {
+        let base = Base::new("spec");
+        base.module("our $VERSION = '2.0';");
+        assert!(base.has_dist("libacme-perl", "Acme::UPT::Mod", "2.0"));
+        assert!(!base.has_dist("libacme-perl", "Acme::UPT::Mod", "2.1"));
+        assert!(!base.has_dist("libacme-perl", "libacme-perl", "2.0"));
+        // Not in the release that is installed, whatever that is.
+        assert!(!base.has_dist("Acme-UPT-Mod", "Acme::UPT::New", "2.0"));
+        // The module that the distribution is named after comes first.
+        let other = "package Acme::UPT::Other;\nour $VERSION = '3.0';\n1;\n";
+        fs::write(base.0.join("lib/perl5/Acme/UPT/Other.pm"), other).unwrap();
+        assert!(!base.has_dist("Acme-UPT-Mod", "Acme::UPT::Other", "3.0"));
+        assert!(base.has_dist("Acme-UPT-Mod", "Acme::UPT::Other", "2.0"));
+    }
+
+    #[test]
+    fn unknown_versions_are_not_evidence() {
+        let base = Base::new("unknown");
+        base.module("");
+        base.record("Acme-UPT-Mod-2.0", r#""0.5""#, 0);
+        assert!(!base.has("2.0"), "the module has no version");
+        base.module("our $VERSION = '0.5';");
+        base.record("Acme-UPT-Mod-2.0", "null", 0);
+        assert!(!base.has("2.0"), "the record has no version");
+        let path = base.0.join("lib/perl5/.meta/Acme-UPT-Mod-2.0/install.json");
+        fs::write(path, "not json").unwrap();
+        assert!(!base.has("2.0"), "the record is unreadable");
+    }
+}

@@ -123,6 +123,7 @@ const OPTIONS: &[&str] = &[
     "prefer",
     "source",
     "no-test",
+    "reinstall",
     "tarball-dir",
     "patchlevel",
 ];

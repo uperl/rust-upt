@@ -121,6 +121,17 @@ conflicts with `--try-recommended`, and `--suggested` with `--try-suggested`.)
 XS, passing `PUREPERL_ONLY=1` to `Makefile.PL` or `--pureperl-only` to `Build.PL`
 at the configure step.
 
+A `SPEC` whose latest release is already installed is reported as skipped, and
+nothing is built. `--reinstall` installs it anyway; prerequisites that are
+already satisfied are still left alone. What is installed is known from the
+record `upt` leaves of each install, `.meta/<dist>-<version>/install.json` in
+the architecture-specific library directory, which is also where `cpanm` puts
+its own. Without one, it is enough that the main module (or, if none has the
+distribution's name, the module given as `SPEC`) has the same version as the
+release; that is read from its source, without running it. When neither shows
+that the release is installed, or the installed modules do not match the record,
+it is installed.
+
 Resolution follows `cpan.source`. With `metacpan` (the default) each SPEC goes
 through the MetaCPAN `download_url` API. With `mirror`, the mirror's own index
 (`<mirror-base-url>/modules/02packages.details.txt.gz`) is fetched once and

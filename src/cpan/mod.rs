@@ -18,6 +18,8 @@
 //!   and `--try-suggested` attempt the same prerequisites but log and skip any
 //!   that fail to install. `--pure-perl` builds every distribution without
 //!   compiling XS (`PUREPERL_ONLY=1` / `--pureperl-only` at the configure step).
+//!   A SPEC whose latest release is already installed is skipped, unless
+//!   `--reinstall` is given; see [`installed`] for how that is determined.
 //!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
@@ -90,6 +92,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::CpanSource;
 
+mod installed;
 mod pause;
 
 /// `User-Agent` sent with every MetaCPAN request and tarball download.
@@ -264,6 +267,11 @@ struct InstallArgs {
     /// at the configure step.
     #[arg(long = "pure-perl", visible_alias = "pureperl")]
     pure_perl: bool,
+
+    /// Install each SPEC even when its latest release is already installed.
+    /// Prerequisites that are already satisfied are still left alone.
+    #[arg(long)]
+    reinstall: bool,
 }
 
 /// Arguments for `upt cpan upload`.
@@ -350,6 +358,7 @@ fn install(cx: &crate::Cx, args: InstallArgs) -> Result<i32> {
             try_recommend: args.try_recommend,
             try_suggest: args.try_suggest,
             pure_perl: args.pure_perl,
+            reinstall: args.reinstall,
             source: resolved.source,
             mirror_base_url: resolved.mirror_base_url,
             packages,
@@ -785,6 +794,8 @@ struct Installer {
     /// Build every distribution without compiling XS, via
     /// `Distribution::with_pure_perl` (`--pure-perl`).
     pure_perl: bool,
+    /// Install top-level SPECs even when they are current (`--reinstall`).
+    reinstall: bool,
     source: CpanSource,
     mirror_base_url: String,
     /// The mirror's `02packages.details.txt` index, loaded once when
@@ -809,7 +820,8 @@ struct Resolved {
 }
 
 impl Installer {
-    /// Install one top-level SPEC (a module *or* distribution name).
+    /// Install one top-level SPEC (a module *or* distribution name), unless its
+    /// latest release is already installed. `--reinstall` skips that check.
     fn install_spec<'a>(
         &'a self,
         client: &'a Client,
@@ -817,6 +829,17 @@ impl Installer {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         Box::pin(async move {
             let resolved = self.resolve_spec(client, &spec).await?;
+            // What this run has itself installed was reported already.
+            if !self.reinstall
+                && !self.is_started(&resolved.distribution)
+                && installed::is_current(&self.perl, &spec, &resolved)
+            {
+                println!(
+                    "{}-{}  install  skipped (already installed)",
+                    resolved.distribution, resolved.version
+                );
+                return Ok(());
+            }
             self.install_resolved(client, resolved).await
         })
     }
@@ -936,6 +959,12 @@ impl Installer {
         }
         self.run_step(&dist, &label, "install")?;
 
+        // The release is installed either way; without the record, the next run
+        // just installs it again.
+        if let Err(err) = installed::record(&self.perl, &resolved, &target) {
+            eprintln!("warning: could not record that {label} is installed: {err:#}");
+        }
+
         Ok(())
     }
 
@@ -977,6 +1006,11 @@ impl Installer {
             .lock()
             .unwrap()
             .insert(distribution.to_string())
+    }
+
+    /// Whether [`mark_started`](Self::mark_started) has recorded `distribution`.
+    fn is_started(&self, distribution: &str) -> bool {
+        self.started.lock().unwrap().contains(distribution)
     }
 
     /// The prerequisites from a resolved dependency tree that `upt cpan` must
@@ -1710,6 +1744,14 @@ mod tests {
         assert!(install_args(&["install", "--pure-perl", "JSON::PP"]).pure_perl);
         // `--pureperl` is accepted as an alias.
         assert!(install_args(&["install", "--pureperl", "JSON::PP"]).pure_perl);
+    }
+
+    #[test]
+    fn only_install_accepts_the_reinstall_flag() {
+        assert!(!install_args(&["install", "JSON::PP"]).reinstall);
+        assert!(install_args(&["install", "--reinstall", "JSON::PP"]).reinstall);
+        let upload = ["upt cpan", "upload", "--reinstall", "x.tar.gz"];
+        assert!(Cli::try_parse_from(upload).is_err());
     }
 
     #[test]

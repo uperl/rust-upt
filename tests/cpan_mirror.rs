@@ -652,3 +652,142 @@ fn mirror_mode_works_against_an_ftp_url() {
         "per-step summary line on stdout\n{stdout}"
     );
 }
+
+/// Publish `Acme-UPT-Again-<version>` on the disk mirror `dir`, as its only
+/// release. Its module stays at 0.5, and it needs `Acme::UPT::Runtime`.
+fn publish_again(dir: &Path, src: &Path, version: &str) {
+    let name = format!("Acme-UPT-Again-{version}");
+    let root = src.join(&name);
+    std::fs::create_dir_all(root.join("lib/Acme/UPT")).unwrap();
+    std::fs::write(
+        root.join("Makefile.PL"),
+        format!(
+            "use ExtUtils::MakeMaker;\nWriteMakefile(NAME => 'Acme::UPT::Again', \
+             VERSION => '{version}', PREREQ_PM => {{ 'Acme::UPT::Runtime' => 0 }});\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("META.json"),
+        format!(
+            r#"{{"name":"Acme-UPT-Again","version":"{version}","dynamic_config":0,
+                "release_status":"stable","meta-spec":{{"version":2}},
+                "prereqs":{{"runtime":{{"requires":{{"Acme::UPT::Runtime":"0"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib/Acme/UPT/Again.pm"),
+        "package Acme::UPT::Again;\nour $VERSION = '0.5';\n1;\n",
+    )
+    .unwrap();
+    let rel = format!("A/AC/ACME/{name}.tar.gz");
+    let archive = dir.join("authors/id").join(&rel);
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(src)
+        .arg(&name)
+        .status()
+        .expect("run tar");
+    assert!(status.success());
+
+    let mut index = PackageDetails::new();
+    let runtime = "A/AC/ACME/Acme-UPT-Runtime-1.00.tar.gz".to_string();
+    for (module, version, path) in [
+        ("Acme::UPT::Again", "0.5", rel),
+        ("Acme::UPT::Runtime", "1.00", runtime),
+    ] {
+        index
+            .add_entry(Entry::new(
+                module.to_string(),
+                Some(version.to_string()),
+                path,
+            ))
+            .unwrap();
+    }
+    std::fs::write(
+        dir.join("modules/02packages.details.txt.gz"),
+        index.to_gz_bytes().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_current_release_is_skipped_unless_reinstalling() {
+    for tool in ["perl", "make", "tar"] {
+        if !tool_available(tool) {
+            eprintln!("skipping cpan reinstall integration test: `{tool}` not on PATH");
+            return;
+        }
+    }
+
+    let tmp = TempDir::new("reinstall");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mirror_dir = tmp.path().join("mirror");
+    write_disk_mirror(&mirror_dir, &src, &mock_dists());
+    let base = format!("file://{}", mirror_dir.display());
+
+    // Every run uses the same install base.
+    let run = |args: &[&str]| {
+        let (template, install, _) = build_cmd(tmp.path(), "again", &base, true, "mirror");
+        let mut cmd = Command::new(template.get_program());
+        // All but the module that `build_cmd` asks for.
+        let count = template.get_args().count();
+        cmd.args(template.get_args().take(count - 1)).args(args);
+        for (key, value) in template.get_envs() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        let out = cmd.output().expect("run upt cpan install");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}\n{stdout}\n{stderr}");
+        assert!(!stderr.contains("could not record"), "{stderr}");
+        (stdout, install)
+    };
+    let installed = |out: &str, release: &str| out.contains(&format!("{release}  install  ok"));
+
+    publish_again(&mirror_dir, &src, "1.9");
+    let (out, install) = run(&["Acme::UPT::Again"]);
+    assert!(installed(&out, "Acme-UPT-Again-1.9"), "absent\n{out}");
+    assert!(installed(&out, "Acme-UPT-Runtime-1.00"), "{out}");
+
+    // By module or by distribution name.
+    for spec in ["Acme::UPT::Again", "Acme-UPT-Again"] {
+        let (out, _) = run(&[spec]);
+        assert!(
+            out.contains("Acme-UPT-Again-1.9  install  skipped (already installed)"),
+            "current\n{out}"
+        );
+        assert!(!out.contains("fetch"), "nothing is downloaded\n{out}");
+    }
+
+    let (out, _) = run(&["--reinstall", "Acme::UPT::Again"]);
+    assert!(installed(&out, "Acme-UPT-Again-1.9"), "forced\n{out}");
+    assert!(
+        !out.contains("Acme-UPT-Runtime"),
+        "prerequisites are not reinstalled\n{out}"
+    );
+
+    // A new release, in which the module still has the same version.
+    publish_again(&mirror_dir, &src, "1.91");
+    let (out, _) = run(&["Acme::UPT::Again"]);
+    assert!(installed(&out, "Acme-UPT-Again-1.91"), "outdated\n{out}");
+    let (out, _) = run(&["Acme::UPT::Again"]);
+    assert!(
+        out.contains("Acme-UPT-Again-1.91  install  skipped"),
+        "{out}"
+    );
+
+    // Without a version in the module, the record cannot be confirmed.
+    let module = install.join("lib/perl5/Acme/UPT/Again.pm");
+    std::fs::remove_file(&module).unwrap();
+    std::fs::write(&module, "package Acme::UPT::Again;\n1;\n").unwrap();
+    let (out, _) = run(&["Acme::UPT::Again"]);
+    assert!(installed(&out, "Acme-UPT-Again-1.91"), "unknown\n{out}");
+}

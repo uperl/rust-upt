@@ -846,6 +846,18 @@ pub(crate) fn version_satisfies(required: &str, installed: &str) -> bool {
     })
 }
 
+/// The first part of the version range `required` that [`version_satisfies`] would
+/// ignore, since it is not valid.
+pub(crate) fn invalid_version_clause(required: &str) -> Option<&str> {
+    required.split(',').map(str::trim).find(|clause| {
+        let version = ["<=", ">=", "==", "!=", "<", ">"]
+            .iter()
+            .find_map(|op| clause.strip_prefix(op))
+            .unwrap_or(clause);
+        parse_perl_version(version).is_none()
+    })
+}
+
 /// Whether two version strings mean the same version to Perl, as `1.10` and
 /// `1.100` do. Strings that are not versions only match themselves.
 pub(crate) fn same_version(a: &str, b: &str) -> bool {
@@ -1232,5 +1244,23 @@ mod tests {
         assert!(!version_satisfies("1.0", ""));
         assert!(!version_satisfies("1.0", "undef"));
         assert!(!version_satisfies(">= 1.2", "?"));
+    }
+
+    #[test]
+    fn invalid_version_clauses_are_found() {
+        for ok in [
+            "0",
+            "1.10",
+            "v1.2.3",
+            "1.2.3",
+            "1.00_01",
+            ">= 1.0, < 2, != 1.5",
+            "==3",
+        ] {
+            assert_eq!(super::invalid_version_clause(ok), None, "{ok}");
+        }
+        assert_eq!(super::invalid_version_clause("latest"), Some("latest"));
+        assert_eq!(super::invalid_version_clause(">= 1, ~> 2"), Some("~> 2"));
+        assert_eq!(super::invalid_version_clause("1,"), Some(""));
     }
 }

@@ -42,6 +42,7 @@
 //! For these three, a SPEC can also be the path of a directory with an unpacked
 //! distribution: see [`Target`]. That is built in place, whether or not its version
 //! is installed already, and its prerequisites come from CPAN as always.
+//! `installdeps` also takes those in a [`cpanfile`] there, or one by itself.
 //!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
@@ -117,6 +118,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::CpanSource;
 
+mod cpanfile;
 mod installed;
 mod pause;
 mod step;
@@ -246,6 +248,9 @@ enum Command {
     /// Install the prerequisites of each SPEC, but do not build, test or install the
     /// SPEC itself. This is done even if it is already installed. It is configured
     /// only if that could change what its prerequisites are.
+    ///
+    /// A SPEC can also be a local `cpanfile` (e.g. `./cpanfile`), or a directory with
+    /// one. That is Perl code, which is run.
     Installdeps(BuildArgs),
 
     /// Build and test each SPEC like `install` does, but do not install it. Its
@@ -376,7 +381,7 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
     let targets: Vec<Target> = args
         .packages
         .iter()
-        .map(|spec| Target::new(spec))
+        .map(|spec| Target::new(spec, goal))
         .collect::<Result<_>>()?;
 
     let (_name, perl_config) = crate::perl::resolve_perl(cx, args.perl.as_deref())?;
@@ -443,6 +448,7 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             match target {
                 Target::Name(spec) => installer.build_spec(&client, spec).await?,
                 Target::Directory(dir) => installer.build_directory(&client, &dir).await?,
+                Target::Cpanfile(file) => installer.install_cpanfile(&client, &file, None).await?,
             }
         }
         println!("logs: {}", installer.log_path.display());
@@ -926,24 +932,41 @@ enum Target {
     Name(String),
     /// A local directory, as an absolute path.
     Directory(PathBuf),
+    /// A local `cpanfile`, as an absolute path.
+    Cpanfile(PathBuf),
 }
 
 impl Target {
     /// Tell which it is from how it is written, and not from what there is: only a
     /// path has a directory separator, or is `.` or `..`. No name does, and a
     /// directory never gets in the way of a name.
-    fn new(spec: &str) -> Result<Self> {
+    fn new(spec: &str, goal: Goal) -> Result<Self> {
         if !matches!(spec, "." | "..") && !spec.contains(std::path::is_separator) {
             return Ok(Target::Name(spec.to_string()));
         }
-        match fs::metadata(spec) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => bail!("{spec} is not a directory"),
-            Err(err) => return Err(err).with_context(|| format!("local directory {spec}")),
+        let is_cpanfile = cpanfile::is_cpanfile(Path::new(spec));
+        let what = || match is_cpanfile {
+            true => format!("local cpanfile {spec}"),
+            false => format!("local directory {spec}"),
+        };
+        let is_dir = fs::metadata(spec).with_context(what)?.is_dir();
+        let path = std::path::absolute(spec).with_context(what)?;
+        if is_dir {
+            Ok(Target::Directory(path))
+        } else if !is_cpanfile {
+            bail!("{spec} is not a directory")
+        } else if goal != Goal::InstallDeps {
+            bail!("{spec} is a cpanfile, not a directory: that is only for `installdeps`")
+        } else {
+            Ok(Target::Cpanfile(path))
         }
-        let dir = std::path::absolute(spec).with_context(|| format!("local directory {spec}"))?;
-        Ok(Target::Directory(dir))
     }
+}
+
+/// What is special about a distribution in a local directory.
+struct Local {
+    /// The prerequisites in its `cpanfile`, if those are wanted and it has one.
+    cpanfile: Option<Dependencies>,
 }
 
 /// What a SPEC turned out to be the name of. `Moo` could be either.
@@ -977,8 +1000,11 @@ impl Installer {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         Box::pin(async move {
             let (resolved, kind) = self.resolve_spec(client, &spec).await.map_err(|err| {
-                if Path::new(&spec).is_dir() {
+                let path = Path::new(&spec);
+                if path.is_dir() {
                     err.context(format!("for the directory, use `./{spec}`"))
+                } else if path.is_file() && cpanfile::is_cpanfile(path) {
+                    err.context(format!("for the file, use `./{spec}`"))
                 } else {
                     err
                 }
@@ -1015,26 +1041,193 @@ impl Installer {
         if !self.mark_started(&key, self.goal) {
             return Ok(());
         }
+        let cpanfile = dir.join("cpanfile");
+        let has_cpanfile = self.goal == Goal::InstallDeps && cpanfile.is_file();
+        if has_cpanfile {
+            let has = |names: [&'static str; 2]| names.into_iter().find(|n| dir.join(n).is_file());
+            let script = has(["Build.PL", "Makefile.PL"]);
+            let meta = has(["META.json", "META.yml"]);
+            if script.is_none() || meta.is_none() {
+                if let Some(script) = script {
+                    eprintln!(
+                        "warning: only the prerequisites in {} are installed: {script} is not run, \
+                         because there is no META.json or META.yml",
+                        cpanfile.display()
+                    );
+                }
+                let meta = meta
+                    .map(|name| dir.join(name))
+                    .map(|path| {
+                        cpan_distribution_meta::from_path(&path)
+                            .with_context(|| format!("reading {}", path.display()))
+                    })
+                    .transpose()?;
+                return self
+                    .install_cpanfile(client, &cpanfile, meta.as_ref())
+                    .await;
+            }
+        }
         let dist = self.open_distribution(dir)?;
-        let meta = &dist.distribution_meta;
-        let release = Resolved {
-            distribution: file_name_part(&meta.name.replace("::", "-")),
-            version: file_name_part(&meta.version),
-            url: String::new(),
-            checksum: None,
-            archive_name: String::new(),
-        };
+        let release = local_release(&dist.distribution_meta);
         let label = format!("{}-{}", release.distribution, release.version);
         println!("{label}  local  {}", dir.display());
         // Only for the logs and such: nothing by that name is made for a build.
         let name = free_name(&self.run_dir, &label);
+        let mut local = Local { cpanfile: None };
+        if has_cpanfile {
+            local.cpanfile = Some(self.load_cpanfile(&label, &name, &cpanfile)?);
+            // What is missing is reported along with the rest.
+            self.report(&label, "cpanfile", true, 0, &[]);
+        }
         // Nor is it to be replaced with the one from CPAN while it is built.
         *self.target.lock().unwrap() = Some(release.distribution.clone());
         let result = self
-            .run_steps(client, &release, &name, dist, self.goal, true)
+            .run_steps(client, &release, &name, dist, self.goal, Some(local))
             .await;
         *self.target.lock().unwrap() = None;
         result
+    }
+
+    /// Install the prerequisites in a local `cpanfile`, and in the metadata next to it,
+    /// if that is given, of something that cannot be configured.
+    async fn install_cpanfile(
+        &self,
+        client: &Client,
+        path: &Path,
+        meta: Option<&cpan_distribution_meta::Meta>,
+    ) -> Result<()> {
+        let real =
+            fs::canonicalize(path).with_context(|| format!("cpanfile {}", path.display()))?;
+        if !self.mark_started(&real.display().to_string(), self.goal) {
+            return Ok(());
+        }
+        let release = meta.map(local_release);
+        let label = match &release {
+            Some(release) => format!("{}-{}", release.distribution, release.version),
+            // The project is most likely called what its directory is.
+            None => {
+                let dir = path.parent().and_then(|dir| fs::canonicalize(dir).ok());
+                let name = dir.as_deref().and_then(Path::file_name);
+                file_name_part(&name.unwrap_or_default().to_string_lossy())
+            }
+        };
+        println!("{label}  local  {}", path.display());
+        let name = free_name(&self.run_dir, &label);
+        let mut tree = self.load_cpanfile(&label, &name, path)?;
+        if let Some(meta) = meta {
+            cpanfile::merge(&mut tree, &Dependencies::from_meta(meta));
+        }
+        let missing = self.missing(
+            &self.perl,
+            self.resolved_requires(&tree, self.no_test).into_iter(),
+        );
+        self.report(&label, "cpanfile", true, 0, &missing);
+        *self.target.lock().unwrap() = release.map(|release| release.distribution);
+        let result = self
+            .install_tree(client, &label, "cpanfile", &tree, missing, self.no_test)
+            .await;
+        *self.target.lock().unwrap() = None;
+        result?;
+        self.check_installed(&label, &tree)
+    }
+
+    /// Run the `cpanfile` at `path`, for the distribution or project `label`, whose
+    /// files in the run directory are called `name`.
+    fn load_cpanfile(&self, label: &str, name: &str, path: &Path) -> Result<Dependencies> {
+        let evaluated = cpanfile::evaluate(&self.perl, path)?;
+        let ok = evaluated.result.is_ok();
+        let code = exit_code_parts(ok, evaluated.exit);
+        let prereqs = evaluated.result.as_ref().ok();
+        let prereqs = prereqs.map(|found| crate::dist::resolved_prereqs_json(&found.prereqs));
+        self.write_step_json(
+            name,
+            "cpanfile",
+            envelope(prereqs, &evaluated.output, code, ok),
+        )?;
+        let found = match evaluated.result {
+            Ok(found) => found,
+            Err(err) => {
+                self.report(label, "cpanfile", false, code, &[]);
+                return Err(err.context(format!("{} failed", path.display())));
+            }
+        };
+        eprint!("{}", evaluated.output);
+        for warning in &found.warnings {
+            eprintln!("warning: {}: {warning}", path.display());
+        }
+        // The one that cannot be installed.
+        for dep in self.resolved_requires(&found.prereqs, self.no_test) {
+            if dep.module == "perl"
+                && !crate::dist::version_satisfies(&dep.version, &found.perl_version)
+            {
+                bail!(
+                    "{} needs perl {}, but this is {}",
+                    path.display(),
+                    dep.version,
+                    found.perl_version
+                );
+            }
+        }
+        Ok(found.prereqs)
+    }
+
+    /// Fail if a prerequisite in `tree` is still missing after all were installed. The
+    /// latest release may not have the version that it takes.
+    fn check_installed(&self, label: &str, tree: &Dependencies) -> Result<()> {
+        let missing = self.missing(
+            &self.perl,
+            self.resolved_requires(tree, self.no_test).into_iter(),
+        );
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let missing: Vec<String> = missing
+            .iter()
+            .map(|dep| {
+                let wanted = format_missing(std::slice::from_ref(dep));
+                match self.perl.module(&dep.module) {
+                    None => format!("{wanted} is not installed"),
+                    Some(found) => format!(
+                        "{wanted} is installed as {}",
+                        found.version.as_deref().unwrap_or("an unknown version")
+                    ),
+                }
+            })
+            .collect();
+        bail!(
+            "the prerequisites of {label} are not satisfied by the latest releases: {}",
+            missing.join(", ")
+        )
+    }
+
+    /// Install what is `missing` of the prerequisites in `tree`, which were found in
+    /// the `step`, and then try the optional ones.
+    async fn install_tree(
+        &self,
+        client: &Client,
+        label: &str,
+        step: &str,
+        tree: &Dependencies,
+        missing: Vec<Dependency>,
+        no_test: bool,
+    ) -> Result<()> {
+        for dep in missing {
+            self.install_dep(client, dep).await?;
+        }
+
+        // `--try-recommended` / `--try-suggested`: attempt these, but a build
+        // failure for one is logged and stepped over, not fatal.
+        let optional = self.missing(
+            &self.perl,
+            self.resolved_optional(tree, no_test).into_iter(),
+        );
+        for dep in optional {
+            let module = dep.module.clone();
+            if let Err(err) = self.install_dep(client, dep).await {
+                eprintln!("{label}  {step}  skipped optional {module}: {err:#}");
+            }
+        }
+        Ok(())
     }
 
     /// Why `spec`, which resolved to `release`, need not be installed, if so.
@@ -1158,7 +1351,7 @@ impl Installer {
         println!("{label}  fetch  ok");
 
         let dist = self.open_distribution(&target)?;
-        self.run_steps(client, &resolved, &name, dist, goal, false)
+        self.run_steps(client, &resolved, &name, dist, goal, None)
             .await
     }
 
@@ -1172,7 +1365,7 @@ impl Installer {
         name: &str,
         mut dist: Distribution,
         goal: Goal,
-        local: bool,
+        local: Option<Local>,
     ) -> Result<()> {
         let label = format!("{}-{}", release.distribution, release.version);
         // `--no-test` is not about what is there to be tested.
@@ -1182,7 +1375,7 @@ impl Installer {
             name,
             &self.run_dir,
             &self.log_path,
-            (!local).then_some(dist.root.as_path()),
+            local.is_none().then_some(dist.root.as_path()),
             self.verbose,
         )?;
 
@@ -1198,7 +1391,9 @@ impl Installer {
                 true,
             ),
         )?;
-        let missing = self.missing(&dist.perl, pre.iter());
+        let cpanfile = local.as_ref().and_then(|local| local.cpanfile.as_ref());
+        let more = cpanfile.map_or(&[][..], |tree| &tree.configure.requires);
+        let missing = self.missing(&dist.perl, pre.iter().chain(more));
         self.report(&label, "pre-configure", true, 0, &missing);
         for dep in missing {
             self.install_dep(client, dep).await?;
@@ -1209,8 +1404,8 @@ impl Installer {
         // so it is not done if the metadata has them and says they do not change. In a
         // local directory, that can be older than the rest.
         let is_static =
-            goal == Goal::InstallDeps && !local && !dist.distribution_meta.dynamic_config;
-        let tree = if is_static {
+            goal == Goal::InstallDeps && local.is_none() && !dist.distribution_meta.dynamic_config;
+        let mut tree = if is_static {
             Dependencies::from_meta(&dist.distribution_meta)
         } else {
             let outcome = logs.run(&dist, "configure")?;
@@ -1219,6 +1414,9 @@ impl Installer {
             self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
             tree
         };
+        if let Some(cpanfile) = cpanfile {
+            cpanfile::merge(&mut tree, cpanfile);
+        }
         let missing = self.missing(
             &dist.perl,
             self.resolved_requires(&tree, no_test).into_iter(),
@@ -1229,21 +1427,10 @@ impl Installer {
         } else {
             self.report(&label, "configure", true, 0, &missing);
         }
-        for dep in missing {
-            self.install_dep(client, dep).await?;
-        }
-
-        // `--try-recommended` / `--try-suggested`: attempt these, but a build
-        // failure for one is logged and stepped over, not fatal.
-        let optional = self.missing(
-            &dist.perl,
-            self.resolved_optional(&tree, no_test).into_iter(),
-        );
-        for dep in optional {
-            let module = dep.module.clone();
-            if let Err(err) = self.install_dep(client, dep).await {
-                eprintln!("{label}  configure  skipped optional {module}: {err:#}");
-            }
+        self.install_tree(client, &label, "configure", &tree, missing, no_test)
+            .await?;
+        if cpanfile.is_some() {
+            self.check_installed(&label, &tree)?;
         }
 
         // --- build / test / install.
@@ -1265,7 +1452,7 @@ impl Installer {
 
         // The release is installed either way; without the record, the next run
         // just installs it again.
-        if let Err(err) = installed::record(&self.perl, release, &dist.root, local) {
+        if let Err(err) = installed::record(&self.perl, release, &dist.root, local.is_some()) {
             eprintln!("warning: could not record that {label} is installed: {err:#}");
         }
 
@@ -1355,10 +1542,11 @@ impl Installer {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for dep in deps {
-            if dep.module == "perl" || !seen.insert(dep.module.clone()) {
-                continue;
-            }
-            if !satisfied(perl, dep) {
+            // The same module can be there with several versions, for several phases.
+            if dep.module != "perl"
+                && seen.insert((&dep.module, &dep.version))
+                && !satisfied(perl, dep)
+            {
                 out.push(dep.clone());
             }
         }
@@ -1562,7 +1750,14 @@ fn unique_run_dir(base: &Path, stamp: &str) -> Result<PathBuf> {
 /// no release's name, unlike `Foo-1.00_2`.
 fn free_name(run_dir: &Path, label: &str) -> String {
     let taken = |name: &str| {
-        let steps = ["pre-configure", "configure", "build", "test", "install"];
+        let steps = [
+            "cpanfile",
+            "pre-configure",
+            "configure",
+            "build",
+            "test",
+            "install",
+        ];
         ["", ".unpacking", ".install.log"]
             .map(str::to_string)
             .into_iter()
@@ -1577,6 +1772,17 @@ fn free_name(run_dir: &Path, label: &str) -> String {
         name = format!("{label}.attempt-{attempt}");
     }
     name
+}
+
+/// The release that the metadata in a local directory says it is.
+fn local_release(meta: &cpan_distribution_meta::Meta) -> Resolved {
+    Resolved {
+        distribution: file_name_part(&meta.name.replace("::", "-")),
+        version: file_name_part(&meta.version),
+        url: String::new(),
+        checksum: None,
+        archive_name: String::new(),
+    }
 }
 
 /// `name` as it can be part of a file name, whatever a local distribution says it is
@@ -2425,25 +2631,45 @@ mod tests {
     #[test]
     fn a_target_is_a_directory_if_it_is_written_as_one() {
         let cwd = std::env::current_dir().unwrap();
+        let new = |spec: &str| Target::new(spec, Goal::Install);
         let directory = |dir: PathBuf| Target::Directory(dir);
-        assert_eq!(Target::new(".").unwrap(), directory(cwd.clone()));
-        assert_eq!(Target::new("./src").unwrap(), directory(cwd.join("src")));
-        assert_eq!(
-            Target::new("src/cpan").unwrap(),
-            directory(cwd.join("src/cpan"))
-        );
+        assert_eq!(new(".").unwrap(), directory(cwd.clone()));
+        assert_eq!(new("./src").unwrap(), directory(cwd.join("src")));
+        assert_eq!(new("src/cpan").unwrap(), directory(cwd.join("src/cpan")));
         let absolute = cwd.join("src").display().to_string();
-        assert_eq!(Target::new(&absolute).unwrap(), directory(cwd.join("src")));
-        assert!(matches!(Target::new("..").unwrap(), Target::Directory(_)));
+        assert_eq!(new(&absolute).unwrap(), directory(cwd.join("src")));
+        assert!(matches!(new("..").unwrap(), Target::Directory(_)));
 
         // `src` is there, but could be a name, and `B:` could be a drive.
         for name in ["src", "JSON::PP", "B::Keywords", "libwww-perl", "Foo-1.0"] {
-            assert_eq!(Target::new(name).unwrap(), Target::Name(name.to_string()));
+            assert_eq!(new(name).unwrap(), Target::Name(name.to_string()));
         }
         for bad in ["./no-such-dir", "no/such", "/no/such/dir", "./Cargo.toml"] {
-            let err = format!("{:#}", Target::new(bad).unwrap_err());
+            let err = format!("{:#}", new(bad).unwrap_err());
             assert!(err.contains(bad) && err.contains("directory"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_target_can_be_a_cpanfile_for_installdeps() {
+        let dir = std::env::temp_dir().join(format!("upt-target-{}", std::process::id()));
+        fs::create_dir_all(dir.join("dir/cpanfile")).unwrap();
+        let file = dir.join("cpanfile");
+        fs::write(&file, "").unwrap();
+        let spec = file.to_str().unwrap();
+        let target = Target::new(spec, Goal::InstallDeps).unwrap();
+        assert_eq!(target, Target::Cpanfile(file.clone()));
+        for goal in [Goal::Install, Goal::Test] {
+            let err = Target::new(spec, goal).unwrap_err().to_string();
+            assert!(err.contains("only for `installdeps`"), "{err}");
+        }
+        // Whatever it is called, a directory is one.
+        let inner = dir.join("dir/cpanfile");
+        let target = Target::new(inner.to_str().unwrap(), Goal::InstallDeps).unwrap();
+        assert_eq!(target, Target::Directory(inner));
+        let name = Target::new("cpanfile", Goal::InstallDeps).unwrap();
+        assert_eq!(name, Target::Name("cpanfile".to_string()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

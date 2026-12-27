@@ -1907,3 +1907,189 @@ fn local_directories_only_need_the_mirror_for_what_is_missing() {
         assert_eq!(ran.installed("Here"), command == "install");
     }
 }
+
+/// Make a project, in the directory `name`, that has only a `cpanfile`.
+fn cpanfile_project(mirror: &TestMirror, name: &str, cpanfile: &str) -> PathBuf {
+    let dir = mirror.tmp.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cpanfile"), cpanfile).unwrap();
+    dir
+}
+
+const PHASES: &str = "\
+    requires 'perl', '5.008';\n\
+    requires 'Acme::UPT::Runtime', '>= 0.5, < 2';\n\
+    recommends 'Acme::UPT::Configure';\n\
+    on build => sub { suggests 'Acme::UPT::Build' };\n\
+    on test => sub { requires 'Acme::UPT::Test', '1.00' };\n\
+    on develop => sub { requires 'Acme::UPT::NoSuch' };\n\
+    feature extra => sub { requires 'Acme::UPT::NoSuch' };\n";
+
+#[test]
+fn cpanfile_phases_and_relations() {
+    let Some(mirror) = TestMirror::new("cpanfile", &mock_dists()) else {
+        return;
+    };
+    let dir = cpanfile_project(&mirror, "my project", PHASES);
+    let file = dir.join("cpanfile");
+    let all = ["Runtime", "Test", "Configure", "Build"];
+    for (n, (args, expected)) in [
+        (&["."][..], &["Runtime", "Test"][..]),
+        (&["./cpanfile"], &["Runtime", "Test"]),
+        (&[file.to_str().unwrap()], &["Runtime", "Test"]),
+        (&["-n", "."], &["Runtime"]),
+        (&["--recommended", "."], &["Runtime", "Test", "Configure"]),
+        (&["--suggested", "."], &["Runtime", "Test", "Build"]),
+        (&["-n", "--try-recommended", "."], &["Runtime", "Configure"]),
+        (&["./cpanfile", "Acme::UPT::Top"], &all),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let args = [&["installdeps"], args].concat();
+        let ran = mirror.run_in(&dir, &format!("cpanfile-{n}"), &args, &[]);
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.show());
+        for leaf in all {
+            let wanted = expected.contains(&leaf);
+            assert_eq!(
+                ran.installed(leaf),
+                wanted,
+                "{args:?} {leaf}: {}",
+                ran.show()
+            );
+        }
+        assert!(
+            ran.stdout.contains("my-project  cpanfile  ok"),
+            "{}",
+            ran.show()
+        );
+        assert!(
+            ran.stderr.contains("not installed: extra"),
+            "{}",
+            ran.show()
+        );
+        let json = std::fs::read(ran.run_dir.join("my-project.cpanfile.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(json["success"], true);
+        assert!(json["prereqs"].to_string().contains("Acme::UPT::Runtime"));
+    }
+    // Nothing else is made there.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+fn cpanfile_failures() {
+    let Some(mirror) = TestMirror::new("cpanfile-bad", &mock_dists()) else {
+        return;
+    };
+    for (tag, text, expected) in [
+        ("syntax", "requires 'A' 'B';", "cpanfile failed"),
+        (
+            "missing",
+            "requires 'Acme::UPT::NoSuch';",
+            "Acme::UPT::NoSuch",
+        ),
+        (
+            "new",
+            "requires 'Acme::UPT::Runtime', '2';",
+            "Acme::UPT::Runtime (2) is installed as 1.00",
+        ),
+        (
+            "old",
+            "requires 'Acme::UPT::Runtime';\n\
+             on test => sub { requires 'Acme::UPT::Runtime', '< 1' };",
+            "Acme::UPT::Runtime (< 1) is installed as 1.00",
+        ),
+        ("range", "requires 'A', 'latest';", "\"latest\""),
+        ("perl", "requires 'perl', '7.1';", "needs perl 7.1"),
+    ] {
+        let dir = cpanfile_project(&mirror, tag, text);
+        let ran = mirror.run_in(&dir, tag, &["installdeps", "."], &[]);
+        assert_eq!(ran.code, Some(1), "{tag}: {}", ran.show());
+        assert!(ran.stderr.contains(expected), "{tag}: {}", ran.show());
+        let failed = ran.stdout.contains(&format!("{tag}  cpanfile  FAILED"));
+        assert_eq!(failed, ["syntax", "range"].contains(&tag), "{}", ran.show());
+    }
+
+    let dir = cpanfile_project(&mirror, "other", "requires 'Acme::UPT::Runtime';");
+    for (args, expected) in [
+        (["test", "./cpanfile"], "only for `installdeps`"),
+        (["install", "./cpanfile"], "only for `installdeps`"),
+        (
+            ["installdeps", "./no/cpanfile"],
+            "local cpanfile ./no/cpanfile",
+        ),
+        (
+            ["installdeps", "cpanfile"],
+            "for the file, use `./cpanfile`",
+        ),
+    ] {
+        let ran = mirror.run_in(&dir, "other", &args, &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        assert!(ran.stderr.contains(expected), "{}", ran.show());
+        assert!(!ran.installed("Runtime"));
+    }
+}
+
+/// What is in either is installed.
+#[test]
+fn cpanfile_and_metadata() {
+    let Some(mirror) = TestMirror::new("cpanfile-meta", &mock_dists()) else {
+        return;
+    };
+    let dir = local_dist(mirror.tmp.path(), &here_dist());
+    let cpanfile = "on configure => sub { requires 'Acme::UPT::Configure' };\n\
+                    on build => sub { requires 'Acme::UPT::Build' };\n";
+    std::fs::write(dir.join("cpanfile"), cpanfile).unwrap();
+    // This one has to be there first.
+    let script = std::fs::read_to_string(dir.join("Makefile.PL")).unwrap();
+    std::fs::write(
+        dir.join("Makefile.PL"),
+        format!("use Acme::UPT::Configure;\n{script}"),
+    )
+    .unwrap();
+    let ran = mirror.run_in(&dir, "both", &["installdeps", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(
+        ran.steps("Here"),
+        ["cpanfile", "pre-configure", "configure"]
+    );
+    for leaf in ["Configure", "Build", "Runtime", "Test"] {
+        assert!(ran.installed(leaf), "{leaf}: {}", ran.show());
+    }
+
+    // Only the file, when that is what is asked for.
+    let ran = mirror.run_in(&dir, "file", &["installdeps", "./cpanfile"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.installed("Configure") && ran.installed("Build"));
+    assert!(!ran.installed("Runtime") && !dir.join("blib").exists());
+
+    // The others do not look at it.
+    std::fs::write(dir.join("cpanfile"), "die 'not this'").unwrap();
+    std::fs::write(dir.join("Makefile.PL"), &script).unwrap();
+    let ran = mirror.run_in(&dir, "test", &["test", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    std::fs::write(dir.join("cpanfile"), cpanfile).unwrap();
+
+    // Metadata without anything to configure is used too.
+    std::fs::remove_file(dir.join("Makefile.PL")).unwrap();
+    let meta = r#"{"name":"Acme-UPT-Here","version":"1.00","meta-spec":{"version":2},
+        "prereqs":{"runtime":{"requires":{"Acme::UPT::Runtime":"0"}}}}"#;
+    std::fs::write(dir.join("META.json"), meta).unwrap();
+    let ran = mirror.run_in(&dir, "static", &["installdeps", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Here"), ["cpanfile"]);
+    assert!(ran.installed("Build") && ran.installed("Runtime"));
+
+    // A script without metadata is not run, but that is not kept quiet.
+    std::fs::remove_file(dir.join("META.json")).unwrap();
+    std::fs::write(dir.join("Makefile.PL"), "die 'run'").unwrap();
+    let ran = mirror.run_in(&dir, "script", &["installdeps", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(
+        ran.stderr.contains("Makefile.PL is not run"),
+        "{}",
+        ran.show()
+    );
+    assert!(ran.installed("Build") && !ran.installed("Runtime"));
+}

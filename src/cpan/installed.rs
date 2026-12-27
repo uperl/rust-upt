@@ -81,6 +81,13 @@ impl Provided {
             None => relative.rsplit('/').next() == Some(file.as_str()),
         }
     }
+
+    /// Whether `file` is where a distribution keeps what it installs. `cpanm`
+    /// also lists modules that only the tests use, such as those in `corpus/`.
+    fn is_installed(&self) -> bool {
+        let file = self.file.replace('\\', "/");
+        file.starts_with("lib/") || !file.contains('/')
+    }
 }
 
 /// Whether `release`, which `spec` resolved to, is known to be what `perl` has
@@ -136,7 +143,10 @@ fn still_there(perl: &Perl, record: &Record) -> bool {
             continue;
         }
         let Some(found) = perl.module(module) else {
-            return false;
+            if provided.is_installed() {
+                return false;
+            }
+            continue;
         };
         match (provided.version(), found.version) {
             (Some(recorded), Some(installed)) if same_version(&recorded, &installed) => {
@@ -470,6 +480,24 @@ mod tests {
         assert!(!base.has("2.0"), "the installed version is unknown");
         record("");
         assert!(base.has("2.0"), "a module without a version");
+    }
+
+    #[test]
+    fn modules_that_only_tests_use_can_be_missing() {
+        let base = Base::new("corpus");
+        base.module("our $VERSION = '0.5';");
+        for (file, current) in [("corpus/lib2", true), ("lib", false)] {
+            let dir = base.0.join("lib/perl5/.meta/Acme-UPT-Mod-2.0");
+            fs::create_dir_all(&dir).unwrap();
+            let json = format!(
+                r#"{{"dist":"Acme-UPT-Mod-2.0","provides":{{
+                      "Acme::UPT::Mod":{{"file":"lib/Acme/UPT/Mod.pm","version":"0.5"}},
+                      "Acme::UPT::Gone":{{"file":"{file}/Acme/UPT/Gone.pm"}}
+                    }}}}"#
+            );
+            fs::write(dir.join("install.json"), json).unwrap();
+            assert_eq!(base.has("2.0"), current, "{file}");
+        }
     }
 
     #[test]

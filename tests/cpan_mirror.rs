@@ -2665,3 +2665,236 @@ fn a_build_tool_is_assumed_only_without_metadata() {
     let why = "no Build.PL or Makefile.PL";
     assert!(ran.stderr.contains(why), "{}", ran.show());
 }
+
+/// `upt cpan` with `args`, for `download` and `look`: without a perl in the config,
+/// or anything at all in `PATH`, since there is nothing that they should run.
+fn fetch_cmd(tmp: &Path, base: &str, args: &[&str]) -> Command {
+    let config = tmp.join("empty.toml");
+    std::fs::write(&config, "").unwrap();
+    let empty = tmp.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+    cmd.arg("--config").arg(&config).arg("cpan").args(args);
+    // A dead host, unless `args` has another.
+    if !args.contains(&"--metacpan-base-url") {
+        cmd.args(["--metacpan-base-url", "http://127.0.0.1:1/"]);
+        cmd.args(["--source", "mirror", "--mirror-base-url", base]);
+    }
+    cmd.env("PATH", &empty)
+        .env("HOME", tmp.join("home"))
+        .env("XDG_CACHE_HOME", tmp.join("cache"))
+        .current_dir(tmp);
+    cmd
+}
+
+/// Run that with this on its standard input. Returns the exit code, standard output
+/// and standard error.
+fn run_fetch(mut cmd: Command, stdin: &str) -> (Option<i32>, String, String) {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run upt cpan");
+    // It may not read that.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+/// The names of what is in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Assert that `dir` is the unpacked `dist`, and that nothing else was done in its run.
+fn assert_only_unpacked(dir: &Path, dist: &str) {
+    assert!(dir.is_absolute(), "{}", dir.display());
+    assert_eq!(dir.file_name().unwrap(), &*format!("{dist}-1.00"));
+    // Neither prerequisites nor logs of a build.
+    let run = [format!("{dist}-1.00"), format!("{dist}-1.00.tar.gz")];
+    assert_eq!(names_in(dir.parent().unwrap()), run);
+    let files = names_in(dir);
+    for file in &files {
+        assert!(
+            ["META.json", "Makefile.PL", "lib", "t"].contains(&file.as_str()),
+            "{files:?}"
+        );
+    }
+    assert!(files.contains(&"Makefile.PL".to_string()), "{files:?}");
+}
+
+#[test]
+fn download_prints_where_the_unpacked_release_is() {
+    let Some(mirror) = TestMirror::new("download", &deps_dists()) else {
+        return;
+    };
+    let mut seen = Vec::new();
+    for (args, dist) in [
+        (&["Acme::UPT::Top"][..], "Acme-UPT-Top"),
+        (&["Acme-UPT-Top"], "Acme-UPT-Top"),
+        (&["--dist", "Acme-UPT-Top"], "Acme-UPT-Top"),
+        // It would fail to be configured.
+        (&["--module", "Acme::UPT::Broken"], "Acme-UPT-Broken"),
+    ] {
+        let args = [&["download"], args].concat();
+        let cmd = fetch_cmd(mirror.tmp.path(), &mirror.base, &args);
+        let (code, stdout, stderr) = run_fetch(cmd, "");
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        let dir = PathBuf::from(stdout.strip_suffix('\n').unwrap());
+        assert_only_unpacked(&dir, dist);
+        assert!(stderr.contains(&format!("{dist}-1.00  fetch  ok\n")));
+        seen.push(dir);
+    }
+    // Each is a run of its own, and all are kept.
+    seen.dedup();
+    assert_eq!(seen.len(), 4);
+    assert!(seen.iter().all(|dir| dir.is_dir()));
+}
+
+#[test]
+fn download_failures() {
+    let Some(mirror) = TestMirror::new("download-fail", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    for (args, why) in [
+        (&["Acme::UPT::None"][..], "Acme::UPT::None"),
+        (&["--module", "Acme-UPT-Top"], "Acme-UPT-Top"),
+        (&["--dist", "Acme::UPT::Top"], "Acme::UPT::Top"),
+        (&["."], "is a path"),
+        (&["./src"], "is a path"),
+    ] {
+        for command in ["download", "look"] {
+            let args = [&[command], args].concat();
+            let (code, stdout, stderr) = run_fetch(fetch_cmd(tmp, &mirror.base, &args), "");
+            assert_eq!(code, Some(1), "{args:?}: {stdout}\n{stderr}");
+            assert_eq!(stdout, "", "{args:?}");
+            assert!(stderr.contains(why), "{args:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn download_from_metacpan_is_verified() {
+    use sha2::{Digest, Sha256};
+    if !tool_available("tar") {
+        eprintln!("skipping cpan download integration test: `tar` not on PATH");
+        return;
+    }
+    let tmp = TempDir::new("download-metacpan");
+    let dist = &mock_dists()[0];
+    dist.write_tree(tmp.path());
+    let archive = dist.tarball(tmp.path());
+    let sha256 = hex::encode(Sha256::digest(&archive));
+
+    for (checksum, ok) in [(sha256, true), ("0".repeat(64), false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let json = format!(
+            r#"{{"download_url":"http://127.0.0.1:{port}/{}","release":"Acme-UPT-Top-1.00",
+                "distribution":"Acme-UPT-Top","version":"1.00","checksum_sha256":"{checksum}"}}"#,
+            dist.archive_name()
+        );
+        let archive = archive.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let (mut request, mut line) = (String::new(), String::new());
+                let _ = stream.read_line(&mut request);
+                while stream.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let stream = stream.get_mut();
+                match request.split(' ').nth(1).unwrap_or_default() {
+                    "/download_url/Acme::UPT::Top" => {
+                        respond(stream, "200 OK", "application/json", json.as_bytes())
+                    }
+                    path if path.ends_with(".tar.gz") => {
+                        respond(stream, "200 OK", "application/gzip", &archive)
+                    }
+                    _ => respond(stream, "404 Not Found", "application/json", b"{}"),
+                }
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let args = [
+            "download",
+            "--source",
+            "metacpan",
+            "--metacpan-base-url",
+            &url,
+            "Acme::UPT::Top",
+        ];
+        let (code, stdout, stderr) = run_fetch(fetch_cmd(tmp.path(), "", &args), "");
+        if ok {
+            assert_eq!(code, Some(0), "{stderr}");
+            assert_only_unpacked(Path::new(stdout.trim_end()), "Acme-UPT-Top");
+        } else {
+            assert_eq!(code, Some(1), "{stderr}");
+            assert_eq!(stdout, "");
+            assert!(stderr.contains("Acme-UPT-Top-1.00"), "{stderr}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn look_runs_the_shell_of_the_user_in_the_unpacked_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(mirror) = TestMirror::new("look", &deps_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    let shell = tmp.join("my shell");
+    std::fs::write(
+        &shell,
+        "#!/bin/sh\nread line\necho \"mine $# $UPT_TEST_LOOK $line\"\npwd -P\necho err >&2\nexit 7\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let missing = tmp.join("no-such-shell");
+
+    for (shell, stdin, first, status) in [
+        (Some(&shell), "typed\n", "mine 0 inherited typed", 7),
+        // `/bin/sh`, which reads commands from there.
+        (
+            None,
+            "echo sh $UPT_TEST_LOOK; pwd -P; exit 3\n",
+            "sh inherited",
+            3,
+        ),
+        (
+            Some(&missing),
+            "echo sh $UPT_TEST_LOOK; pwd -P; exit 4\n",
+            "sh inherited",
+            4,
+        ),
+    ] {
+        let mut cmd = fetch_cmd(tmp, &mirror.base, &["look", "Acme::UPT::Top"]);
+        cmd.env("UPT_TEST_LOOK", "inherited").env_remove("SHELL");
+        if let Some(shell) = shell {
+            cmd.env("SHELL", shell);
+        }
+        let (code, stdout, stderr) = run_fetch(cmd, stdin);
+        assert_eq!(code, Some(status), "{stdout}\n{stderr}");
+        // The shell's own output is all there is.
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        assert_eq!(lines[0], first);
+        assert_only_unpacked(Path::new(lines[1]), "Acme-UPT-Top");
+        assert_eq!(stderr.contains("\nerr\n"), status == 7, "{stderr}");
+        let warned = stderr.contains("warning: could not run");
+        assert_eq!(warned, shell == Some(&missing), "{stderr}");
+    }
+}

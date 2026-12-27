@@ -1,4 +1,4 @@
-//! `upt cpan` — install and test distributions from CPAN by name.
+//! `upt cpan` — install, test and download distributions from CPAN by name.
 //!
 //! Where [`upt dist`](crate::dist) drives the build lifecycle of an *already
 //! unpacked* distribution, `upt cpan` starts from a module or distribution
@@ -39,10 +39,15 @@
 //!   for `--reinstall`, and `--no-test` leaves out the SPEC's own `test`-phase
 //!   prerequisites too. If one SPEC needs another, that is installed for it.
 //!
-//! For these three, a SPEC can also be the path of a directory with an unpacked
+//! For the three above, a SPEC can also be the path of a directory with an unpacked
 //! distribution: see [`Target`]. That is built in place, whether or not its version
 //! is installed already, and its prerequisites come from CPAN as always.
 //! `installdeps` also takes those in a [`cpanfile`] there, or one by itself.
+//!
+//! * `upt cpan download <SPEC>` only downloads and unpacks the release, and prints the
+//!   path of its directory. `upt cpan look <SPEC>` runs a [`shell`] there. Neither
+//!   needs a perl, runs anything of the distribution's, or looks at prerequisites.
+//!   A SPEC is a name here, since there is nothing to download for a directory.
 //!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
@@ -75,7 +80,7 @@
 //!
 //! # Cache layout
 //!
-//! Everything for one `upt cpan install` run lands under a fresh directory
+//! Everything for one run that fetches releases lands under a fresh directory
 //! `<cache>/upt/cpan/<run-id>/`, where `<run-id>` is a UTC timestamp
 //! (`YYYYMMDDTHHMMSSZ`, with a `-NN` suffix if two runs collide on the same
 //! second) so `ls` lists runs oldest-first. On platforms with symlinks a
@@ -123,6 +128,7 @@ mod cpanfile;
 mod installed;
 mod metadata;
 mod pause;
+mod shell;
 mod step;
 
 /// `User-Agent` sent with every MetaCPAN request and tarball download.
@@ -157,15 +163,17 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
         Command::Test(args) => build(cx, args, Goal::Test, false),
         Command::Installdeps(args) => build(cx, args, Goal::InstallDeps, false),
         Command::Upload(args) => upload(cx, args),
+        Command::Download(args) => download(cx, args),
+        Command::Look(args) => look(cx, args),
     }
 }
 
-/// Install and test distributions from CPAN by name.
+/// Install, test and download distributions from CPAN by name.
 #[derive(Debug, Parser)]
 #[command(
     name = "upt cpan",
     version,
-    about = "Install and test distributions from CPAN by name",
+    about = "Install, test and download distributions from CPAN by name",
     long_about = None,
 )]
 struct Cli {
@@ -173,8 +181,8 @@ struct Cli {
     command: Command,
 }
 
-/// Options that override the `[cpan]` config section for `upt cpan install`, `test`
-/// and `installdeps` (`upt cpan upload` doesn't fetch anything, so it has no use for these).
+/// Options that override the `[cpan]` config section for every subcommand that fetches
+/// releases (`upt cpan upload` doesn't fetch anything, so it has no use for these).
 #[derive(Debug, Args)]
 struct CommonArgs {
     /// Where to fetch releases from, overriding `cpan.source`.
@@ -239,6 +247,17 @@ impl CommonArgs {
 #[derive(Debug, Subcommand)]
 #[command(next_display_order = None)]
 enum Command {
+    /// Download and unpack the release that SPEC is in, and print the path of its
+    /// directory. Nothing is configured, built or installed, and prerequisites are
+    /// not looked at. The path is all there is on standard output.
+    Download(FetchArgs),
+
+    /// Download and unpack the release that SPEC is in like `download` does, and run
+    /// an interactive shell in its directory: the one in `$SHELL`, or else
+    /// `%COMSPEC%` on Windows and `/bin/sh` elsewhere. The directory is kept when
+    /// the shell exits.
+    Look(FetchArgs),
+
     /// Resolve each SPEC (through MetaCPAN, or the mirror's `02packages` index
     /// with `--source mirror`), download and unpack the release, and run the
     /// `dist` pipeline through `install` on it, recursively installing missing
@@ -345,14 +364,33 @@ struct BuildArgs {
     dist: bool,
 }
 
-impl BuildArgs {
-    /// What every SPEC has to be, if that was given.
-    fn kind(&self) -> Option<Kind> {
-        match (self.module, self.dist) {
-            (true, _) => Some(Kind::Module),
-            (_, true) => Some(Kind::Distribution),
-            _ => None,
-        }
+/// Arguments for `upt cpan download` and `upt cpan look`. What is only about building
+/// something is not in here, not even which perl to use.
+#[derive(Debug, Args)]
+struct FetchArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+
+    /// The module or distribution to download (e.g. `JSON::PP`, `JSON-PP`).
+    #[arg(value_name = "SPEC")]
+    package: String,
+
+    /// Take SPEC for a module, and fail if there is none by that name, rather than
+    /// try it as a distribution.
+    #[arg(long, conflicts_with = "dist")]
+    module: bool,
+
+    /// Take SPEC for a distribution, even if there is a module by that name.
+    #[arg(long)]
+    dist: bool,
+}
+
+/// What a SPEC has to be, given `--module` and `--dist`.
+fn kind(module: bool, dist: bool) -> Option<Kind> {
+    match (module, dist) {
+        (true, _) => Some(Kind::Module),
+        (_, true) => Some(Kind::Distribution),
+        _ => None,
     }
 }
 
@@ -389,14 +427,7 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
     let (_name, perl_config) = crate::perl::resolve_perl(cx, args.perl.as_deref())?;
     let perl = crate::perl::build_wrapper(perl_config)?;
 
-    let cpan_cache = cx
-        .cache_dir
-        .clone()
-        .context("could not determine the user cache directory")?
-        .join("cpan");
-    let run_dir = unique_run_dir(&cpan_cache, &utc_timestamp())
-        .with_context(|| format!("creating a run directory under {}", cpan_cache.display()))?;
-    link_latest(&cpan_cache, &run_dir);
+    let run_dir = create_run_dir(cx)?;
     println!("run: {}", run_dir.display());
 
     let prefer = match cx.dist_prefer {
@@ -413,17 +444,8 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
         .context("starting the async runtime")?;
 
     runtime.block_on(async move {
-        let http = http_client_builder()
-            .build()
-            .context("building the HTTP client")?;
-        let mut client = Client::builder()
-            .http_client(http)
-            .base_url(resolved.metacpan_base_url.clone());
-        if let Some(dir) = cx.cache_dir.clone() {
-            client = client.cache_dir(dir.join("metacpan"));
-        }
-        let client = client.build().context("building the MetaCPAN client")?;
-
+        let client = metacpan_client(cx, &resolved)?;
+        let kind = kind(args.module, args.dist);
         let installer = Installer {
             log_path,
             run_dir,
@@ -438,10 +460,7 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             pure_perl: args.pure_perl,
             goal,
             reinstall,
-            kind: args.kind(),
-            mirror_base_url: resolved.mirror_base_url,
-            source: resolved.source,
-            packages: OnceLock::new(),
+            releases: Releases::new(resolved, kind),
             started: Mutex::new(HashSet::new()),
             target: Mutex::new(None),
         };
@@ -458,6 +477,74 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
     })?;
 
     Ok(0)
+}
+
+/// Create the directory for the files of one run, and point `latest` at it.
+fn create_run_dir(cx: &crate::Cx) -> Result<PathBuf> {
+    let cpan_cache = cx
+        .cache_dir
+        .clone()
+        .context("could not determine the user cache directory")?
+        .join("cpan");
+    let run_dir = unique_run_dir(&cpan_cache, &utc_timestamp())
+        .with_context(|| format!("creating a run directory under {}", cpan_cache.display()))?;
+    link_latest(&cpan_cache, &run_dir);
+    Ok(run_dir)
+}
+
+fn metacpan_client(cx: &crate::Cx, cpan: &ResolvedCpan) -> Result<Client> {
+    let http = http_client_builder()
+        .build()
+        .context("building the HTTP client")?;
+    let mut client = Client::builder()
+        .http_client(http)
+        .base_url(cpan.metacpan_base_url.clone());
+    if let Some(dir) = &cx.cache_dir {
+        client = client.cache_dir(dir.join("metacpan"));
+    }
+    client.build().context("building the MetaCPAN client")
+}
+
+/// Download and unpack the one release that `args` names, and nothing else. Returns
+/// the absolute path of its directory. Progress goes to standard error.
+fn download_release(cx: &crate::Cx, args: FetchArgs) -> Result<PathBuf> {
+    let spec = &args.package;
+    if is_path(spec) {
+        bail!("{spec} is a path, and not the name of a module or distribution");
+    }
+    let cpan = args.common.resolve(cx);
+    let run_dir = std::path::absolute(create_run_dir(cx)?)?;
+    eprintln!("run: {}", run_dir.display());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    runtime.block_on(async {
+        let client = metacpan_client(cx, &cpan)?;
+        let releases = Releases::new(cpan, kind(args.module, args.dist));
+        let (release, _) = releases.resolve_spec(&client, spec).await?;
+        let (_, dir) = releases.unpack(&client, &run_dir, &release).await?;
+        eprintln!("{}  fetch  ok", release.label());
+        Ok(dir)
+    })
+}
+
+/// `upt cpan download`: print where the release is, and only that, on standard output.
+fn download(cx: &crate::Cx, args: FetchArgs) -> Result<i32> {
+    let dir = download_release(cx, args)?;
+    // Not `display`, which is lossy.
+    let mut line = dir.into_os_string().into_encoded_bytes();
+    line.push(b'\n');
+    std::io::stdout()
+        .write_all(&line)
+        .context("writing to standard output")?;
+    Ok(0)
+}
+
+/// `upt cpan look`: run a shell where the release is.
+fn look(cx: &crate::Cx, args: FetchArgs) -> Result<i32> {
+    shell::run_in(&download_release(cx, args)?)
 }
 
 /// `upt cpan upload`: upload each tarball to PAUSE, the same way
@@ -868,6 +955,19 @@ fn ftp_redact(command: &str) -> String {
     }
 }
 
+/// Finds releases by name, and downloads them.
+struct Releases {
+    /// What top-level SPECs have to be (`--module`, `--dist`); `None` for a
+    /// module or else a distribution.
+    kind: Option<Kind>,
+    mirror_base_url: String,
+    /// Where to look up names.
+    source: CpanSource,
+    /// The mirror's `02packages.details.txt` index, once something was looked up in
+    /// it: see [`Releases::index`].
+    packages: OnceLock<PackageDetails>,
+}
+
 /// One `upt cpan install` run: the immutable configuration plus the set of
 /// distributions already handled (so a prerequisite shared by several targets,
 /// or a dependency cycle, is built at most once).
@@ -901,15 +1001,8 @@ struct Installer {
     goal: Goal,
     /// Install top-level SPECs even when they are current (`--reinstall`).
     reinstall: bool,
-    /// What top-level SPECs have to be (`--module`, `--dist`); `None` for a
-    /// module or else a distribution.
-    kind: Option<Kind>,
-    mirror_base_url: String,
-    /// Where to look up names.
-    source: CpanSource,
-    /// The mirror's `02packages.details.txt` index, once something was looked up in
-    /// it: see [`Installer::index`].
-    packages: OnceLock<PackageDetails>,
+    /// Where releases come from.
+    releases: Releases,
     /// Each distribution, or local directory, and what it was built for. One that was tested still has
     /// to be installed if something needs it, and the other way around.
     started: Mutex<HashSet<(String, Goal)>>,
@@ -938,12 +1031,17 @@ enum Target {
     Cpanfile(PathBuf),
 }
 
+/// Whether a SPEC is written as a path and not as a name.
+fn is_path(spec: &str) -> bool {
+    matches!(spec, "." | "..") || spec.contains(std::path::is_separator)
+}
+
 impl Target {
     /// Tell which it is from how it is written, and not from what there is: only a
     /// path has a directory separator, or is `.` or `..`. No name does, and a
     /// directory never gets in the way of a name.
     fn new(spec: &str, goal: Goal) -> Result<Self> {
-        if !matches!(spec, "." | "..") && !spec.contains(std::path::is_separator) {
+        if !is_path(spec) {
             return Ok(Target::Name(spec.to_string()));
         }
         let is_cpanfile = cpanfile::is_cpanfile(Path::new(spec));
@@ -1011,6 +1109,173 @@ impl Resolved {
     }
 }
 
+impl Releases {
+    fn new(cpan: ResolvedCpan, kind: Option<Kind>) -> Self {
+        Releases {
+            kind,
+            mirror_base_url: cpan.mirror_base_url,
+            source: cpan.source,
+            packages: OnceLock::new(),
+        }
+    }
+
+    /// The mirror's package index, or `None` when not using a mirror. It is loaded the
+    /// first time that something has to be looked up, and then kept: a local
+    /// directory may need nothing from the mirror.
+    async fn index(&self, client: &Client) -> Result<Option<&PackageDetails>> {
+        if self.source != CpanSource::Mirror {
+            return Ok(None);
+        }
+        if let Some(index) = self.packages.get() {
+            return Ok(Some(index));
+        }
+        let index = load_mirror_index(client, &self.mirror_base_url)
+            .await
+            .context("loading the mirror package index")?;
+        Ok(Some(self.packages.get_or_init(|| index)))
+    }
+
+    /// The version that `module` itself has in `release`, or `None` if the source
+    /// does not tell.
+    async fn module_version(
+        &self,
+        client: &Client,
+        module: &str,
+        release: &Resolved,
+    ) -> Option<String> {
+        if let Some(index) = self.index(client).await.ok()? {
+            return index.get(module)?.version().map(str::to_string);
+        }
+        // The version from `download_url` is that of the release.
+        let file = client.module(module).await.ok()?;
+        let name = release.label();
+        if file.release.as_deref() != Some(name.as_str()) {
+            return None;
+        }
+        file.module
+            .into_iter()
+            .find(|info| info.name.as_deref() == Some(module))?
+            .version
+    }
+
+    /// Resolve a top-level SPEC: a module name or, when there is no such module, a
+    /// distribution name, unless `--module` or `--dist` tells which.
+    async fn resolve_spec(&self, client: &Client, spec: &str) -> Result<(Resolved, Kind)> {
+        if let Some(index) = self.index(client).await? {
+            return resolve_index_entry(index, &self.mirror_base_url, spec, self.kind);
+        }
+        if self.kind != Some(Kind::Distribution) {
+            match client.download_url(spec).await {
+                Ok(d) => return Ok((self.resolved_from_download_url(spec, &d)?, Kind::Module)),
+                Err(err) if err.is_not_found() => {
+                    if self.kind == Some(Kind::Module) {
+                        bail!("`{spec}` is not a known module");
+                    }
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err).context(format!("resolving `{spec}`")));
+                }
+            }
+        }
+        match client.release(spec).await {
+            Ok(release) => {
+                let resolved = self.resolved_from_release(spec, &release)?;
+                Ok((resolved, Kind::Distribution))
+            }
+            Err(err) if err.is_not_found() => match self.kind {
+                Some(_) => bail!("`{spec}` is not a known distribution"),
+                None => bail!("`{spec}` is not a known module or distribution"),
+            },
+            Err(err) => Err(anyhow::Error::new(err).context(format!("resolving `{spec}`"))),
+        }
+    }
+
+    /// Resolve a module name to its providing release.
+    async fn resolve_module(&self, client: &Client, module: &str) -> Result<Resolved> {
+        match self.index(client).await? {
+            Some(index) => resolve_index_module(index, &self.mirror_base_url, module),
+            None => {
+                let d = client
+                    .download_url(module)
+                    .await
+                    .map_err(anyhow::Error::new)?;
+                self.resolved_from_download_url(module, &d)
+            }
+        }
+    }
+
+    fn resolved_from_download_url(&self, query: &str, d: &DownloadUrl) -> Result<Resolved> {
+        let cdn = d
+            .download_url
+            .as_deref()
+            .with_context(|| format!("MetaCPAN returned no download URL for `{query}`"))?;
+        let (distribution, version) = name_and_version(
+            d.distribution.as_deref(),
+            d.version.as_deref(),
+            d.release.as_deref(),
+            query,
+        )?;
+        Ok(Resolved {
+            archive_name: archive_name(cdn, &distribution, &version),
+            url: cdn.to_string(),
+            checksum: d.checksum_sha256.clone(),
+            distribution,
+            version,
+        })
+    }
+
+    fn resolved_from_release(&self, query: &str, r: &Release) -> Result<Resolved> {
+        let cdn = r
+            .download_url
+            .as_deref()
+            .with_context(|| format!("MetaCPAN returned no download URL for `{query}`"))?;
+        let (distribution, version) = name_and_version(
+            r.distribution.as_deref(),
+            r.version.as_deref(),
+            r.name.as_deref(),
+            query,
+        )?;
+        Ok(Resolved {
+            archive_name: archive_name(cdn, &distribution, &version),
+            url: cdn.to_string(),
+            checksum: r.checksum_sha256.clone(),
+            distribution,
+            version,
+        })
+    }
+
+    /// Download, verify and unpack `release` into `run_dir`. Returns what its files
+    /// there are named after, and the directory it is in.
+    async fn unpack(
+        &self,
+        client: &Client,
+        run_dir: &Path,
+        release: &Resolved,
+    ) -> Result<(String, PathBuf)> {
+        let label = release.label();
+        let bytes = fetch(client.http(), &release.url)
+            .await
+            .with_context(|| format!("fetching {}", release.url))?;
+        verify_sha256(&bytes, release.checksum.as_deref(), &label)?;
+
+        let archive_path = run_dir.join(&release.archive_name);
+        fs::write(&archive_path, &bytes)
+            .with_context(|| format!("writing {}", archive_path.display()))?;
+
+        // A build for the other goal, and its logs, can be there already.
+        let name = free_name(run_dir, &label);
+        let target = run_dir.join(&name);
+        // Not directly into the run directory, for the same reason.
+        let unpacking = run_dir.join(format!("{name}.unpacking"));
+        let extracted = cpan_distribution_extractor::extract(&archive_path, &unpacking)
+            .with_context(|| format!("unpacking {}", archive_path.display()))?;
+        fs::rename(&extracted, &target)
+            .with_context(|| format!("renaming {} to {}", extracted.display(), target.display()))?;
+        let _ = fs::remove_dir(&unpacking);
+        Ok((name, target))
+    }
+}
+
 impl Installer {
     /// Handle one top-level SPEC (a module *or* distribution name). One to install is skipped if it is already current, without `--reinstall`.
     fn build_spec<'a>(
@@ -1019,16 +1284,20 @@ impl Installer {
         spec: String,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         Box::pin(async move {
-            let (resolved, kind) = self.resolve_spec(client, &spec).await.map_err(|err| {
-                let path = Path::new(&spec);
-                if path.is_dir() {
-                    err.context(format!("for the directory, use `./{spec}`"))
-                } else if path.is_file() && cpanfile::is_cpanfile(path) {
-                    err.context(format!("for the file, use `./{spec}`"))
-                } else {
-                    err
-                }
-            })?;
+            let (resolved, kind) =
+                self.releases
+                    .resolve_spec(client, &spec)
+                    .await
+                    .map_err(|err| {
+                        let path = Path::new(&spec);
+                        if path.is_dir() {
+                            err.context(format!("for the directory, use `./{spec}`"))
+                        } else if path.is_file() && cpanfile::is_cpanfile(path) {
+                            err.context(format!("for the file, use `./{spec}`"))
+                        } else {
+                            err
+                        }
+                    })?;
             // What this run has itself installed was reported already.
             if self.goal == Goal::Install
                 && !self.reinstall
@@ -1343,52 +1612,13 @@ impl Installer {
     ) -> Option<String> {
         match kind {
             Kind::Module => {
-                let latest = self.module_version(client, spec, release).await;
+                let latest = self.releases.module_version(client, spec, release).await;
                 installed::module_is_current(&self.perl, spec, latest.as_deref(), release)
                     .then(|| format!("{spec} is up to date"))
             }
             Kind::Distribution => installed::distribution_is_current(&self.perl, release)
                 .then(|| "already installed".to_string()),
         }
-    }
-
-    /// The mirror's package index, or `None` when not using a mirror. It is loaded the
-    /// first time that something has to be looked up, and then kept: a local
-    /// directory may need nothing from the mirror.
-    async fn index(&self, client: &Client) -> Result<Option<&PackageDetails>> {
-        if self.source != CpanSource::Mirror {
-            return Ok(None);
-        }
-        if let Some(index) = self.packages.get() {
-            return Ok(Some(index));
-        }
-        let index = load_mirror_index(client, &self.mirror_base_url)
-            .await
-            .context("loading the mirror package index")?;
-        Ok(Some(self.packages.get_or_init(|| index)))
-    }
-
-    /// The version that `module` itself has in `release`, or `None` if the source
-    /// does not tell.
-    async fn module_version(
-        &self,
-        client: &Client,
-        module: &str,
-        release: &Resolved,
-    ) -> Option<String> {
-        if let Some(index) = self.index(client).await.ok()? {
-            return index.get(module)?.version().map(str::to_string);
-        }
-        // The version from `download_url` is that of the release.
-        let file = client.module(module).await.ok()?;
-        let name = release.label();
-        if file.release.as_deref() != Some(name.as_str()) {
-            return None;
-        }
-        file.module
-            .into_iter()
-            .find(|info| info.name.as_deref() == Some(module))?
-            .version
     }
 
     /// Install the distribution that provides `dep.module`, unless it is already
@@ -1406,6 +1636,7 @@ impl Installer {
                 return Ok(());
             }
             let resolved = self
+                .releases
                 .resolve_module(client, &dep.module)
                 .await
                 .with_context(|| format!("resolving prerequisite {}", dep.module))?;
@@ -1432,25 +1663,10 @@ impl Installer {
             return Ok(());
         }
 
-        let bytes = fetch(client.http(), &resolved.url)
-            .await
-            .with_context(|| format!("fetching {}", resolved.url))?;
-        verify_sha256(&bytes, resolved.checksum.as_deref(), &label)?;
-
-        let archive_path = self.run_dir.join(&resolved.archive_name);
-        fs::write(&archive_path, &bytes)
-            .with_context(|| format!("writing {}", archive_path.display()))?;
-
-        // A build for the other goal, and its logs, can be there already.
-        let name = free_name(&self.run_dir, &label);
-        let target = self.run_dir.join(&name);
-        // Not directly into the run directory, for the same reason.
-        let unpacking = self.run_dir.join(format!("{name}.unpacking"));
-        let extracted = cpan_distribution_extractor::extract(&archive_path, &unpacking)
-            .with_context(|| format!("unpacking {}", archive_path.display()))?;
-        fs::rename(&extracted, &target)
-            .with_context(|| format!("renaming {} to {}", extracted.display(), target.display()))?;
-        let _ = fs::remove_dir(&unpacking);
+        let (name, target) = self
+            .releases
+            .unpack(client, &self.run_dir, &resolved)
+            .await?;
         println!("{label}  fetch  ok");
 
         let dist = self.open_distribution(&target)?;
@@ -1719,92 +1935,6 @@ impl Installer {
         opened
             .map(|dist| dist.with_pure_perl(self.pure_perl))
             .with_context(|| format!("opening the distribution in {}", dir.display()))
-    }
-
-    /// Resolve a top-level SPEC: a module name or, when there is no such module, a
-    /// distribution name, unless `--module` or `--dist` tells which.
-    async fn resolve_spec(&self, client: &Client, spec: &str) -> Result<(Resolved, Kind)> {
-        if let Some(index) = self.index(client).await? {
-            return resolve_index_entry(index, &self.mirror_base_url, spec, self.kind);
-        }
-        if self.kind != Some(Kind::Distribution) {
-            match client.download_url(spec).await {
-                Ok(d) => return Ok((self.resolved_from_download_url(spec, &d)?, Kind::Module)),
-                Err(err) if err.is_not_found() => {
-                    if self.kind == Some(Kind::Module) {
-                        bail!("`{spec}` is not a known module");
-                    }
-                }
-                Err(err) => {
-                    return Err(anyhow::Error::new(err).context(format!("resolving `{spec}`")));
-                }
-            }
-        }
-        match client.release(spec).await {
-            Ok(release) => {
-                let resolved = self.resolved_from_release(spec, &release)?;
-                Ok((resolved, Kind::Distribution))
-            }
-            Err(err) if err.is_not_found() => match self.kind {
-                Some(_) => bail!("`{spec}` is not a known distribution"),
-                None => bail!("`{spec}` is not a known module or distribution"),
-            },
-            Err(err) => Err(anyhow::Error::new(err).context(format!("resolving `{spec}`"))),
-        }
-    }
-
-    /// Resolve a module name to its providing release.
-    async fn resolve_module(&self, client: &Client, module: &str) -> Result<Resolved> {
-        match self.index(client).await? {
-            Some(index) => resolve_index_module(index, &self.mirror_base_url, module),
-            None => {
-                let d = client
-                    .download_url(module)
-                    .await
-                    .map_err(anyhow::Error::new)?;
-                self.resolved_from_download_url(module, &d)
-            }
-        }
-    }
-
-    fn resolved_from_download_url(&self, query: &str, d: &DownloadUrl) -> Result<Resolved> {
-        let cdn = d
-            .download_url
-            .as_deref()
-            .with_context(|| format!("MetaCPAN returned no download URL for `{query}`"))?;
-        let (distribution, version) = name_and_version(
-            d.distribution.as_deref(),
-            d.version.as_deref(),
-            d.release.as_deref(),
-            query,
-        )?;
-        Ok(Resolved {
-            archive_name: archive_name(cdn, &distribution, &version),
-            url: cdn.to_string(),
-            checksum: d.checksum_sha256.clone(),
-            distribution,
-            version,
-        })
-    }
-
-    fn resolved_from_release(&self, query: &str, r: &Release) -> Result<Resolved> {
-        let cdn = r
-            .download_url
-            .as_deref()
-            .with_context(|| format!("MetaCPAN returned no download URL for `{query}`"))?;
-        let (distribution, version) = name_and_version(
-            r.distribution.as_deref(),
-            r.version.as_deref(),
-            r.name.as_deref(),
-            query,
-        )?;
-        Ok(Resolved {
-            archive_name: archive_name(cdn, &distribution, &version),
-            url: cdn.to_string(),
-            checksum: r.checksum_sha256.clone(),
-            distribution,
-            version,
-        })
     }
 
     /// Write `<name>.<step>.json` with the same body `upt dist <step> --json`
@@ -2503,12 +2633,55 @@ mod tests {
     }
 
     #[test]
+    fn download_and_look_only_accept_what_is_about_fetching() {
+        let cli = command();
+        let options = |name: &str| -> BTreeSet<String> {
+            cli.find_subcommand(name)
+                .unwrap()
+                .get_arguments()
+                .filter_map(|arg| arg.get_long().map(str::to_string))
+                .collect()
+        };
+        let expected = [
+            "dist",
+            "metacpan-base-url",
+            "mirror-base-url",
+            "module",
+            "source",
+        ]
+        .map(str::to_string);
+        for name in ["download", "look"] {
+            assert_eq!(options(name), BTreeSet::from(expected.clone()));
+            assert!(options(name).is_subset(&options("install")));
+            for (args, kind) in [
+                (&[][..], clap::error::ErrorKind::MissingRequiredArgument),
+                (&["Moo", "Moose"], clap::error::ErrorKind::UnknownArgument),
+                (&["Moo", "-n"], clap::error::ErrorKind::UnknownArgument),
+                (&["Moo", "-v"], clap::error::ErrorKind::UnknownArgument),
+                (
+                    &["Moo", "--perl", "x"],
+                    clap::error::ErrorKind::UnknownArgument,
+                ),
+                (
+                    &["Moo", "--module", "--dist"],
+                    clap::error::ErrorKind::ArgumentConflict,
+                ),
+            ] {
+                let argv = [&["upt cpan", name], args].concat();
+                let err = Cli::try_parse_from(argv).unwrap_err();
+                assert_eq!(err.kind(), kind, "{name} {args:?}");
+            }
+        }
+    }
+
+    #[test]
     fn module_and_dist_exclude_each_other() {
-        assert_eq!(install_args(&["install", "Moo"]).kind(), None);
+        let args = install_args(&["install", "Moo"]);
+        assert_eq!(kind(args.module, args.dist), None);
         let args = install_args(&["install", "--module", "Moo"]);
-        assert_eq!(args.kind(), Some(Kind::Module));
+        assert_eq!(kind(args.module, args.dist), Some(Kind::Module));
         let args = install_args(&["install", "--dist", "Moo"]);
-        assert_eq!(args.kind(), Some(Kind::Distribution));
+        assert_eq!(kind(args.module, args.dist), Some(Kind::Distribution));
         for both in [["--module", "--dist"], ["--dist", "--module"]] {
             let argv = ["upt cpan", "install", both[0], both[1], "Moo"];
             let err = Cli::try_parse_from(argv).unwrap_err();
@@ -2781,12 +2954,12 @@ mod tests {
         // There is no need for one, whatever the mirror is.
         assert!(resolver(None, None).index(&client).await.unwrap().is_none());
 
-        let installer = Installer {
+        let releases = Releases {
             source: CpanSource::Mirror,
             mirror_base_url: Url::from_directory_path(&dir).unwrap().to_string(),
             ..resolver(None, None)
         };
-        let err = installer.resolve_module(&client, "Moo").await.unwrap_err();
+        let err = releases.resolve_module(&client, "Moo").await.unwrap_err();
         assert!(format!("{err:#}").contains("loading the mirror package index"));
 
         // Failing to is not remembered, unlike the index.
@@ -2795,9 +2968,9 @@ mod tests {
         let entry = cpan_packagedetails::Entry::new("Moo", Some("2.0".to_string()), path);
         packages.add_entry(entry).unwrap();
         fs::write(&file, packages.to_gz_bytes().unwrap()).unwrap();
-        installer.resolve_module(&client, "Moo").await.unwrap();
+        releases.resolve_module(&client, "Moo").await.unwrap();
         fs::remove_dir_all(&dir).unwrap();
-        installer.resolve_module(&client, "Moo").await.unwrap();
+        releases.resolve_module(&client, "Moo").await.unwrap();
     }
 
     #[test]
@@ -2998,21 +3171,8 @@ mod tests {
     }
 
     /// An [`Installer`] that only resolves names.
-    fn resolver(packages: Option<PackageDetails>, kind: Option<Kind>) -> Installer {
-        Installer {
-            run_dir: PathBuf::new(),
-            log_path: PathBuf::new(),
-            perl: Perl::with_perl("/nonexistent/perl"),
-            prefer: None,
-            verbose: false,
-            no_test: false,
-            recommend: false,
-            suggest: false,
-            try_recommend: false,
-            try_suggest: false,
-            pure_perl: false,
-            goal: Goal::Install,
-            reinstall: false,
+    fn resolver(packages: Option<PackageDetails>, kind: Option<Kind>) -> Releases {
+        Releases {
             kind,
             mirror_base_url: "https://m/".to_string(),
             source: match packages {
@@ -3020,8 +3180,6 @@ mod tests {
                 None => CpanSource::Metacpan,
             },
             packages: packages.map(OnceLock::from).unwrap_or_default(),
-            started: Mutex::new(HashSet::new()),
-            target: Mutex::new(None),
         }
     }
 
@@ -3123,8 +3281,8 @@ mod tests {
                 ("Goat", dist, Err("distribution")),
             ] {
                 let context = format!("{spec} as {kind:?}, mirror: {mirror}");
-                let installer = resolver(mirror.then(pd), kind);
-                match (installer.resolve_spec(&client, spec).await, expected) {
+                let releases = resolver(mirror.then(pd), kind);
+                match (releases.resolve_spec(&client, spec).await, expected) {
                     (Ok((r, kind)), Ok(expected)) => {
                         assert_eq!((r.archive_name.as_str(), kind), expected, "{context}");
                     }
@@ -3136,18 +3294,18 @@ mod tests {
             }
 
             // The version is the module's, in the release it resolved to.
-            let installer = resolver(mirror.then(pd), None);
-            let (release, _) = installer.resolve_spec(&client, "Moo").await.unwrap();
-            let version = installer.module_version(&client, "Moo", &release).await;
+            let releases = resolver(mirror.then(pd), None);
+            let (release, _) = releases.resolve_spec(&client, "Moo").await.unwrap();
+            let version = releases.module_version(&client, "Moo", &release).await;
             assert_eq!(version.as_deref(), Some("0.5"), "mirror: {mirror}");
-            let version = installer.module_version(&client, "Calf", &release).await;
+            let version = releases.module_version(&client, "Calf", &release).await;
             assert_eq!(version, None, "mirror: {mirror}");
 
             // Prerequisites are modules whatever the option.
-            let installer = resolver(mirror.then(pd), dist);
-            let r = installer.resolve_module(&client, "Moo").await.unwrap();
+            let releases = resolver(mirror.then(pd), dist);
+            let r = releases.resolve_module(&client, "Moo").await.unwrap();
             assert_eq!(r.distribution, "Cow", "mirror: {mirror}");
-            assert!(installer.resolve_module(&client, "Sheep").await.is_err());
+            assert!(releases.resolve_module(&client, "Sheep").await.is_err());
         }
     }
 

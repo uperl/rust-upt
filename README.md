@@ -283,6 +283,39 @@ upt cpan installdeps ./cpanfile
 As with `test`, a `SPEC` is not installed for itself or for one of its own
 prerequisites, with a warning, but it is if another `SPEC` needs it.
 
+### `upt cpan download <SPEC>`
+
+Download a release from CPAN and unpack it, and print the absolute path of its
+directory. That is all there is on stdout, and the rest is on stderr, so it can be used
+in a script:
+
+```sh
+cd "$(upt cpan download JSON::PP)"
+```
+
+`SPEC` is one name of a module or distribution, and is found, downloaded, verified and
+unpacked like [`upt cpan install`](#upt-cpan-install-spec) does it, into a run directory
+of the same kind. The directory is kept. Nothing is configured, built, tested or
+installed, prerequisites are not looked at, and no perl is needed.
+
+The options are those of `install` that are about finding a release: `--module`,
+`--dist`, `--source`, `--metacpan-base-url` and `--mirror-base-url`. A local directory
+or `cpanfile` is not a `SPEC` here.
+
+### `upt cpan look <SPEC>`
+
+Do what [`upt cpan download`](#upt-cpan-download-spec) does, with the same options, and
+run an interactive shell in the directory, like `cpanm --look`:
+
+```sh
+upt cpan look JSON::PP
+```
+
+The shell is the one in `$SHELL` or, if that is not set or cannot be run, `/bin/sh`. On
+Windows, `%COMSPEC%` and then `cmd.exe` are tried after `$SHELL`, which Git Bash sets,
+for one. When the shell exits, so does the command, with the same status, and you are
+back where you were. The directory is kept.
+
 ### `upt minicpan`
 
 Create or update a minimal local CPAN mirror, to install from without a network.

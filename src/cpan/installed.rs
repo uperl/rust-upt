@@ -9,9 +9,10 @@
 //! tool they came from.
 //!
 //! A record can go stale: another tool may since have installed a different
-//! release without touching it. One is believed only while no other release of
-//! the distribution has a newer record, and the modules that perl would load
-//! are still the ones it lists.
+//! release without touching it, or perl can load the modules of a release in
+//! another library first. One is believed only while no other release of the
+//! distribution has a newer record in the same library, and the modules that
+//! perl would load are the ones it lists, from that library.
 //!
 //! Failing that, the main module's own version will do, read from its source
 //! like `cpanm` does, but only when it equals the version of the release. (To
@@ -93,12 +94,20 @@ impl Provided {
 /// Whether `release`, which `spec` resolved to, is known to be what `perl` has
 /// installed.
 pub(super) fn is_current(perl: &Perl, spec: &str, release: &Resolved) -> bool {
-    let records = records(&lib_dirs(perl), &release.distribution);
-    recorded(perl, release, &records) || module_matches(perl, spec, release, &records)
+    let dirs = search_path(perl);
+    let libraries = libraries(perl, &dirs);
+    // This looks through `dirs` first, in their order.
+    let perl = perl.clone().with_lib(dirs);
+    libraries
+        .iter()
+        .any(|library| recorded(&perl, release, library))
+        || module_matches(&perl, spec, release, &libraries)
 }
 
-/// Whether `records` show that `release` is installed.
-fn recorded(perl: &Perl, release: &Resolved, records: &[Found]) -> bool {
+/// Whether the records in `library` show that `release` is installed there, and
+/// is the one that `perl` uses.
+fn recorded(perl: &Perl, release: &Resolved, library: &Library) -> bool {
+    let records = library.records(&release.distribution);
     let Some((when, _, record)) = records
         .iter()
         .filter(|(_, version, _)| same_version(version, &release.version))
@@ -109,13 +118,13 @@ fn recorded(perl: &Perl, release: &Resolved, records: &[Found]) -> bool {
     let superseded = records
         .iter()
         .any(|(other, version, _)| other > when && !same_version(version, &release.version));
-    !superseded && still_there(perl, record)
+    !superseded && still_there(perl, record, library)
 }
 
 /// Whether the version of the main module on disk is that of `release`. The main
 /// module is the one the distribution is named after or, when there is none or
 /// it has no version, the one asked for: `LWP` for `libwww-perl`.
-fn module_matches(perl: &Perl, spec: &str, release: &Resolved, records: &[Found]) -> bool {
+fn module_matches(perl: &Perl, spec: &str, release: &Resolved, libraries: &[Library]) -> bool {
     let main = release.distribution.replace('-', "::");
     let version = [main.as_str(), spec]
         .iter()
@@ -129,14 +138,17 @@ fn module_matches(perl: &Perl, spec: &str, release: &Resolved, records: &[Found]
         return false;
     }
     // The record of another release can fit what is on disk just as well.
-    !records
-        .iter()
-        .any(|(_, version, record)| !is_release(version) && still_there(perl, record))
+    !libraries.iter().any(|library| {
+        library
+            .records(&release.distribution)
+            .iter()
+            .any(|(_, version, record)| !is_release(version) && still_there(perl, record, library))
+    })
 }
 
-/// Whether the modules in `record` are the ones `perl` would load. At least one
-/// has to have a version that confirms it.
-fn still_there(perl: &Perl, record: &Record) -> bool {
+/// Whether the modules in `record`, which is from `library`, are the ones `perl`
+/// would load. At least one has to have a version that confirms it.
+fn still_there(perl: &Perl, record: &Record, library: &Library) -> bool {
     let mut confirmed = false;
     for (module, provided) in &record.provides {
         if !provided.is_main_package(module) {
@@ -148,6 +160,9 @@ fn still_there(perl: &Perl, record: &Record) -> bool {
             }
             continue;
         };
+        if !library.holds(module, &found.path) {
+            return false;
+        }
         match (provided.version(), found.version) {
             (Some(recorded), Some(installed)) if same_version(&recorded, &installed) => {
                 confirmed = true;
@@ -163,6 +178,31 @@ fn still_there(perl: &Perl, record: &Record) -> bool {
 
 /// A record: `(when it was written, release version, record)`.
 type Found = (SystemTime, String, Record);
+
+/// The directories that one install writes to: one for modules in Perl, one for
+/// those specific to the architecture, which also has the records.
+struct Library(Vec<PathBuf>);
+
+impl Library {
+    /// Whether `path`, with its symbolic links resolved, is where `module` is
+    /// in this library.
+    fn holds(&self, module: &str, path: &Path) -> bool {
+        // The directory that perl searched, not just one that `path` is in:
+        // that can be another library's.
+        path.ancestors()
+            .nth(module.split("::").count())
+            .is_some_and(|root| {
+                self.0
+                    .iter()
+                    .any(|dir| fs::canonicalize(dir).is_ok_and(|dir| dir == root))
+            })
+    }
+
+    /// Every readable record of a release of `distribution`.
+    fn records(&self, distribution: &str) -> Vec<Found> {
+        records(&self.0, distribution)
+    }
+}
 
 /// Every readable record of a release of `distribution` in `dirs`.
 fn records(dirs: &[PathBuf], distribution: &str) -> Vec<Found> {
@@ -200,23 +240,48 @@ fn records(dirs: &[PathBuf], distribution: &str) -> Vec<Found> {
     out
 }
 
-/// `perl`'s module search path, including the architecture-specific directories
-/// that did not exist when it started.
-fn lib_dirs(perl: &Perl) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = perl.lib.clone();
-    roots.extend(perl.install_base.iter().map(|b| b.join("lib/perl5")));
-    roots.extend(perl.inc().iter().cloned());
-
-    let mut dirs = Vec::new();
-    for root in roots {
-        let arch = perl.archname().map(|arch| root.join(arch));
-        for dir in arch.into_iter().chain([root]) {
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
-        }
+/// The directories `perl` searches for modules, in order. An install base that is
+/// not among them comes first, as it does for prerequisites.
+fn search_path(perl: &Perl) -> Vec<PathBuf> {
+    let mut dirs = perl.inc().to_vec();
+    if dirs.is_empty() {
+        dirs = perl.lib.clone();
+    }
+    if let Some(base) = perl.install_base.as_ref().map(|b| b.join("lib/perl5"))
+        && !dirs.contains(&base)
+    {
+        let arch = perl.archname().map(|arch| base.join(arch));
+        dirs.splice(0..0, arch.into_iter().chain([base]));
     }
     dirs
+}
+
+/// The libraries that `dirs`, from [`search_path`], belong to.
+fn libraries(perl: &Perl, dirs: &[PathBuf]) -> Vec<Library> {
+    let arch = |dir: &Path| perl.archname().map(|arch| dir.join(arch));
+    let mut config = config(perl);
+    let mut out = Vec::new();
+    for (lib, archlib) in CONFIG_LIBRARIES {
+        if let (Some(lib), Some(archlib)) = (config.remove(lib), config.remove(archlib)) {
+            // `cpanm` has its records in `lib/archname` even if that is not
+            // `archlib`.
+            let extra = arch(&lib).filter(|dir| *dir != archlib);
+            out.push(Library([lib, archlib].into_iter().chain(extra).collect()));
+        }
+    }
+    for dir in dirs {
+        let known = out.iter().any(|library| library.0.contains(dir));
+        // This one goes with its parent.
+        let nested = dir
+            .parent()
+            .is_some_and(|up| dirs.iter().any(|d| d == up) && arch(up).as_ref() == Some(dir));
+        if !known && !nested {
+            out.push(Library(
+                [dir.clone()].into_iter().chain(arch(dir)).collect(),
+            ));
+        }
+    }
+    out
 }
 
 /// Record that `release`, built in `dist_dir`, has just been installed.
@@ -267,11 +332,19 @@ fn install_arch(perl: &Perl) -> Result<PathBuf> {
         .context("perl did not report its site library")
 }
 
-/// The library directories in `perl`'s configuration, by the name they have in
+/// The names in `%Config` of the directories of each library perl comes with.
+const CONFIG_LIBRARIES: [(&str, &str); 3] = [
+    ("sitelibexp", "sitearchexp"),
+    ("vendorlibexp", "vendorarchexp"),
+    ("privlibexp", "archlibexp"),
+];
+
+/// The directories of [`CONFIG_LIBRARIES`] in `perl`'s configuration, by the name they have in
 /// `%Config`. Empty when it cannot be run.
 fn config(perl: &Perl) -> HashMap<String, PathBuf> {
     const SCRIPT: &str = "use Config; print map { qq($_\\t$Config{$_}\\n) } \
-         grep { $Config{$_} } qw(sitelibexp sitearchexp);";
+         grep { $Config{$_} } \
+         qw(sitelibexp sitearchexp vendorlibexp vendorarchexp privlibexp archlibexp);";
     let Ok(output) = perl.perl_command().args(["-e", SCRIPT]).output() else {
         return HashMap::new();
     };
@@ -448,6 +521,65 @@ mod tests {
         record(&perl, &release, &dist).unwrap();
         let expected = "lib/perl5/arch/.meta/Acme-Mod-2.0/install.json";
         assert!(install.join(expected).is_file());
+    }
+
+    /// Write a module at version 0.5 to `lib`, and a record of `dist` that has it
+    /// to `lib/arch`, `age` seconds old.
+    #[cfg(unix)]
+    fn install(lib: &Path, dist: &str, age: u64) {
+        fs::create_dir_all(lib.join("Acme")).unwrap();
+        for name in ["Mod", "Other"] {
+            let text = format!("package Acme::{name};\nour $VERSION = '0.5';\n1;\n");
+            fs::write(lib.join(format!("Acme/{name}.pm")), text).unwrap();
+        }
+        let dir = lib.join("arch/.meta").join(dist);
+        fs::create_dir_all(&dir).unwrap();
+        let json = format!(
+            r#"{{"dist":"{dist}","provides":{{
+                  "Acme::Mod":{{"file":"lib/Acme/Mod.pm","version":"0.5"}},
+                  "Acme::Other":{{"file":"lib/Acme/Other.pm","version":"0.5"}}}}}}"#
+        );
+        let file = dir.join("install.json");
+        fs::write(&file, json).unwrap();
+        let when = SystemTime::now() - Duration::from_secs(age);
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(when).unwrap();
+    }
+
+    /// Which library perl searches first matters, and not which record is newer.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_counts_only_for_the_library_perl_uses() {
+        let base = Base::new("inc");
+        let (old, new) = (base.0.join("old"), base.0.join("new"));
+        for (old_age, new_age) in [(0, 60), (60, 0)] {
+            install(&old, "Acme-Mod-1.0", old_age);
+            install(&new, "Acme-Mod-2.0", new_age);
+            for (inc, first, second) in [([&old, &new], "1.0", "2.0"), ([&new, &old], "2.0", "1.0")]
+            {
+                let [a, b] = inc.map(|dir| dir.as_path());
+                let (a_arch, b_arch) = (a.join("arch"), b.join("arch"));
+                let perl = fake_perl(&base, &[&a_arch, a, &b_arch, b], &[]);
+                assert!(is_current(&perl, "Acme-Mod", &release("Acme-Mod", first)));
+                assert!(!is_current(&perl, "Acme-Mod", &release("Acme-Mod", second)));
+            }
+        }
+
+        // With a module from each, neither release is what perl uses.
+        fs::remove_file(old.join("Acme/Other.pm")).unwrap();
+        let perl = fake_perl(&base, &[&old, &new], &[]);
+        for version in ["1.0", "2.0"] {
+            assert!(!is_current(
+                &perl,
+                "Acme-Mod",
+                &release("Acme-Mod", version)
+            ));
+        }
+
+        // A module can as well be in the architecture's directory.
+        fs::rename(new.join("Acme"), new.join("arch/Acme")).unwrap();
+        let perl = fake_perl(&base, &[&new.join("arch"), &new], &[]);
+        assert!(is_current(&perl, "Acme-Mod", &release("Acme-Mod", "2.0")));
     }
 
     #[test]

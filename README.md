@@ -197,6 +197,72 @@ If one `SPEC` is a prerequisite of another, it is installed for that as well. It
 then built twice, and the files of the second build are named
 `<dist>-<version>.attempt-2`.
 
+### `upt minicpan`
+
+Create or update a minimal local CPAN mirror, to install from without a network.
+It is in `~/minicpan`, or where `--directory` says. All of CPAN's current releases
+take several gigabytes. To install from it with `upt cpan`:
+
+```
+upt cpan install --source mirror --mirror-base-url file:///home/me/minicpan Foo::Bar
+```
+
+or always, with this in the configuration file:
+
+```toml
+[cpan]
+source = "mirror"
+mirror-base-url = "file:///home/me/minicpan"
+```
+
+and with `cpanm`:
+
+```
+cpanm --mirror file:///home/me/minicpan --mirror-only Foo::Bar
+```
+
+The mirror has `modules/02packages.details.txt.gz`, and the archives that this index
+refers to in `authors/id/`, both as they are upstream. That is all those two need.
+There are no other releases, and nothing else for other clients; `cpanm --verify`
+does not work, as there are no `CHECKSUMS`.
+
+The upstream is `cpan.mirror-base-url`, whatever `cpan.source` is, unless
+`--mirror-base-url` gives another: an `http(s)://`, `ftp://` or `file://` URL, or the
+path of a local mirror. If the configured one is `~/minicpan` or the mirror to
+update, as in the example above, `https://www.cpan.org/` is used instead. If
+`--mirror-base-url` is the mirror to update, that is an error.
+
+Run it again to update the mirror. Only archives that are missing or damaged are
+downloaded. The new index is put in place once they are all there, and after that
+the archives it does not refer to are removed. If anything fails, so does the
+command. The mirror can still be used with the index it had, and another run goes on
+from there.
+
+Only archives that belong to the mirror are removed: those `upt minicpan`
+downloaded, or found there when an index referred to them. If you use it on a mirror
+made by another tool, that mirror's older releases stay, unless you use
+`--prune-untracked`. The list is in `.upt-minicpan/` in the mirror; leave that there.
+`authors/id` can be a symbolic link, to have the archives elsewhere, but nothing is
+removed through one further down: that is an error, and is tried again next time.
+
+These options are about what is removed. They can be combined:
+
+* `--prune-only` does not update the mirror, and only removes what the index that it
+  has does not refer to. This does not need the network.
+* `--prune-dry-run` lists what would be removed, and does not remove it. The mirror is
+  still updated, unless there is `--prune-only` too: then nothing is changed at all.
+* `--prune-untracked` also removes **everything else** in the mirror's `authors/` and
+  `modules/`: all files there that are neither the index nor archives it refers to,
+  such as `CHECKSUMS`. Files outside of those two are left alone, and symbolic links
+  are not followed. It still updates the mirror first, without `--prune-only`. It
+  refuses to work if either directory exists but there is no index yet.
+
+To see what `--prune-untracked` would remove from a mirror:
+
+```
+upt minicpan --prune-only --prune-untracked --prune-dry-run
+```
+
 ### `upt perl <SUBCOMMAND>`
 
 Run a configured `perl` and manage the named `perl-wrapper` configurations in

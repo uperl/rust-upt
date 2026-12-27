@@ -2001,6 +2001,7 @@ dependencies = [
  "cpan-packagedetails",
  "dirs",
  "env_logger",
+ "flate2",
  "hex",
  "log",
  "metacpan-api-modern",

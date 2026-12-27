@@ -16,6 +16,7 @@ cpan-distribution-extractor = { git = "https://github.com/uperl/rust-cpan-distri
 cpan-packagedetails = { git = "https://github.com/uperl/rust-cpan-packagedetails", tag = "v0.1.1" }
 dirs = "6"
 env_logger = "0.11"
+flate2 = "1"
 hex = "0.4"
 log = "0.4"
 metacpan-api-modern = { git = "https://github.com/uperl/rust-metacpan-api-modern", tag = "v0.3.0" }

@@ -146,15 +146,16 @@ impl Logs {
 }
 
 /// The prerequisites of `dist` once it is configured: from the `MYMETA` file
-/// that this normally writes, or else from its `META`.
+/// that this normally writes, or else from its `META`. It may have neither, and
+/// then none are known.
 pub(super) fn prerequisites(dist: &mut Distribution) -> Result<Dependencies> {
     if ["MYMETA.json", "MYMETA.yml"]
         .iter()
         .any(|name| dist.root.join(name).is_file())
     {
-        return Ok(Dependencies::from_meta(dist.read_mymeta()?));
+        dist.read_mymeta()?;
     }
-    Ok(Dependencies::from_meta(&dist.distribution_meta))
+    Ok(dist.dependencies())
 }
 
 /// The command for a `step` of `dist`, which runs in its directory.

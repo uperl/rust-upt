@@ -992,6 +992,17 @@ struct Resolved {
     archive_name: String,
 }
 
+impl Resolved {
+    /// `<dist>-<version>`, or only the name of a local one that does not say its
+    /// version.
+    fn label(&self) -> String {
+        if self.version.is_empty() {
+            return self.distribution.clone();
+        }
+        format!("{}-{}", self.distribution, self.version)
+    }
+}
+
 impl Installer {
     /// Handle one top-level SPEC (a module *or* distribution name). One to install is skipped if it is already current, without `--reinstall`.
     fn build_spec<'a>(
@@ -1045,18 +1056,12 @@ impl Installer {
         let cpanfile = dir.join("cpanfile");
         let has_cpanfile = self.goal == Goal::InstallDeps && cpanfile.is_file();
         if has_cpanfile {
-            let has = |names: [&'static str; 2]| names.into_iter().find(|n| dir.join(n).is_file());
-            let script = has(["Build.PL", "Makefile.PL"]);
-            let meta = has(["META.json", "META.yml"]);
-            if script.is_none() || meta.is_none() {
-                if let Some(script) = script {
-                    eprintln!(
-                        "warning: only the prerequisites in {} are installed: {script} is not run, \
-                         because there is no META.json or META.yml",
-                        cpanfile.display()
-                    );
-                }
-                let meta = meta
+            let has = |name: &&str| dir.join(name).is_file();
+            if !["Build.PL", "Makefile.PL"].iter().any(has) {
+                // There is nothing to configure, but there can be metadata.
+                let meta = ["META.json", "META.yml"]
+                    .into_iter()
+                    .find(has)
                     .map(|name| dir.join(name))
                     .map(|path| {
                         cpan_distribution_meta::from_path(&path)
@@ -1069,8 +1074,11 @@ impl Installer {
             }
         }
         let dist = self.open_distribution(dir)?;
-        let release = local_release(&dist.distribution_meta);
-        let label = format!("{}-{}", release.distribution, release.version);
+        let release = match &dist.distribution_meta {
+            Some(meta) => local_release(meta),
+            None => release_from_directory(dir),
+        };
+        let label = release.label();
         println!("{label}  local  {}", dir.display());
         // Only for the logs and such: nothing by that name is made for a build.
         let name = free_name(&self.run_dir, &label);
@@ -1101,13 +1109,8 @@ impl Installer {
         }
         let release = meta.map(local_release);
         let label = match &release {
-            Some(release) => format!("{}-{}", release.distribution, release.version),
-            // The project is most likely called what its directory is.
-            None => {
-                let dir = path.parent().and_then(|dir| fs::canonicalize(dir).ok());
-                let name = dir.as_deref().and_then(Path::file_name);
-                file_name_part(&name.unwrap_or_default().to_string_lossy())
-            }
+            Some(release) => release.label(),
+            None => release_from_directory(path.parent().unwrap_or(path)).label(),
         };
         println!("{label}  local  {}", path.display());
         let name = free_name(&self.run_dir, &label);
@@ -1373,7 +1376,7 @@ impl Installer {
         }
         // The version from `download_url` is that of the release.
         let file = client.module(module).await.ok()?;
-        let name = format!("{}-{}", release.distribution, release.version);
+        let name = release.label();
         if file.release.as_deref() != Some(name.as_str()) {
             return None;
         }
@@ -1419,7 +1422,7 @@ impl Installer {
 
     /// Download, unpack, and run the pipeline for an already-resolved release.
     async fn build_resolved(&self, client: &Client, resolved: Resolved, goal: Goal) -> Result<()> {
-        let label = format!("{}-{}", resolved.distribution, resolved.version);
+        let label = resolved.label();
         if !self.mark_started(&resolved.distribution, goal) {
             return Ok(());
         }
@@ -1462,7 +1465,7 @@ impl Installer {
         goal: Goal,
         local: Option<Local>,
     ) -> Result<()> {
-        let label = format!("{}-{}", release.distribution, release.version);
+        let label = release.label();
         // `--no-test` is not about what is there to be tested.
         let no_test = self.no_test && goal != Goal::Test;
         let logs = step::Logs::create(
@@ -1478,7 +1481,7 @@ impl Installer {
             Some(path) => {
                 let found = self.load_cpanfile(&logs, path)?;
                 // Before anything is installed or run.
-                let mut tree = Dependencies::from_meta(&dist.distribution_meta);
+                let mut tree = dist.dependencies();
                 cpanfile::merge(&mut tree, &found.prereqs);
                 self.check_perl(&label, &found.perl_version, &tree)?;
                 // What is missing is reported along with the rest.
@@ -1512,7 +1515,7 @@ impl Installer {
             // Before anything is run with the wrong version. What configuring leaves need
             // not have the conflicts that are in the metadata now.
             self.check_installed(&label, pre.iter().chain(more))?;
-            let meta = Dependencies::from_meta(&dist.distribution_meta);
+            let meta = dist.dependencies();
             let conflicts = meta.configure.conflicts.iter();
             self.check_conflicts(&label, conflicts.chain(&cpanfile.configure.conflicts))?;
         }
@@ -1521,10 +1524,12 @@ impl Installer {
         // That is all for the sake of the prerequisites if there is nothing to build,
         // so it is not done if the metadata has them and says they do not change. In a
         // local directory, that can be older than the rest.
-        let is_static =
-            goal == Goal::InstallDeps && local.is_none() && !dist.distribution_meta.dynamic_config;
+        let meta = dist.distribution_meta.as_ref();
+        let is_static = goal == Goal::InstallDeps
+            && local.is_none()
+            && meta.is_some_and(|meta| !meta.dynamic_config);
         let mut tree = if is_static {
-            Dependencies::from_meta(&dist.distribution_meta)
+            dist.dependencies()
         } else {
             let outcome = logs.run(&dist, "configure")?;
             let tree = step::prerequisites(&mut dist)?;
@@ -1532,6 +1537,16 @@ impl Installer {
             self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
             tree
         };
+        // Without metadata, this is the first to say what is in a local directory. It is
+        // still logged by the name it started with.
+        let configured = match (&local, &dist.distribution_meta, &dist.distribution_mymeta) {
+            (Some(_), None, Some(mymeta)) => Some(local_release(mymeta)),
+            _ => None,
+        };
+        let release = configured.as_ref().unwrap_or(release);
+        if configured.is_some() {
+            *self.target.lock().unwrap() = Some(release.distribution.clone());
+        }
         if let Some(cpanfile) = cpanfile {
             cpanfile::merge(&mut tree, cpanfile);
         }
@@ -1912,6 +1927,21 @@ fn local_release(meta: &cpan_distribution_meta::Meta) -> Resolved {
     Resolved {
         distribution: file_name_part(&meta.name.replace("::", "-")),
         version: file_name_part(&meta.version),
+        url: String::new(),
+        checksum: None,
+        archive_name: String::new(),
+    }
+}
+
+/// The release that is most likely in a local directory without metadata, going by
+/// what that is called: `Foo-Bar-1.23`, or `Foo-Bar` for one without a version.
+fn release_from_directory(dir: &Path) -> Resolved {
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let name = file_name_part(&dir.file_name().unwrap_or_default().to_string_lossy());
+    let (distribution, version) = split_release_name(&name).unwrap_or((name, String::new()));
+    Resolved {
+        distribution,
+        version,
         url: String::new(),
         checksum: None,
         archive_name: String::new(),
@@ -2803,6 +2833,22 @@ mod tests {
         let name = Target::new("cpanfile", Goal::InstallDeps).unwrap();
         assert_eq!(name, Target::Name("cpanfile".to_string()));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_can_be_called_like_a_release() {
+        for (dir, distribution, version, label) in [
+            ("/no/such/Foo-Bar-1.23", "Foo-Bar", "1.23", "Foo-Bar-1.23"),
+            ("/no/such/Foo-Bar-v1.2", "Foo-Bar", "v1.2", "Foo-Bar-v1.2"),
+            ("/no/such/Foo-Bar", "Foo-Bar", "", "Foo-Bar"),
+            ("/no/such/my project", "my-project", "", "my-project"),
+            ("/", "unknown", "", "unknown"),
+        ] {
+            let release = release_from_directory(Path::new(dir));
+            assert_eq!(release.distribution, distribution);
+            assert_eq!(release.version, version);
+            assert_eq!(release.label(), label);
+        }
     }
 
     #[test]

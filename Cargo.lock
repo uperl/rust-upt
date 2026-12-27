@@ -260,8 +260,8 @@ dependencies = [
 
 [[package]]
 name = "cpan-distribution-build"
-version = "0.2.2"
-source = "git+https://github.com/uperl/rust-cpan-distribution-build.git?tag=v0.2.2#f974b25099b5b89ab6146ba66f954ab7aa841173"
+version = "0.3.0"
+source = "git+https://github.com/uperl/rust-cpan-distribution-build.git?tag=v0.3.0#f9bceb508662da7287907081c82ad52d616085f3"
 dependencies = [
  "anyhow",
  "cpan-distribution-meta",

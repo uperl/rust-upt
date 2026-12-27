@@ -27,7 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use cpan_distribution_build::Perl;
 use serde::{Deserialize, Serialize};
 
@@ -281,7 +281,10 @@ fn libraries(perl: &Perl, dirs: &[PathBuf]) -> Vec<Library> {
 
 /// Record that `release`, built in `dist_dir`, has just been installed.
 pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path, local: bool) -> Result<()> {
-    let label = format!("{}-{}", release.distribution, release.version);
+    if release.version.is_empty() {
+        bail!("its version is not known");
+    }
+    let label = release.label();
     let provides = built_modules(perl, dist_dir);
     let name = release.distribution.replace('-', "::");
     let version = provides

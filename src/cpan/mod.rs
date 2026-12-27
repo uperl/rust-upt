@@ -1601,9 +1601,13 @@ impl Installer {
 
         // The release is installed either way; without the record, the next run
         // just installs it again.
-        if let Some(release) = &release
-            && let Err(err) = installed::record(&self.perl, release, &dist.root, local.is_some())
-        {
+        let recorded = match &release {
+            Some(release) => installed::record(&self.perl, release, &dist.root, local.is_some()),
+            None => Err(anyhow!(
+                "there is no metadata that says which distribution and version it is"
+            )),
+        };
+        if let Err(err) = recorded {
             eprintln!("warning: could not record that {label} is installed: {err:#}");
         }
 

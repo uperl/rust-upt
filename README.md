@@ -137,7 +137,9 @@ and are handled in the order they are in.
   `Makefile`, `blib/` and `MYMETA.json`. `upt` itself does not write there; logs are
   only in the run directory. It needs a `Makefile.PL` or `Build.PL`. Without a
   `META.json` or `META.yml`, as in many working copies, it is called what its
-  directory is.
+  directory is in the output and logs. What it really is comes from the `MYMETA.json`
+  or `MYMETA.yml` that configuring it writes. If there is none of that either, it is
+  installed without a record of it, with a warning.
 * It is never skipped, even if its version is installed: it can have changes that are
   not released.
 * Its prerequisites come from CPAN, as always, unless they are installed already. If

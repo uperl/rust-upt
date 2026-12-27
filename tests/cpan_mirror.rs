@@ -2529,6 +2529,31 @@ fn a_directory_without_metadata_is_not_what_it_is_called() {
     assert!(!ran.stderr.contains("is not installed"), "{}", ran.show());
 }
 
+/// Nor is there a record of installing the release that a directory is called like.
+#[test]
+fn an_install_without_metadata_is_not_recorded() {
+    let Some(mirror) = TestMirror::new("unrecorded", &mock_dists()) else {
+        return;
+    };
+    let real = local_dist(&mirror.tmp.path().join("real"), &here_dist());
+    let ran = mirror.run_in(&real, "one", &["install", "."], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let record = find_dir(&ran.install_base, "Acme-UPT-Here-1.00").unwrap();
+    let before = std::fs::read(record.join("install.json")).unwrap();
+
+    for name in ["Acme-UPT-Here-1.00", "Acme-UPT-Here-2.0"] {
+        let dir = plain_dist(&mirror.tmp.path().join("other"), name);
+        let ran = mirror.run_in(&dir, "one", &["install", "."], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        let line = format!("{name}  install  ok");
+        assert!(ran.stdout.contains(&line), "{}", ran.show());
+        let warning = format!("could not record that {name} is installed: there is no metadata");
+        assert!(ran.stderr.contains(&warning), "{}", ran.show());
+    }
+    assert_eq!(std::fs::read(record.join("install.json")).unwrap(), before);
+    assert!(find_dir(&ran.install_base, "Acme-UPT-Here-2.0").is_none());
+}
+
 /// Metadata that is optional still has to be valid if it is there.
 #[cfg(unix)]
 #[test]

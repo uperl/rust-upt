@@ -302,6 +302,10 @@ The options are those of `install` that are about finding a release: `--module`,
 `--dist`, `--source`, `--metacpan-base-url` and `--mirror-base-url`. A local directory
 or `cpanfile` is not a `SPEC` here.
 
+`-v` (`--verbose`) also shows how the release is found, where it is downloaded from,
+its checksum if that is known and was verified, and where it is unpacked. All of that
+is on stderr, and nothing else changes.
+
 ### `upt cpan look <SPEC>`
 
 Do what [`upt cpan download`](#upt-cpan-download-spec) does, with the same options, and

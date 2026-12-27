@@ -47,6 +47,7 @@
 //! * `upt cpan download <SPEC>` only downloads and unpacks the release, and prints the
 //!   path of its directory. `upt cpan look <SPEC>` runs a [`shell`] there. Neither
 //!   needs a perl, runs anything of the distribution's, or looks at prerequisites.
+//!   `--verbose` tells on standard error how the release is found and downloaded.
 //!   A SPEC is a name here, since there is nothing to download for a directory.
 //!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
@@ -100,6 +101,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::fs;
 use std::future::Future;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -375,6 +377,11 @@ struct FetchArgs {
     #[arg(value_name = "SPEC")]
     package: String,
 
+    /// Show how the release is found, downloaded, verified and unpacked, on standard
+    /// error.
+    #[arg(long, short = 'v')]
+    verbose: bool,
+
     /// Take SPEC for a module, and fail if there is none by that name, rather than
     /// try it as a distribution.
     #[arg(long, conflicts_with = "dist")]
@@ -522,7 +529,8 @@ fn download_release(cx: &crate::Cx, args: FetchArgs) -> Result<PathBuf> {
         .context("starting the async runtime")?;
     runtime.block_on(async {
         let client = metacpan_client(cx, &cpan)?;
-        let releases = Releases::new(cpan, kind(args.module, args.dist));
+        let mut releases = Releases::new(cpan, kind(args.module, args.dist));
+        releases.verbose = args.verbose;
         let (release, _) = releases.resolve_spec(&client, spec).await?;
         let (_, dir) = releases.unpack(&client, &run_dir, &release).await?;
         eprintln!("{}  fetch  ok", release.label());
@@ -719,12 +727,16 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
         .redirect(policy)
 }
 
-/// Fetch and parse `<mirror>/modules/02packages.details.txt.gz`.
-async fn load_mirror_index(client: &Client, mirror_base_url: &str) -> Result<PackageDetails> {
-    let url = format!(
+fn mirror_index_url(mirror_base_url: &str) -> String {
+    format!(
         "{}/modules/02packages.details.txt.gz",
         mirror_base_url.trim_end_matches('/')
-    );
+    )
+}
+
+/// Fetch and parse `<mirror>/modules/02packages.details.txt.gz`.
+async fn load_mirror_index(client: &Client, mirror_base_url: &str) -> Result<PackageDetails> {
+    let url = mirror_index_url(mirror_base_url);
     let bytes = fetch(client.http(), &url).await?;
     PackageDetails::load_bytes(&bytes).with_context(|| format!("parsing {url}"))
 }
@@ -955,17 +967,39 @@ fn ftp_redact(command: &str) -> String {
     }
 }
 
+/// `url` as it can be shown: without a password, or a query, which can have a signature.
+fn url_redact(url: &str) -> String {
+    // `me:secret@host` is one, with the scheme `me`.
+    let url = Url::parse(url).ok().filter(|url| !url.cannot_be_a_base());
+    let Some(mut url) = url else {
+        // It is going to fail, but there is no telling what is in it.
+        return "an invalid URL".to_string();
+    };
+    if url.password().is_some() {
+        let _ = url.set_password(Some("***"));
+    }
+    if url.query().is_some() {
+        url.set_query(Some("***"));
+    }
+    url.to_string()
+}
+
 /// Finds releases by name, and downloads them.
 struct Releases {
     /// What top-level SPECs have to be (`--module`, `--dist`); `None` for a
     /// module or else a distribution.
     kind: Option<Kind>,
     mirror_base_url: String,
+    /// Only to tell where it is that MetaCPAN is asked.
+    metacpan_base_url: String,
     /// Where to look up names.
     source: CpanSource,
     /// The mirror's `02packages.details.txt` index, once something was looked up in
     /// it: see [`Releases::index`].
     packages: OnceLock<PackageDetails>,
+    /// Tell what is done: see [`Releases::note`]. This is only for `download` and
+    /// `look`. For the others, `--verbose` is about the output of the steps.
+    verbose: bool,
 }
 
 /// One `upt cpan install` run: the immutable configuration plus the set of
@@ -1114,8 +1148,18 @@ impl Releases {
         Releases {
             kind,
             mirror_base_url: cpan.mirror_base_url,
+            metacpan_base_url: cpan.metacpan_base_url,
             source: cpan.source,
             packages: OnceLock::new(),
+            verbose: false,
+        }
+    }
+
+    /// With `--verbose`, tell something about a `step` for `label` on standard error.
+    fn note(&self, label: &str, step: &str, what: impl Display) {
+        if self.verbose {
+            // Not `eprintln`, since this is no reason to fail if it cannot be written.
+            let _ = writeln!(std::io::stderr(), "{label}  {step}  {what}");
         }
     }
 
@@ -1161,10 +1205,31 @@ impl Releases {
     /// Resolve a top-level SPEC: a module name or, when there is no such module, a
     /// distribution name, unless `--module` or `--dist` tells which.
     async fn resolve_spec(&self, client: &Client, spec: &str) -> Result<(Resolved, Kind)> {
+        let (resolved, kind) = self.look_up_spec(client, spec).await?;
+        let what = match kind {
+            Kind::Module => "module",
+            Kind::Distribution => "distribution",
+        };
+        let found = format!("found the {what} in {}", resolved.label());
+        self.note(spec, "resolve", found);
+        Ok((resolved, kind))
+    }
+
+    async fn look_up_spec(&self, client: &Client, spec: &str) -> Result<(Resolved, Kind)> {
+        if self.source == CpanSource::Mirror {
+            let url = url_redact(&mirror_index_url(&self.mirror_base_url));
+            self.note(spec, "resolve", format_args!("looking in {url}"));
+        }
         if let Some(index) = self.index(client).await? {
             return resolve_index_entry(index, &self.mirror_base_url, spec, self.kind);
         }
+        let ask = |what: &str| {
+            let url = url_redact(&self.metacpan_base_url);
+            let line = format!("asking MetaCPAN for a {what} at {url}");
+            self.note(spec, "resolve", line);
+        };
         if self.kind != Some(Kind::Distribution) {
+            ask("module");
             match client.download_url(spec).await {
                 Ok(d) => return Ok((self.resolved_from_download_url(spec, &d)?, Kind::Module)),
                 Err(err) if err.is_not_found() => {
@@ -1177,6 +1242,7 @@ impl Releases {
                 }
             }
         }
+        ask("distribution");
         match client.release(spec).await {
             Ok(release) => {
                 let resolved = self.resolved_from_release(spec, &release)?;
@@ -1253,10 +1319,15 @@ impl Releases {
         release: &Resolved,
     ) -> Result<(String, PathBuf)> {
         let label = release.label();
+        self.note(&label, "download", url_redact(&release.url));
         let bytes = fetch(client.http(), &release.url)
             .await
             .with_context(|| format!("fetching {}", release.url))?;
+        self.note(&label, "download", format!("got {} bytes", bytes.len()));
         verify_sha256(&bytes, release.checksum.as_deref(), &label)?;
+        if let Some(checksum) = &release.checksum {
+            self.note(&label, "verify", format!("SHA-256 is {checksum}"));
+        }
 
         let archive_path = run_dir.join(&release.archive_name);
         fs::write(&archive_path, &bytes)
@@ -1267,6 +1338,8 @@ impl Releases {
         let target = run_dir.join(&name);
         // Not directly into the run directory, for the same reason.
         let unpacking = run_dir.join(format!("{name}.unpacking"));
+        let line = format!("{} to {}", archive_path.display(), target.display());
+        self.note(&label, "unpack", line);
         let extracted = cpan_distribution_extractor::extract(&archive_path, &unpacking)
             .with_context(|| format!("unpacking {}", archive_path.display()))?;
         fs::rename(&extracted, &target)
@@ -2648,6 +2721,7 @@ mod tests {
             "mirror-base-url",
             "module",
             "source",
+            "verbose",
         ]
         .map(str::to_string);
         for name in ["download", "look"] {
@@ -2657,7 +2731,6 @@ mod tests {
                 (&[][..], clap::error::ErrorKind::MissingRequiredArgument),
                 (&["Moo", "Moose"], clap::error::ErrorKind::UnknownArgument),
                 (&["Moo", "-n"], clap::error::ErrorKind::UnknownArgument),
-                (&["Moo", "-v"], clap::error::ErrorKind::UnknownArgument),
                 (
                     &["Moo", "--perl", "x"],
                     clap::error::ErrorKind::UnknownArgument,
@@ -2671,6 +2744,36 @@ mod tests {
                 let err = Cli::try_parse_from(argv).unwrap_err();
                 assert_eq!(err.kind(), kind, "{name} {args:?}");
             }
+        }
+    }
+
+    #[test]
+    fn download_and_look_accept_the_verbose_flag() {
+        for (args, expected) in [
+            (&["Moo"][..], false),
+            (&["-v", "Moo"], true),
+            (&["Moo", "--verbose"], true),
+        ] {
+            for name in ["download", "look"] {
+                let argv = [&["upt cpan", name], args].concat();
+                let (Command::Download(args) | Command::Look(args)) = Cli::parse_from(argv).command
+                else {
+                    panic!("{name}");
+                };
+                assert_eq!(args.verbose, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_url_is_shown_without_secrets() {
+        for (url, shown) in [
+            ("https://m/a/B-1.0.tar.gz", "https://m/a/B-1.0.tar.gz"),
+            ("ftp://me:secret@m/cpan", "ftp://me:***@m/cpan"),
+            ("https://m/B.tgz?Signature=secret", "https://m/B.tgz?***"),
+            ("me:secret@m", "an invalid URL"),
+        ] {
+            assert_eq!(url_redact(url), shown);
         }
     }
 
@@ -3175,6 +3278,8 @@ mod tests {
         Releases {
             kind,
             mirror_base_url: "https://m/".to_string(),
+            metacpan_base_url: "https://c/".to_string(),
+            verbose: false,
             source: match packages {
                 Some(_) => CpanSource::Mirror,
                 None => CpanSource::Metacpan,

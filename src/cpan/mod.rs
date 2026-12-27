@@ -1505,10 +1505,13 @@ impl Installer {
         for dep in missing {
             self.install_dep(client, dep).await?;
         }
-        if cpanfile.is_some() {
-            // Before anything is run with the wrong version.
+        if let Some(cpanfile) = cpanfile {
+            // Before anything is run with the wrong version. What configuring leaves need
+            // not have the conflicts that are in the metadata now.
             self.check_installed(&label, pre.iter().chain(more))?;
-            self.check_conflicts(&label, cpanfile.map_or(&[][..], |c| &c.configure.conflicts))?;
+            let meta = Dependencies::from_meta(&dist.distribution_meta);
+            let conflicts = meta.configure.conflicts.iter();
+            self.check_conflicts(&label, conflicts.chain(&cpanfile.configure.conflicts))?;
         }
 
         // --- configure.

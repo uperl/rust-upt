@@ -2310,3 +2310,38 @@ fn cpanfile_conflicts_are_enforced() {
         assert!(ran.stderr.contains(why), "{}", ran.show());
     }
 }
+
+/// Put `here_dist` in `parent`, with these `prereqs` in its metadata, an empty
+/// `cpanfile`, and a script that leaves a file `configured`.
+fn here_with_meta(parent: &Path, prereqs: &str) -> PathBuf {
+    let dir = local_dist(parent, &here_dist());
+    let script = std::fs::read_to_string(dir.join("Makefile.PL")).unwrap();
+    let script = format!("open my $fh, '>', 'configured' or die;\n{script}");
+    std::fs::write(dir.join("Makefile.PL"), script).unwrap();
+    std::fs::write(dir.join("cpanfile"), "").unwrap();
+    let meta = format!(
+        r#"{{"name":"Acme-UPT-Here","version":"1.00","meta-spec":{{"version":2}},
+            "prereqs":{prereqs}}}"#
+    );
+    std::fs::write(dir.join("META.json"), meta).unwrap();
+    dir
+}
+
+#[test]
+fn configure_conflicts_in_metadata_are_checked_before_configuring() {
+    let Some(mirror) = TestMirror::new("meta-conflict", &mock_dists()) else {
+        return;
+    };
+    for (tag, version, ok) in [("bad", "== 1.0", false), ("good", "== 1.5", true)] {
+        let prereqs = format!(
+            r#"{{"configure":{{"requires":{{"Acme::UPT::Configure":"0"}},
+                "conflicts":{{"Acme::UPT::Configure":"{version}"}}}}}}"#
+        );
+        let dir = here_with_meta(&mirror.tmp.path().join(tag), &prereqs);
+        let ran = mirror.run_in(&dir, tag, &["installdeps", "."], &[]);
+        assert_eq!(ran.code, Some(i32::from(!ok)), "{}", ran.show());
+        assert_eq!(dir.join("configured").exists(), ok, "{}", ran.show());
+        let why = "Acme::UPT::Configure (== 1.0) is installed as 1.00";
+        assert_eq!(ran.stderr.contains(why), !ok, "{}", ran.show());
+    }
+}

@@ -33,6 +33,12 @@
 //!   them. A release can be both, when one SPEC needs another: it is then built
 //!   once to be tested, and once to be installed.
 //!
+//! * `upt cpan installdeps <SPEC>...` only installs the prerequisites of each SPEC,
+//!   even if it is current. It is never built, and only configured if its metadata
+//!   does not say that its prerequisites are static. The options are the same, but
+//!   for `--reinstall`, and `--no-test` leaves out the SPEC's own `test`-phase
+//!   prerequisites too. If one SPEC needs another, that is installed for it.
+//!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
 //!   local file, using credentials from `~/.pause` — none of its extra
@@ -141,6 +147,7 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
     match command {
         Command::Install(args) => build(cx, args.build, Goal::Install, args.reinstall),
         Command::Test(args) => build(cx, args, Goal::Test, false),
+        Command::Installdeps(args) => build(cx, args, Goal::InstallDeps, false),
         Command::Upload(args) => upload(cx, args),
     }
 }
@@ -158,8 +165,8 @@ struct Cli {
     command: Command,
 }
 
-/// Options that override the `[cpan]` config section for `upt cpan install` and
-/// `test` (`upt cpan upload` doesn't fetch anything, so it has no use for these).
+/// Options that override the `[cpan]` config section for `upt cpan install`, `test`
+/// and `installdeps` (`upt cpan upload` doesn't fetch anything, so it has no use for these).
 #[derive(Debug, Args)]
 struct CommonArgs {
     /// Where to fetch releases from, overriding `cpan.source`.
@@ -232,6 +239,11 @@ enum Command {
     /// `--try-suggested`).
     Install(InstallArgs),
 
+    /// Install the prerequisites of each SPEC, but do not build, test or install the
+    /// SPEC itself. This is done even if it is already installed. It is configured
+    /// only if that could change what its prerequisites are.
+    Installdeps(BuildArgs),
+
     /// Build and test each SPEC like `install` does, but do not install it. Its
     /// prerequisites, including those of its tests, are installed. It is tested
     /// even if it is already installed.
@@ -256,13 +268,13 @@ struct InstallArgs {
     reinstall: bool,
 }
 
-/// Arguments for both `upt cpan install` and `upt cpan test`.
+/// Arguments for `upt cpan install`, `upt cpan test` and `upt cpan installdeps`.
 #[derive(Debug, Args)]
 struct BuildArgs {
     #[command(flatten)]
     common: CommonArgs,
 
-    /// Modules or distributions to install or test (e.g. `JSON::PP`, `JSON-PP`).
+    /// The modules or distributions this is about (e.g. `JSON::PP`, `JSON-PP`).
     #[arg(value_name = "SPEC", required = true)]
     packages: Vec<String>,
 
@@ -278,7 +290,8 @@ struct BuildArgs {
 
     /// Install without running the test suite first, and without installing
     /// `test`-phase prerequisites. With `upt cpan test`, this is only for
-    /// prerequisites: each SPEC is still tested.
+    /// prerequisites: each SPEC is still tested. With `upt cpan installdeps`, it
+    /// is for those of each SPEC too.
     #[arg(long = "no-test", visible_alias = "no-tests", short = 'n')]
     no_test: bool,
 
@@ -349,8 +362,8 @@ struct UploadArgs {
     check: bool,
 }
 
-/// `upt cpan install` and `upt cpan test`, depending on the `goal`: set up the run
-/// directory, then walk each SPEC through the build pipeline on a Tokio runtime.
+/// `upt cpan install`, `test` and `installdeps`, depending on the `goal`: set up the
+/// run directory, then walk each SPEC through the build pipeline on a Tokio runtime.
 fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result<i32> {
     let resolved = args.common.resolve(cx);
 
@@ -421,7 +434,7 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             mirror_base_url: resolved.mirror_base_url,
             packages,
             started: Mutex::new(HashSet::new()),
-            testing: Mutex::new(None),
+            target: Mutex::new(None),
         };
 
         for spec in &args.packages {
@@ -885,8 +898,8 @@ struct Installer {
     /// Each distribution and what it was built for. One that was tested still has
     /// to be installed if something needs it, and the other way around.
     started: Mutex<HashSet<(String, Goal)>>,
-    /// The distribution being tested right now, until its tests are done.
-    testing: Mutex<Option<String>>,
+    /// The distribution that is being handled right now, and is not to be installed.
+    target: Mutex<Option<String>>,
 }
 
 /// What a distribution is built for.
@@ -895,6 +908,8 @@ enum Goal {
     Install,
     /// To run its tests, and not install it.
     Test,
+    /// To install its prerequisites. It is not built at all.
+    InstallDeps,
 }
 
 /// What a SPEC turned out to be the name of. `Moo` could be either.
@@ -920,8 +935,7 @@ struct Resolved {
 }
 
 impl Installer {
-    /// Install or test one top-level SPEC (a module *or* distribution name). One to
-    /// install is skipped if it is already current, without `--reinstall`.
+    /// Handle one top-level SPEC (a module *or* distribution name). One to install is skipped if it is already current, without `--reinstall`.
     fn build_spec<'a>(
         &'a self,
         client: &'a Client,
@@ -941,11 +955,11 @@ impl Installer {
                 );
                 return Ok(());
             }
-            if self.goal == Goal::Test {
-                *self.testing.lock().unwrap() = Some(resolved.distribution.clone());
+            if self.goal != Goal::Install {
+                *self.target.lock().unwrap() = Some(resolved.distribution.clone());
             }
             let result = self.build_resolved(client, resolved, self.goal).await;
-            *self.testing.lock().unwrap() = None;
+            *self.target.lock().unwrap() = None;
             result
         })
     }
@@ -994,8 +1008,8 @@ impl Installer {
 
     /// Install the distribution that provides `dep.module`, unless it is already
     /// satisfied on the build interpreter's search path or has already been
-    /// installed in this run. The distribution being tested is not installed for
-    /// its own sake, or that of its prerequisites: like in any other cycle, the
+    /// installed in this run. A distribution to test, or to install only the
+    /// prerequisites of, is not installed for its own sake, or that of its prerequisites: like in any other cycle, the
     /// build goes on without, and fails if it cannot do that.
     fn install_dep<'a>(
         &'a self,
@@ -1010,9 +1024,13 @@ impl Installer {
                 .resolve_module(client, &dep.module)
                 .await
                 .with_context(|| format!("resolving prerequisite {}", dep.module))?;
-            if self.testing.lock().unwrap().as_ref() == Some(&resolved.distribution) {
+            if self.target.lock().unwrap().as_ref() == Some(&resolved.distribution) {
+                let why = match self.goal {
+                    Goal::InstallDeps => "is only to have its prerequisites installed",
+                    _ => "is being tested",
+                };
                 eprintln!(
-                    "warning: {} is not installed, because {}-{} is being tested",
+                    "warning: {} is not installed, because {}-{} {why}",
                     dep.module, resolved.distribution, resolved.version
                 );
                 return Ok(());
@@ -1029,7 +1047,7 @@ impl Installer {
             return Ok(());
         }
         // `--no-test` is not about what is there to be tested.
-        let no_test = self.no_test && goal == Goal::Install;
+        let no_test = self.no_test && goal != Goal::Test;
 
         let bytes = fetch(client.http(), &resolved.url)
             .await
@@ -1074,15 +1092,28 @@ impl Installer {
         }
 
         // --- configure.
-        let outcome = logs.run(&dist, "configure")?;
-        let tree = step::prerequisites(&mut dist)?;
-        let prereqs = crate::dist::resolved_prereqs_json(&tree);
-        self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+        // That is all for the sake of the prerequisites if there is nothing to build,
+        // so it is not done if the metadata has them and says they do not change.
+        let is_static = goal == Goal::InstallDeps && !dist.distribution_meta.dynamic_config;
+        let tree = if is_static {
+            Dependencies::from_meta(&dist.distribution_meta)
+        } else {
+            let outcome = logs.run(&dist, "configure")?;
+            let tree = step::prerequisites(&mut dist)?;
+            let prereqs = crate::dist::resolved_prereqs_json(&tree);
+            self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+            tree
+        };
         let missing = self.missing(
             &dist.perl,
             self.resolved_requires(&tree, no_test).into_iter(),
         );
-        self.report(&label, "configure", true, 0, &missing);
+        if is_static {
+            println!("{label}  configure  skipped (static prerequisites)");
+            report_missing(&label, "configure", &missing);
+        } else {
+            self.report(&label, "configure", true, 0, &missing);
+        }
         for dep in missing {
             self.install_dep(client, dep).await?;
         }
@@ -1102,6 +1133,7 @@ impl Installer {
 
         // --- build / test / install.
         let steps: &[&str] = match goal {
+            Goal::InstallDeps => &[],
             Goal::Test => &["build", "test"],
             Goal::Install if no_test => &["build", "install"],
             Goal::Install => &["build", "test", "install"],
@@ -1112,7 +1144,7 @@ impl Installer {
             self.report(&label, step, true, 0, &[]);
         }
 
-        if goal == Goal::Test {
+        if goal != Goal::Install {
             return Ok(());
         }
 
@@ -1333,9 +1365,7 @@ impl Installer {
         } else {
             println!("{label}  {step}  FAILED (exit {code})");
         }
-        if !missing.is_empty() {
-            println!("{label}  {step}  missing: {}", format_missing(missing));
-        }
+        report_missing(label, step, missing);
     }
 }
 
@@ -1690,6 +1720,13 @@ fn verify_sha256(bytes: &[u8], expected: Option<&str>, label: &str) -> Result<()
     }
 }
 
+/// List the prerequisites that `step` found missing, if any.
+fn report_missing(label: &str, step: &str, missing: &[Dependency]) {
+    if !missing.is_empty() {
+        println!("{label}  {step}  missing: {}", format_missing(missing));
+    }
+}
+
 /// Render a missing-prerequisite list as `Foo::Bar (>= 1.0), Baz` — the version
 /// is shown only when it is an actual constraint (not `0` / empty).
 fn format_missing(missing: &[Dependency]) -> String {
@@ -1938,7 +1975,7 @@ mod tests {
             };
             assert_eq!(args.reinstall, expected);
         }
-        for command in ["test", "upload"] {
+        for command in ["test", "installdeps", "upload"] {
             let argv = ["upt cpan", command, "--reinstall", "Moo"];
             let err = Cli::try_parse_from(argv).unwrap_err();
             assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
@@ -1946,7 +1983,7 @@ mod tests {
     }
 
     #[test]
-    fn test_accepts_what_install_does_except_reinstall() {
+    fn the_others_accept_what_install_does_except_reinstall() {
         let cli = command();
         let options = |name: &str| -> Vec<String> {
             cli.find_subcommand(name)
@@ -1955,11 +1992,12 @@ mod tests {
                 .map(|arg| format!("{arg:?}"))
                 .collect()
         };
-        let (mut install, test) = (options("install"), options("test"));
+        let mut install = options("install");
         let count = install.len();
         install.retain(|arg| !arg.contains("\"reinstall\""));
         assert_eq!(install.len(), count - 1);
-        assert_eq!(install, test);
+        assert_eq!(install, options("test"));
+        assert_eq!(install, options("installdeps"));
     }
 
     #[test]
@@ -2382,7 +2420,7 @@ mod tests {
             mirror_base_url: "https://m/".to_string(),
             packages,
             started: Mutex::new(HashSet::new()),
-            testing: Mutex::new(None),
+            target: Mutex::new(None),
         }
     }
 

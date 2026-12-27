@@ -197,6 +197,29 @@ If one `SPEC` is a prerequisite of another, it is installed for that as well. It
 then built twice, and the files of the second build are named
 `<dist>-<version>.attempt-2`.
 
+### `upt cpan installdeps <SPEC>...`
+
+Install the prerequisites of distributions from CPAN, but not the distributions
+themselves, like `cpanm --installdeps`. Each `SPEC` is found, downloaded and unpacked
+like [`upt cpan install`](#upt-cpan-install-spec) does it, and what it needs to be
+configured, built, tested and used is installed, recursively. The `SPEC` itself is
+never built, tested or installed. If a prerequisite cannot be installed, the command
+fails.
+
+A `SPEC` is configured, once its `configure`-phase prerequisites are installed, only
+if that could change its other prerequisites. If its metadata says that they are
+static (`dynamic_config` is false), they are taken from there, and `configure` is
+reported as skipped.
+
+This is done even if the `SPEC` is already installed. Prerequisites that are already
+satisfied are left alone. The options are those of `install`, except that there is no
+`--reinstall`. Unlike with [`upt cpan test`](#upt-cpan-test-spec), `--no-test` (`-n`)
+leaves out the `test`-phase prerequisites of the `SPEC` as well as those of its
+prerequisites, which are then installed untested.
+
+As with `test`, a `SPEC` is not installed for itself or for one of its own
+prerequisites, with a warning, but it is if another `SPEC` needs it.
+
 ### `upt minicpan`
 
 Create or update a minimal local CPAN mirror, to install from without a network.

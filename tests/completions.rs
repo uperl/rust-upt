@@ -93,6 +93,8 @@ const WORDS: &[&str] = &[
     // Nested subcommands.
     "install",
     "installdeps",
+    "download",
+    "look",
     "upload",
     "exec",
     "register",

@@ -86,6 +86,7 @@ const WORDS: &[&str] = &[
     "metacpan",
     "dist",
     "cpan",
+    "minicpan",
     "perl",
     "perlbuild",
     "patchperl",
@@ -127,6 +128,10 @@ const OPTIONS: &[&str] = &[
     "verbose",
     "module",
     "dist",
+    "directory",
+    "prune-only",
+    "prune-dry-run",
+    "prune-all",
     "tarball-dir",
     "patchlevel",
 ];

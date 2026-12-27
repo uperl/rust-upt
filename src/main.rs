@@ -17,6 +17,7 @@ mod dist;
 mod external;
 mod json;
 mod metacpan;
+mod minicpan;
 mod patchperl;
 mod paths;
 mod pathsearch;

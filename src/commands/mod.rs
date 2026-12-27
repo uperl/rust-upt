@@ -83,6 +83,14 @@ pub static BUILTINS: &[Builtin] = &[
         command: crate::cpan::command,
     },
     Builtin {
+        name: "minicpan",
+        summary: "Create or update a minimal local CPAN mirror",
+        legacy_name: None,
+        help: None,
+        run: crate::minicpan::run,
+        command: crate::minicpan::command,
+    },
+    Builtin {
         name: "perl",
         summary: "Run perl through a configured perl-wrapper",
         legacy_name: None,

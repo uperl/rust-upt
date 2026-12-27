@@ -1,0 +1,788 @@
+//! Integration tests for `upt minicpan`.
+//!
+//! The upstream is a small synthetic mirror in a directory, reached with a
+//! `file://` URL or through a throwaway HTTP server. The config names a dead host
+//! as the CPAN mirror, so nothing here gets to the real one.
+//!
+//! Installing from the result requires `perl`, `make` and `tar` on `PATH`, and
+//! `cpanm` for the part about that; those are skipped otherwise.
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use cpan_packagedetails::{Entry, PackageDetails};
+
+const INDEX: &str = "modules/02packages.details.txt.gz";
+
+/// A self-deleting scratch directory under the system temp dir.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An upstream, a home directory and a mirror to be.
+struct Fixture {
+    tmp: TempDir,
+    upstream: PathBuf,
+    mirror: PathBuf,
+}
+
+/// How a command went.
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Ran {
+    fn new(cmd: &mut Command) -> Self {
+        let out = cmd.output().expect("run the command");
+        Ran {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    fn show(&self) -> String {
+        format!("{:?}\n{}\n{}", self.code, self.stdout, self.stderr)
+    }
+
+    /// Assert that the command failed, and mentions `what` on standard error.
+    fn failed(&self, what: &str) {
+        assert_eq!(self.code, Some(1), "{}", self.show());
+        assert!(self.stderr.contains(what), "{what}: {}", self.show());
+    }
+
+    /// Assert that this many archives were downloaded, reused and pruned.
+    fn counts(&self, downloaded: usize, reused: usize, pruned: usize) {
+        assert_eq!(self.code, Some(0), "{}", self.show());
+        let total = downloaded + reused;
+        let start = format!("archives: {total} ({downloaded} downloaded, ");
+        let end = format!("; {reused} reused; {pruned} pruned)");
+        let found = self
+            .stdout
+            .lines()
+            .any(|line| line.starts_with(&start) && line.ends_with(&end));
+        assert!(found, "{start}...{end}: {}", self.show());
+    }
+}
+
+fn gz(content: &str) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    encoder.write_all(content.as_bytes()).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn file_url(dir: &Path) -> String {
+    reqwest::Url::from_file_path(dir).unwrap().to_string()
+}
+
+/// The files under `dir`, by their path relative to it.
+fn files(dir: &Path) -> BTreeSet<String> {
+    fn walk(root: &Path, dir: &Path, found: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, found);
+            } else {
+                let path = path.strip_prefix(root).unwrap();
+                found.insert(path.to_str().unwrap().replace('\\', "/"));
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    walk(dir, dir, &mut found);
+    found
+}
+
+const ONE: &str = "A/AC/ACME/One-1.00.tar.gz";
+const TWO: &str = "A/AC/ACME/Two-1.00.tgz";
+const TWO_NEW: &str = "A/AC/ACME/Two-1.01.tgz";
+const ZIP: &str = "B/BO/BOB/sub/Zip-1.00.zip";
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("upt-minicpan-it-{tag}-{}-{nanos}", std::process::id());
+        let tmp = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(tmp.join("home")).unwrap();
+        std::fs::write(
+            tmp.join("config.toml"),
+            "[cpan]\nmirror-base-url = \"http://127.0.0.1:1/\"\n",
+        )
+        .unwrap();
+        Fixture {
+            upstream: tmp.join("upstream"),
+            mirror: tmp.join("mirror"),
+            tmp: TempDir(tmp),
+        }
+    }
+
+    /// One with the usual upstream: `ONE` has two packages, and there is an
+    /// archive that the index does not have.
+    fn usual(tag: &str) -> Self {
+        let fixture = Fixture::new(tag);
+        fixture.archive(ONE);
+        fixture.archive(TWO);
+        write(
+            &fixture.upstream.join("authors/id").join(ZIP),
+            b"PK\x03\x04 PK\x05\x06",
+        );
+        fixture.archive("A/AC/ACME/One-0.99.tar.gz");
+        fixture.index(&[("One", ONE), ("One::More", ONE), ("Two", TWO), ("Zip", ZIP)]);
+        fixture
+    }
+
+    /// Put an archive in the upstream.
+    fn archive(&self, path: &str) {
+        write(&self.upstream.join("authors/id").join(path), &gz(path));
+    }
+
+    /// Give the upstream an index with these packages and archives.
+    fn index(&self, packages: &[(&str, &str)]) {
+        let mut index = PackageDetails::new();
+        for (package, path) in packages {
+            let entry = Entry::new(*package, Some("1.00".to_string()), *path);
+            index.add_entry(entry).unwrap();
+        }
+        write(&self.upstream.join(INDEX), &index.to_gz_bytes().unwrap());
+    }
+
+    fn upt(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        cmd.arg("--config").arg(self.tmp.0.join("config.toml"));
+        self.offline(&mut cmd);
+        cmd
+    }
+
+    /// Keep `cmd` away from the user's files and the network.
+    fn offline(&self, cmd: &mut Command) {
+        let home = self.tmp.0.join("home");
+        for name in ["XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
+            cmd.env(name, home.join(name));
+        }
+        cmd.env("HOME", &home).env("no_proxy", "127.0.0.1");
+        for name in ["http_proxy", "https_proxy", "all_proxy"] {
+            cmd.env(name, "http://127.0.0.1:1/");
+        }
+        for name in [
+            "PERL5LIB",
+            "PERLLIB",
+            "PERL_MM_OPT",
+            "PERL_MB_OPT",
+            "PERL_LOCAL_LIB_ROOT",
+            "PERL_CPANM_OPT",
+            "PERL_CPANM_HOME",
+        ] {
+            cmd.env_remove(name);
+        }
+    }
+
+    /// Run `upt minicpan` with `args` for the mirror.
+    fn minicpan(&self, args: &[&str]) -> Ran {
+        let mut cmd = self.upt();
+        cmd.arg("minicpan").args(args).arg("--directory");
+        Ran::new(cmd.arg(&self.mirror))
+    }
+
+    fn update_from(&self, upstream: &str) -> Ran {
+        self.minicpan(&["--mirror-base-url", upstream])
+    }
+
+    fn update(&self) -> Ran {
+        self.update_with(&[])
+    }
+
+    fn update_with(&self, args: &[&str]) -> Ran {
+        let upstream = file_url(&self.upstream);
+        self.minicpan(&[&["--mirror-base-url", upstream.as_str()], args].concat())
+    }
+
+    fn in_mirror(&self, path: &str) -> PathBuf {
+        self.mirror.join("authors/id").join(path)
+    }
+
+    /// Assert that the mirror has the upstream's index and exactly these archives.
+    fn has(&self, archives: &[&str]) {
+        let read = |dir: &Path| std::fs::read(dir.join(INDEX)).unwrap();
+        assert!(read(&self.mirror) == read(&self.upstream), "another index");
+        self.has_archives(archives);
+    }
+
+    fn has_archives(&self, archives: &[&str]) {
+        let expected: BTreeSet<String> = archives.iter().map(|path| path.to_string()).collect();
+        assert_eq!(files(&self.mirror.join("authors/id")), expected);
+    }
+}
+
+#[test]
+fn has_only_the_index_and_its_archives() {
+    let fixture = Fixture::usual("create");
+    let ran = fixture.update();
+    ran.counts(3, 0, 0);
+    fixture.has(&[ONE, TWO, ZIP]);
+    let one = std::fs::read(fixture.in_mirror(ONE)).unwrap();
+    assert_eq!(one, gz(ONE));
+
+    // Nothing of the update is left, except for what the next one needs.
+    let state = files(&fixture.mirror.join(".upt-minicpan"));
+    let expected = ["lock", "state.json"].map(str::to_string);
+    assert_eq!(state, BTreeSet::from(expected));
+    assert_eq!(files(&fixture.mirror).len(), 3 + 1 + 2);
+}
+
+#[test]
+fn updates_incrementally() {
+    let fixture = Fixture::usual("update");
+    fixture.update().counts(3, 0, 0);
+    // Not one of the mirror's, so it is not to be removed.
+    let own = "A/AC/ACME/One-0.98.tar.gz";
+    write(&fixture.in_mirror(own), &gz("mine"));
+    write(&fixture.mirror.join("RECENT"), b"mine");
+
+    // What is there is not even looked for upstream.
+    std::fs::remove_file(fixture.upstream.join("authors/id").join(ONE)).unwrap();
+    fixture.update().counts(0, 3, 0);
+    fixture.has(&[ONE, TWO, ZIP, own]);
+
+    // A release replaces another, and one is gone with its directories.
+    fixture.archive(TWO_NEW);
+    fixture.index(&[("One", ONE), ("Two", TWO_NEW)]);
+    fixture.update().counts(1, 1, 2);
+    fixture.has(&[ONE, TWO_NEW, own]);
+    assert!(!fixture.mirror.join("authors/id/B").exists());
+    assert!(fixture.mirror.join("RECENT").exists());
+}
+
+/// Such as by a tool like `CPAN::Mini`.
+#[test]
+fn takes_over_archives_that_are_there() {
+    let fixture = Fixture::usual("adopt");
+    write(&fixture.in_mirror(ONE), &gz(ONE));
+    let whole = gz(TWO);
+    write(&fixture.in_mirror(TWO), &whole[..whole.len() / 2]);
+    let old = "A/AC/ACME/Old-1.00.tar.gz";
+    write(&fixture.in_mirror(old), &gz(old));
+    fixture.update().counts(2, 1, 0);
+    fixture.has(&[ONE, TWO, ZIP, old]);
+    assert_eq!(std::fs::read(fixture.in_mirror(TWO)).unwrap(), whole);
+
+    // From here on, those are the mirror's.
+    fixture.index(&[("Zip", ZIP)]);
+    fixture.update().counts(0, 1, 2);
+    fixture.has(&[ZIP, old]);
+}
+
+#[test]
+fn replaces_archives_that_were_damaged() {
+    let fixture = Fixture::usual("damaged");
+    fixture.update().counts(3, 0, 0);
+    std::fs::write(fixture.in_mirror(ONE), "").unwrap();
+    std::fs::remove_file(fixture.in_mirror(TWO)).unwrap();
+    fixture.update().counts(2, 1, 0);
+    assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), gz(ONE));
+    fixture.has(&[ONE, TWO, ZIP]);
+}
+
+#[test]
+fn a_failed_update_leaves_the_old_mirror() {
+    let fixture = Fixture::usual("failed");
+    fixture.update().counts(3, 0, 0);
+    let index = std::fs::read(fixture.mirror.join(INDEX)).unwrap();
+
+    // One archive is new, one is missing, and the others are obsolete.
+    let new = "C/CA/CAROL/New-1.00.tar.gz";
+    fixture.archive(new);
+    fixture.index(&[("Two", TWO_NEW), ("New", new)]);
+    let unchanged = || {
+        assert_eq!(std::fs::read(fixture.mirror.join(INDEX)).unwrap(), index);
+        fixture.has_archives(&[ONE, TWO, ZIP, new]);
+    };
+    fixture.update().failed(TWO_NEW);
+    unchanged();
+
+    // Nor is what is no archive, or not all of one, good enough.
+    let upstream = fixture.upstream.join("authors/id").join(TWO_NEW);
+    let whole = gz(TWO_NEW);
+    for bad in [&b"<html>Sorry</html>"[..], &whole[..whole.len() - 1]] {
+        std::fs::write(&upstream, bad).unwrap();
+        fixture.update().failed(TWO_NEW);
+        unchanged();
+    }
+
+    // The next one goes on from there. It also remembers what it got in vain.
+    let other = "D/DA/DAVE/Other-1.00.tar.gz";
+    fixture.archive(other);
+    fixture.index(&[("Two", TWO), ("Other", other)]);
+    fixture.update().counts(1, 1, 3);
+    fixture.has(&[TWO, other]);
+}
+
+#[test]
+fn an_unusable_index_changes_nothing() {
+    let fixture = Fixture::usual("index");
+    fixture.update().counts(3, 0, 0);
+    let before = files(&fixture.mirror);
+    let whole = std::fs::read(fixture.upstream.join(INDEX)).unwrap();
+    let index = |bytes: &[u8]| std::fs::write(fixture.upstream.join(INDEX), bytes).unwrap();
+
+    index(&whole[..whole.len() - 1]);
+    fixture.update().failed("package index");
+    fixture.index(&[]);
+    fixture.update().failed("no packages");
+    fixture.index(&[("One", "../../../escaped.tar.gz")]);
+    fixture.update().failed("unsafe archive path");
+    std::fs::remove_file(fixture.upstream.join(INDEX)).unwrap();
+    fixture.update().failed("package index");
+
+    let mut after = files(&fixture.mirror);
+    after.retain(|path| !path.starts_with(".upt-minicpan/staging/"));
+    assert_eq!(after, before);
+    index(&whole);
+    fixture.update().counts(0, 3, 0);
+}
+
+#[test]
+fn pruning_that_failed_is_tried_again() {
+    let fixture = Fixture::usual("prune");
+    fixture.update().counts(3, 0, 0);
+    fixture.index(&[("One", ONE)]);
+
+    // A directory in place of the file is something that cannot be removed.
+    let two = fixture.in_mirror(TWO);
+    std::fs::remove_file(&two).unwrap();
+    write(&two.join("x"), b"");
+    let ran = fixture.update();
+    ran.failed("1 obsolete files could not be removed");
+    ran.failed(TWO);
+    // The mirror itself is up to date.
+    fixture.has(&[ONE, &format!("{TWO}/x")]);
+
+    // The index is still the same.
+    std::fs::remove_dir_all(&two).unwrap();
+    std::fs::write(&two, gz(TWO)).unwrap();
+    fixture.update().counts(0, 1, 1);
+    fixture.has(&[ONE]);
+    fixture.update().counts(0, 1, 0);
+}
+
+impl Ran {
+    /// Assert that the command succeeded, with exactly these lines after the ones
+    /// about the mirror and the upstream.
+    fn lines(&self, expected: &[&str]) {
+        assert_eq!(self.code, Some(0), "{}", self.show());
+        let about = |line: &&str| line.starts_with("mirror: ") || line.starts_with("upstream: ");
+        let lines: Vec<&str> = self.stdout.lines().skip_while(about).collect();
+        assert_eq!(lines, expected, "{}", self.show());
+    }
+}
+
+/// A mirror for which `TWO` and `ZIP` are obsolete according to its own index, as
+/// the update to that was only a dry run for pruning.
+fn unpruned(tag: &str) -> Fixture {
+    let fixture = Fixture::usual(tag);
+    fixture.update().counts(3, 0, 0);
+    fixture.index(&[("One", ONE)]);
+    let ran = fixture.update_with(&["--prune-dry-run"]);
+    let two = format!("would prune: authors/id/{TWO}");
+    let zip = format!("would prune: authors/id/{ZIP}");
+    ran.lines(&[
+        &two,
+        &zip,
+        "archives: 1 (0 downloaded, 0 B; 1 reused; 2 to prune)",
+    ]);
+    // The rest of the update was real.
+    fixture.has(&[ONE, TWO, ZIP]);
+    fixture
+}
+
+#[test]
+fn prune_only_goes_by_the_index_in_the_mirror() {
+    let fixture = unpruned("only");
+    // Of no concern to this, and there is nothing to get it from either.
+    let index = std::fs::read(fixture.mirror.join(INDEX)).unwrap();
+    std::fs::remove_dir_all(&fixture.upstream).unwrap();
+    let own = "A/AC/ACME/Own-1.00.tar.gz";
+    write(&fixture.in_mirror(own), b"mine");
+
+    // With both, nothing at all is written.
+    let state = || std::fs::read(fixture.mirror.join(".upt-minicpan/state.json")).unwrap();
+    let before = (files(&fixture.mirror), state());
+    let two = format!("would prune: authors/id/{TWO}");
+    let zip = format!("would prune: authors/id/{ZIP}");
+    for _ in 0..2 {
+        let ran = fixture.minicpan(&["--prune-only", "--prune-dry-run"]);
+        ran.lines(&[&two, &zip, "archives: 1 (2 to prune)"]);
+        assert!((files(&fixture.mirror), state()) == before);
+    }
+
+    let ran = fixture.minicpan(&["--prune-only"]);
+    ran.lines(&["archives: 1 (2 pruned)"]);
+    fixture.has_archives(&[ONE, own]);
+    assert!(std::fs::read(fixture.mirror.join(INDEX)).unwrap() == index);
+    let ran = fixture.minicpan(&["--prune-only"]);
+    ran.lines(&["archives: 1 (0 pruned)"]);
+}
+
+#[test]
+fn prune_only_takes_a_mirror() {
+    let fixture = Fixture::usual("none");
+    std::fs::create_dir_all(&fixture.mirror).unwrap();
+    std::fs::write(fixture.mirror.join("mine"), "").unwrap();
+    for args in [
+        &["--prune-only"][..],
+        &["--prune-only", "--prune-dry-run"],
+        &["--prune-only", "--prune-all"],
+    ] {
+        fixture.minicpan(args).failed("mirror");
+        assert_eq!(files(&fixture.mirror), BTreeSet::from(["mine".to_string()]));
+        assert!(!fixture.mirror.join(".upt-minicpan").exists());
+    }
+    let ran = fixture.update_with(&["--prune-only"]);
+    assert_eq!(ran.code, Some(2), "{}", ran.show());
+}
+
+#[test]
+fn prune_all_removes_what_is_not_part_of_the_mirror() {
+    let fixture = unpruned("all");
+    let old = "authors/id/A/AC/ACME/Old-1.00.tar.gz";
+    for path in ["authors/01mailrc.txt.gz", old, "modules/x/y"] {
+        write(&fixture.mirror.join(path), b"mine");
+    }
+    std::fs::create_dir(fixture.mirror.join("authors/empty")).unwrap();
+    // The rest is of no concern to it.
+    let rest = ["RECENT", "x/authors/y", "authors.txt"];
+    for path in rest {
+        write(&fixture.mirror.join(path), b"mine");
+    }
+    let before = files(&fixture.mirror);
+
+    // This is not --prune-only: there is an update to a release that is new.
+    let new = "C/CA/CAROL/New-1.00.tar.gz";
+    fixture.archive(new);
+    fixture.index(&[("One", ONE), ("New", new)]);
+    let ran = fixture.update_with(&["--prune-all", "--prune-dry-run"]);
+    let two = format!("would prune: authors/id/{TWO}");
+    let zip = format!("would prune: authors/id/{ZIP}");
+    let size = gz(new).len();
+    ran.lines(&[
+        &two,
+        &zip,
+        "would prune: authors/01mailrc.txt.gz",
+        "would prune: authors/empty/",
+        &format!("would prune: {old}"),
+        "would prune: modules/x/y",
+        "would prune: modules/x/",
+        &format!("archives: 2 (1 downloaded, {size} B; 1 reused; 2 to prune)"),
+        "untracked: 3 to prune",
+    ]);
+    let mut expected = before;
+    expected.insert(format!("authors/id/{new}"));
+    assert_eq!(files(&fixture.mirror), expected);
+
+    let ran = fixture.update_with(&["--prune-all"]);
+    ran.lines(&[
+        "archives: 2 (0 downloaded, 0 B; 2 reused; 2 pruned)",
+        "untracked: 3 pruned",
+    ]);
+    fixture.has(&[ONE, new]);
+    let expected = [
+        ".upt-minicpan/lock",
+        ".upt-minicpan/state.json",
+        &format!("authors/id/{ONE}"),
+        &format!("authors/id/{new}"),
+        INDEX,
+    ];
+    let expected = expected.iter().chain(&rest).map(|path| path.to_string());
+    assert_eq!(files(&fixture.mirror), expected.collect());
+    assert!(!fixture.mirror.join("modules/x").exists());
+    assert!(!fixture.mirror.join("authors/empty").exists());
+
+    write(&fixture.mirror.join("modules/06perms.txt"), b"mine");
+    let ran = fixture.minicpan(&["--prune-only", "--prune-all"]);
+    ran.lines(&["archives: 2 (0 pruned)", "untracked: 1 pruned"]);
+    fixture.update().counts(0, 2, 0);
+}
+
+/// Without a list of what `upt` put there, everything the index has is kept.
+#[test]
+fn prune_all_for_a_mirror_from_another_tool() {
+    let mut fixture = Fixture::usual("other");
+    fixture.mirror = fixture.upstream.clone();
+    let ran = fixture.minicpan(&["--prune-only"]);
+    ran.lines(&["archives: 3 (0 pruned)"]);
+    let ran = fixture.minicpan(&["--prune-only", "--prune-all"]);
+    ran.lines(&["archives: 3 (0 pruned)", "untracked: 1 pruned"]);
+    fixture.has_archives(&[ONE, TWO, ZIP]);
+}
+
+#[test]
+fn nothing_is_pruned_if_the_update_fails() {
+    let fixture = unpruned("unfinished");
+    let other = fixture.mirror.join("modules/06perms.txt");
+    write(&other, b"mine");
+    fixture.index(&[("One", ONE), ("Two", TWO_NEW)]);
+    fixture.update_with(&["--prune-all"]).failed(TWO_NEW);
+    fixture.has_archives(&[ONE, TWO, ZIP]);
+    assert!(other.exists());
+}
+
+#[test]
+fn prune_all_refuses_to_remove_the_upstream() {
+    let mut fixture = Fixture::usual("inside");
+    fixture.update().counts(3, 0, 0);
+    let inside = fixture.mirror.join("modules/upstream");
+    std::fs::rename(&fixture.upstream, &inside).unwrap();
+    fixture.upstream = inside;
+    let ran = fixture.update_with(&["--prune-all"]);
+    ran.failed("the upstream is in the mirror's `modules`");
+    assert!(fixture.upstream.join(INDEX).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_all_does_not_follow_symbolic_links() {
+    let fixture = Fixture::usual("links");
+    // One that is needed, and one that is not.
+    let archives = fixture.tmp.0.join("elsewhere");
+    let other = fixture.tmp.0.join("other");
+    write(&archives.join("mine"), b"mine");
+    write(&other.join("mine"), b"mine");
+    std::fs::create_dir_all(fixture.mirror.join("authors")).unwrap();
+    let link = |to: &Path, at: &str| {
+        std::os::unix::fs::symlink(to, fixture.mirror.join(at)).unwrap();
+    };
+    link(&archives, "authors/id");
+    fixture.update().counts(3, 0, 0);
+    link(&other, "modules/other");
+    let ran = fixture.update_with(&["--prune-all"]);
+    ran.lines(&[
+        "archives: 3 (0 downloaded, 0 B; 3 reused; 0 pruned)",
+        "untracked: 1 pruned",
+    ]);
+    fixture.has(&[ONE, TWO, ZIP, "mine"]);
+    assert!(!fixture.mirror.join("modules/other").is_symlink());
+    assert!(other.join("mine").exists());
+}
+
+#[test]
+fn one_update_at_a_time() {
+    let fixture = Fixture::usual("lock");
+    fixture.update().counts(3, 0, 0);
+    let path = fixture.mirror.join(".upt-minicpan/lock");
+    let lock = std::fs::File::open(path).unwrap();
+    lock.lock().unwrap();
+    fixture.update().failed("already being updated");
+    for args in [&["--prune-only"][..], &["--prune-only", "--prune-dry-run"]] {
+        fixture.minicpan(args).failed("already being updated");
+    }
+    drop(lock);
+    fixture.update().counts(0, 3, 0);
+}
+
+#[test]
+fn does_not_update_from_itself() {
+    let fixture = Fixture::usual("itself");
+    fixture.update().counts(3, 0, 0);
+    for upstream in [
+        file_url(&fixture.mirror),
+        fixture.mirror.display().to_string(),
+    ] {
+        fixture.update_from(&upstream).failed("its own upstream");
+    }
+    fixture.has(&[ONE, TWO, ZIP]);
+}
+
+/// The configured mirror, a local path or URL as the override, and HTTP.
+#[test]
+fn upstream_selection() {
+    let fixture = Fixture::usual("upstream");
+    let mut cmd = fixture.upt();
+    cmd.args(["minicpan", "--directory"]).arg(&fixture.mirror);
+    Ran::new(&mut cmd).failed("http://127.0.0.1:1");
+
+    // Not affected by where `upt cpan` gets releases from.
+    let config = format!(
+        "[cpan]\nsource = \"metacpan\"\nmirror-base-url = {:?}\n",
+        file_url(&fixture.upstream)
+    );
+    std::fs::write(fixture.tmp.0.join("config.toml"), config).unwrap();
+    Ran::new(&mut cmd).counts(3, 0, 0);
+
+    std::fs::remove_dir_all(&fixture.mirror).unwrap();
+    let path = fixture.upstream.display().to_string();
+    fixture.update_from(&path).counts(3, 0, 0);
+
+    std::fs::remove_dir_all(&fixture.mirror).unwrap();
+    let base = serve(fixture.upstream.clone());
+    fixture.update_from(&base).counts(3, 0, 0);
+    fixture.has(&[ONE, TWO, ZIP]);
+    std::fs::remove_file(fixture.upstream.join("authors/id").join(TWO)).unwrap();
+    fixture.update_from(&base).counts(0, 3, 0);
+    std::fs::remove_file(fixture.in_mirror(TWO)).unwrap();
+    fixture.update_from(&base).failed("HTTP 404");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_default_directory_is_in_the_home_directory() {
+    let mut fixture = Fixture::usual("default");
+    let mut cmd = fixture.upt();
+    cmd.args(["minicpan", "--mirror-base-url"]);
+    Ran::new(cmd.arg(file_url(&fixture.upstream))).counts(3, 0, 0);
+    fixture.mirror = fixture.tmp.0.join("home/minicpan");
+    fixture.has(&[ONE, TWO, ZIP]);
+}
+
+/// Serve the files in `dir` over HTTP; returns the base URL.
+fn serve(dir: PathBuf) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines
+                .next()
+                .unwrap_or(Ok(String::new()))
+                .unwrap_or_default();
+            while lines
+                .next()
+                .is_some_and(|line| line.is_ok_and(|l| !l.is_empty()))
+            {}
+            let path = request.split(' ').nth(1).unwrap_or("/");
+            let (status, body) = match std::fs::read(dir.join(path.trim_start_matches('/'))) {
+                Ok(body) => ("200 OK", body),
+                Err(_) => ("404 Not Found", Vec::new()),
+            };
+            let length = body.len();
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    base
+}
+
+fn tool_available(bin: &str) -> bool {
+    let out = Command::new(bin).arg("--version").output();
+    out.is_ok_and(|out| out.status.success())
+}
+
+/// Give the upstream a release of `Acme-Mini-<leaf>` that can be installed.
+fn release(fixture: &Fixture, leaf: &str, prereqs: &[&str]) -> (String, String) {
+    let name = format!("Acme-Mini-{leaf}-1.00");
+    let src = fixture.tmp.0.join("src");
+    let module = format!("Acme::Mini::{leaf}");
+    let requires: Vec<String> = prereqs.iter().map(|m| format!("\"{m}\":\"0\"")).collect();
+    let requires = requires.join(",");
+    let perl = requires.replace(':', "=>").replace("=>=>", "::");
+    for (file, content) in [
+        (
+            "Makefile.PL".to_string(),
+            format!(
+                "use ExtUtils::MakeMaker;\n\
+                 WriteMakefile(NAME => '{module}', VERSION => '1.00', PREREQ_PM => {{{perl}}});\n"
+            ),
+        ),
+        (
+            "META.json".to_string(),
+            format!(
+                "{{\"name\":\"Acme-Mini-{leaf}\",\"version\":\"1.00\",\"dynamic_config\":0,\
+                 \"abstract\":\"x\",\"author\":[\"x\"],\"license\":[\"perl_5\"],\
+                 \"generated_by\":\"x\",\"release_status\":\"stable\",\
+                 \"meta-spec\":{{\"version\":2}},\"prereqs\":{{\
+                 \"configure\":{{\"requires\":{{\"ExtUtils::MakeMaker\":\"0\"}}}},\
+                 \"runtime\":{{\"requires\":{{{requires}}}}}}}}}"
+            ),
+        ),
+        (
+            format!("lib/Acme/Mini/{leaf}.pm"),
+            format!("package {module};\nour $VERSION = '1.00';\n1;\n"),
+        ),
+        (
+            "t/load.t".to_string(),
+            format!("use Test::More tests => 1;\nuse_ok('{module}');\n"),
+        ),
+    ] {
+        write(&src.join(&name).join(file), content.as_bytes());
+    }
+    let path = format!("A/AC/ACME/{name}.tar.gz");
+    let archive = fixture.upstream.join("authors/id").join(&path);
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    let mut tar = Command::new("tar");
+    tar.arg("-czf").arg(&archive).arg("-C").arg(&src).arg(&name);
+    let ran = Ran::new(&mut tar);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    (module, path)
+}
+
+/// Both clients get by with what the mirror has, and nothing else.
+#[test]
+fn clients_can_install_from_the_mirror_alone() {
+    if ["perl", "make", "tar"].iter().any(|t| !tool_available(t)) {
+        eprintln!("skipping: `perl`, `make` or `tar` not on PATH");
+        return;
+    }
+    let fixture = Fixture::new("install");
+    let releases = [
+        release(&fixture, "Top", &["Acme::Mini::Middle"]),
+        release(&fixture, "Middle", &["Acme::Mini::Base"]),
+        release(&fixture, "Base", &[]),
+    ];
+    let packages: Vec<(&str, &str)> = releases
+        .iter()
+        .map(|(module, path)| (module.as_str(), path.as_str()))
+        .collect();
+    fixture.index(&packages);
+    fixture.update().counts(3, 0, 0);
+    std::fs::remove_dir_all(&fixture.upstream).unwrap();
+    let mirror = file_url(&fixture.mirror);
+    let installed = |base: &Path, ran: &Ran| {
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        for leaf in ["Top", "Middle", "Base"] {
+            let module = base.join(format!("lib/perl5/Acme/Mini/{leaf}.pm"));
+            assert!(module.is_file(), "{leaf}: {}", ran.show());
+        }
+    };
+
+    let base = fixture.tmp.0.join("by-upt");
+    let config = format!(
+        "[cpan]\nsource = \"mirror\"\nmirror-base-url = {mirror:?}\n\
+         metacpan-base-url = \"http://127.0.0.1:1/\"\n\
+         [perl]\ndefault = \"itest\"\n\
+         [perl.itest]\nperl = \"perl\"\ninstall-base = {base:?}\nlib = [{:?}]\n",
+        base.join("lib/perl5")
+    );
+    std::fs::write(fixture.tmp.0.join("config.toml"), config).unwrap();
+    let mut cmd = fixture.upt();
+    let ran = Ran::new(cmd.args(["cpan", "install", "Acme::Mini::Top"]));
+    installed(&base, &ran);
+
+    if !tool_available("cpanm") {
+        eprintln!("skipping the part about cpanm: not on PATH");
+        return;
+    }
+    let base = fixture.tmp.0.join("by-cpanm");
+    let mut cmd = Command::new("cpanm");
+    fixture.offline(&mut cmd);
+    cmd.args(["--mirror", &mirror, "--mirror-only", "--local-lib"]);
+    let ran = Ran::new(cmd.arg(&base).arg("Acme::Mini::Top"));
+    installed(&base, &ran);
+}

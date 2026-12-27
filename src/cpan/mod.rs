@@ -586,7 +586,7 @@ async fn upload_to_pause(
 /// The HTTP client that `install` uses for everything. A redirect cannot take it
 /// from `https` to `http`: what a mirror serves has no checksum to verify, so the
 /// connection is all that protects it.
-fn http_client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     let policy = Policy::custom(|attempt| {
         let secure = attempt.previous().iter().any(|url| url.scheme() == "https");
         if secure && attempt.url().scheme() != "https" {
@@ -612,22 +612,21 @@ async fn load_mirror_index(client: &Client, mirror_base_url: &str) -> Result<Pac
         "{}/modules/02packages.details.txt.gz",
         mirror_base_url.trim_end_matches('/')
     );
-    let bytes = fetch(client, &url).await?;
+    let bytes = fetch(client.http(), &url).await?;
     PackageDetails::load_bytes(&bytes).with_context(|| format!("parsing {url}"))
 }
 
-/// Fetch `url`'s bytes. `http(s)://` goes through `client`; `file://` is read
+/// Fetch `url`'s bytes. `http(s)://` goes through `http`; `file://` is read
 /// straight off the local filesystem; `ftp://` uses a small built-in
 /// anonymous-passive FTP client. `ftps://` is not supported.
-async fn fetch(client: &Client, url: &str) -> Result<Vec<u8>> {
+pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
     if let Some(path) = file_url_path(url)? {
         return std::fs::read(&path).with_context(|| format!("reading {}", path.display()));
     }
     if url.starts_with("ftp://") {
         return fetch_ftp(url).with_context(|| format!("fetching {url}"));
     }
-    let response = client
-        .http()
+    let response = http
         .get(url)
         .send()
         .await
@@ -646,7 +645,7 @@ async fn fetch(client: &Client, url: &str) -> Result<Vec<u8>> {
 /// The local path a `file:` URL points at, or `None` for any other scheme. A
 /// `file://` URL with a remote host (or one that is otherwise not a local path)
 /// is an error.
-fn file_url_path(url: &str) -> Result<Option<PathBuf>> {
+pub(crate) fn file_url_path(url: &str) -> Result<Option<PathBuf>> {
     if !url.starts_with("file:") {
         return Ok(None);
     }
@@ -1014,7 +1013,7 @@ impl Installer {
         // `--no-test` is not about what is there to be tested.
         let no_test = self.no_test && goal == Goal::Install;
 
-        let bytes = fetch(client, &resolved.url)
+        let bytes = fetch(client.http(), &resolved.url)
             .await
             .with_context(|| format!("fetching {}", resolved.url))?;
         verify_sha256(&bytes, resolved.checksum.as_deref(), &label)?;
@@ -1778,7 +1777,7 @@ mod tests {
         let secret = "user:hush@127.0.0.1";
         let insecure = redirect(&format!("http://{secret}:{plain}/hush?sig=hush#hush"));
         let port = serve(tls.clone(), vec![insecure.clone()]);
-        let direct = fetch(&client, &format!("https://localhost:{port}/x")).await;
+        let direct = fetch(client.http(), &format!("https://localhost:{port}/x")).await;
         let err = format!("{:#}", direct.unwrap_err());
         assert!(
             err.contains("refusing an insecure redirect to http on 127.0.0.1"),
@@ -1798,7 +1797,7 @@ mod tests {
             tls.clone(),
             vec![redirect(&format!("https://localhost:{first}/x"))],
         );
-        let indirect = fetch(&client, &format!("https://localhost:{port}/x")).await;
+        let indirect = fetch(client.http(), &format!("https://localhost:{port}/x")).await;
         let err = format!("{:#}", indirect.unwrap_err());
         assert!(
             err.contains("refusing an insecure redirect to http on 127.0.0.1"),
@@ -1812,7 +1811,7 @@ mod tests {
             let last = serve(tls.clone(), vec![response.to_string()]);
             let next = redirect(&format!("https://localhost:{last}/hush?sig=hush"));
             let port = serve(tls.clone(), vec![next]);
-            let failed = fetch(&client, &format!("https://localhost:{port}/x")).await;
+            let failed = fetch(client.http(), &format!("https://localhost:{port}/x")).await;
             let err = format!("{:#}", failed.unwrap_err());
             assert!(!err.contains("hush"), "{err}");
         }
@@ -1821,10 +1820,10 @@ mod tests {
         let last = serve(tls.clone(), vec![FOUND.to_string()]);
         let port = serve(tls, vec![redirect(&format!("https://localhost:{last}/x"))]);
         let url = format!("https://localhost:{port}/x");
-        assert_eq!(fetch(&client, &url).await.unwrap(), b"hello");
+        assert_eq!(fetch(client.http(), &url).await.unwrap(), b"hello");
         let port = serve(None, vec![redirect(&format!("http://127.0.0.1:{plain}/x"))]);
         let url = format!("http://127.0.0.1:{port}/x");
-        assert_eq!(fetch(&client, &url).await.unwrap(), b"hello");
+        assert_eq!(fetch(client.http(), &url).await.unwrap(), b"hello");
     }
 
     fn dep(module: &str, version: &str) -> Dependency {

@@ -67,6 +67,9 @@
 //! * `install.log` — the merged raw output of every build step, for every dist.
 //! * `<dist>-<version>/` — the unpacked tarball (its `Makefile.PL` / `Build.PL`
 //!   sits directly in here), with an `install.log` of its own.
+//! * `<dist>-<version>.install.log` — the original of that, which the build does
+//!   not touch. The one in the build directory is restored from it after each
+//!   step.
 //! * `<dist>-<version>.<step>.json` — written as each step completes, with the
 //!   same JSON body `upt dist <step> --json` produces.
 
@@ -976,7 +979,7 @@ impl Installer {
         }
         println!("{label}  fetch  ok");
 
-        let logs = step::Logs::create(&label, &target, &self.log_path, self.verbose)?;
+        let logs = step::Logs::create(&label, &self.run_dir, &self.log_path, self.verbose)?;
         let mut dist = self.open_distribution(&target)?;
 
         // --- pre-configure: compute configure prerequisites, install missing.

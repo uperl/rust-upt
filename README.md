@@ -169,6 +169,8 @@ newest where symlinks are supported):
 * `<dist>-<version>/` — the unpacked tarball, with an `install.log` that has only
   the output of that distribution's steps. It is written as they run, and kept
   whether or not they succeed.
+* `<dist>-<version>.install.log` — the original of that log. If a build changes or
+  removes the one in its directory, that is restored from this after each step.
 * `<dist>-<version>.<step>.json` — written as each step completes, with the same
   JSON body `upt dist <step> --json` produces.
 

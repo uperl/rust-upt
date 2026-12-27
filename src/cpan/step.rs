@@ -24,43 +24,43 @@ pub(super) struct Outcome {
 pub(super) struct Logs {
     /// `<dist>-<version>`.
     label: String,
-    /// The distribution's own, in its build directory.
+    /// The distribution's own, where its build has no reason to touch it.
     own: PathBuf,
+    /// A copy of that in the build directory, which the build can overwrite,
+    /// remove or replace.
+    copy: PathBuf,
     /// The one for the whole run.
     run: PathBuf,
     verbose: bool,
 }
 
 impl Logs {
-    /// Start the log in the build directory `dir`, next to the one for the `run`.
-    pub fn create(label: &str, dir: &Path, run: &Path, verbose: bool) -> Result<Self> {
-        let own = dir.join("install.log");
-        // The archive can have one too. If that is a symbolic link, writing to
-        // it would change some other file.
-        match fs::remove_file(&own) {
-            Err(err) if err.kind() != ErrorKind::NotFound => {
-                return Err(err).with_context(|| format!("replacing {}", own.display()));
-            }
-            _ => {}
-        }
-        File::create_new(&own).with_context(|| format!("creating {}", own.display()))?;
-        Ok(Self {
+    /// Start the logs of the distribution `label`, built in `run_dir/label`, next
+    /// to the one for the `run`.
+    pub fn create(label: &str, run_dir: &Path, run: &Path, verbose: bool) -> Result<Self> {
+        let own = run_dir.join(format!("{label}.install.log"));
+        File::create(&own).with_context(|| format!("creating {}", own.display()))?;
+        let logs = Self {
             label: label.to_string(),
             own,
+            copy: run_dir.join(label).join("install.log"),
             run: run.to_path_buf(),
             verbose,
-        })
+        };
+        logs.publish();
+        Ok(logs)
     }
 
-    /// The distribution's own log.
+    /// The distribution's log in its build directory.
     pub fn path(&self) -> &Path {
-        &self.own
+        &self.copy
     }
 
     /// Run `step` of `dist`. A step that cannot be started is an error, which is
     /// logged too, but one that fails is not.
     pub fn run(&self, dist: &Distribution, step: &str) -> Result<Outcome> {
-        let mut tee = Tee::new([&self.own, &self.run], self.verbose)?;
+        // The build of a prerequisite may have run since the last step.
+        let mut tee = Tee::new([&self.own, &self.run], self.publish(), self.verbose)?;
         tee.write(format!("===== {}  {step} =====\n", self.label).as_bytes());
         let ran = command(dist, step)
             .and_then(|command| execute(command, &mut tee))
@@ -71,12 +71,45 @@ impl Logs {
             Err(err) => tee.write(format!("{err:#}\n").as_bytes()),
         }
         let written = tee.finish();
+        self.publish();
         let (status, output) = ran?;
         written?;
         Ok(Outcome {
             status,
             output: String::from_utf8_lossy(&output).into_owned(),
         })
+    }
+
+    /// Make the copy in the build directory complete, and open it to add to it.
+    /// Failing to is no reason to stop, since the log itself is elsewhere.
+    fn publish(&self) -> Option<File> {
+        self.try_publish()
+            .inspect_err(|err| {
+                eprintln!(
+                    "warning: could not write {}: {err}; see {}",
+                    self.copy.display(),
+                    self.own.display()
+                );
+            })
+            .ok()
+    }
+
+    fn try_publish(&self) -> io::Result<File> {
+        let log = fs::read(&self.own)?;
+        // About the path itself: a symbolic link is never what was put there,
+        // and writing to it would change some other file.
+        match fs::symlink_metadata(&self.copy) {
+            Ok(meta) if meta.is_file() && fs::read(&self.copy).is_ok_and(|copy| copy == log) => {
+                return File::options().append(true).open(&self.copy);
+            }
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&self.copy)?,
+            Ok(_) => fs::remove_file(&self.copy)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let mut copy = File::create_new(&self.copy)?;
+        copy.write_all(&log)?;
+        Ok(copy)
     }
 }
 
@@ -158,15 +191,16 @@ fn execute(mut command: Command, tee: &mut Tee) -> Result<(ExitStatus, Vec<u8>)>
 
 /// Writes to logs and maybe the console. A problem with that does not disturb
 /// the step that is running: one with a log is reported by [`Tee::finish`], and
-/// one with the console only ends the output there.
+/// one with the copy of a log or the console only ends the output there.
 struct Tee {
     logs: Vec<(PathBuf, File)>,
+    copy: Option<File>,
     failed: Option<anyhow::Error>,
     console: bool,
 }
 
 impl Tee {
-    fn new(paths: [&PathBuf; 2], console: bool) -> Result<Self> {
+    fn new(paths: [&PathBuf; 2], copy: Option<File>, console: bool) -> Result<Self> {
         let mut logs = Vec::new();
         for path in paths {
             let file = File::options()
@@ -178,6 +212,7 @@ impl Tee {
         }
         Ok(Self {
             logs,
+            copy,
             failed: None,
             console,
         })
@@ -197,6 +232,7 @@ impl Tee {
             failed.get_or_insert(anyhow::Error::new(err).context(context));
             false
         });
+        self.copy.take_if(|copy| copy.write_all(bytes).is_err());
     }
 
     fn finish(self) -> Result<()> {
@@ -208,22 +244,54 @@ impl Tee {
 mod tests {
     use super::*;
 
+    /// Whatever is at the copy's path, only that is replaced.
     #[test]
-    fn a_log_in_the_archive_is_replaced_and_not_followed() {
+    fn the_copy_of_the_log_is_made_complete() {
         let name = format!("upt-step-log-{}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let build = dir.join("Acme-1.0");
+        fs::create_dir_all(&build).unwrap();
+        let copy = build.join("install.log");
         let other = dir.join("precious");
         fs::write(&other, "precious").unwrap();
-        std::os::unix::fs::symlink(&other, dir.join("install.log")).unwrap();
+        // As if from the archive.
+        std::os::unix::fs::symlink(&other, &copy).unwrap();
         let logs = Logs::create("Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
-        let mut tee = Tee::new([&logs.own, &logs.run], false).unwrap();
-        tee.write(b"output");
-        tee.finish().unwrap();
-        assert_eq!(fs::read_to_string(&other).unwrap(), "precious");
-        for log in [logs.path(), &logs.run] {
-            assert_eq!(fs::read_to_string(log).unwrap(), "output");
+        assert_eq!(logs.path(), copy);
+
+        let mut expected = String::new();
+        let damages: [&dyn Fn(); 6] = [
+            &|| {},
+            &|| fs::write(&copy, "short").unwrap(),
+            &|| fs::remove_file(&copy).unwrap(),
+            &|| {
+                fs::remove_file(&copy).unwrap();
+                std::os::unix::fs::symlink(&other, &copy).unwrap();
+            },
+            &|| {
+                fs::remove_file(&copy).unwrap();
+                fs::hard_link(&other, &copy).unwrap();
+            },
+            &|| {
+                fs::remove_file(&copy).unwrap();
+                fs::create_dir(&copy).unwrap();
+            },
+        ];
+        for damage in damages {
+            let paths = [&logs.own, &logs.run];
+            let mut tee = Tee::new(paths, logs.publish(), false).unwrap();
+            tee.write(b"before\n");
+            damage();
+            tee.write(b"after\n");
+            tee.finish().unwrap();
+            logs.publish();
+            expected += "before\nafter\n";
+            assert!(fs::symlink_metadata(&copy).unwrap().is_file());
+            for log in [&copy, &logs.own, &logs.run] {
+                assert_eq!(fs::read_to_string(log).unwrap(), expected);
+            }
+            assert_eq!(fs::read_to_string(&other).unwrap(), "precious");
         }
         fs::remove_dir_all(&dir).unwrap();
     }

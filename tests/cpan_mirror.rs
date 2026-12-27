@@ -822,6 +822,45 @@ fn run_dir(cpan_cache: &Path) -> PathBuf {
         .path()
 }
 
+/// Make `cmd` install `spec` like [`build_cmd`] does, with tests; returns the
+/// cache directory. More arguments can be added.
+fn install_cmd(cmd: &mut Command, root: &Path, tag: &str, base: &str, spec: &str) -> PathBuf {
+    let (template, _, cache) = build_cmd(root, tag, base, false, "mirror");
+    // All but the module that `build_cmd` asks for.
+    let count = template.get_args().count();
+    cmd.args(template.get_args().take(count - 1)).arg(spec);
+    for (key, value) in template.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    cache
+}
+
+/// Run `cmd`, and create the file `go` once all of `seen` has been on its
+/// standard error. Returns the exit code, stdout without the lines that have the
+/// path of the run, and stderr.
+fn run_live(mut cmd: Command, go: &Path, seen: &[&str]) -> (Option<i32>, String, String) {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("run upt cpan install");
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let mut stderr = String::new();
+    while reader.read_line(&mut stderr).unwrap() > 0 {
+        if seen.iter().all(|text| stderr.contains(text)) {
+            std::fs::write(go, "").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.starts_with("run: ") && !line.starts_with("logs: "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    (out.status.code(), stdout, stderr)
+}
+
 /// `Acme-UPT-Loud`, which needs `Acme-UPT-Quiet`. Each writes to both streams
 /// when it is configured. `Loud` then waits for the file named by `UPT_TEST_GO`,
 /// if that is set, and its test fails if `UPT_TEST_FAIL` is.
@@ -873,46 +912,22 @@ fn verbose_shows_output_live_and_logs_are_kept_either_way() {
     write_disk_mirror(&mirror_dir, &src, &loud_dists());
     let base = format!("file://{}", mirror_dir.display());
 
-    // In its own install base; returns whether it succeeded, stdout without the
-    // paths, which differ, and stderr.
+    // In its own install base; returns the exit code, stdout, stderr and the run
+    // directory.
     let run = |tag: &str, flag: Option<&str>, fail: bool| {
-        let (template, _, cache) = build_cmd(tmp.path(), tag, &base, false, "mirror");
-        let mut cmd = Command::new(template.get_program());
-        let count = template.get_args().count();
-        cmd.args(template.get_args().take(count - 1))
-            .args(flag)
-            .arg("Acme::UPT::Loud");
-        for (key, value) in template.get_envs() {
-            match value {
-                Some(value) => cmd.env(key, value),
-                None => cmd.env_remove(key),
-            };
-        }
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        let cache = install_cmd(&mut cmd, tmp.path(), tag, &base, "Acme::UPT::Loud");
+        cmd.args(flag);
         if fail {
             cmd.env("UPT_TEST_FAIL", "1");
         }
-        let mut stderr = String::new();
         let go = tmp.path().join(format!("go-{tag}"));
         if flag.is_some() {
             cmd.env("UPT_TEST_GO", &go);
         }
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn().expect("run upt cpan install");
-        let mut reader = BufReader::new(child.stderr.take().unwrap());
-        // The configure step ends only once both its lines have been seen.
-        while reader.read_line(&mut stderr).unwrap() > 0 {
-            if stderr.contains("loud on stdout\n") && stderr.contains("loud on stderr\n") {
-                std::fs::write(&go, "").unwrap();
-            }
-        }
-        let out = child.wait_with_output().unwrap();
-        let stdout: String = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|line| !line.starts_with("run: ") && !line.starts_with("logs: "))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        (out.status.code(), stdout, stderr, run_dir(&cache))
+        let seen = ["loud on stdout\n", "loud on stderr\n"];
+        let (code, stdout, stderr) = run_live(cmd, &go, &seen);
+        (code, stdout, stderr, run_dir(&cache))
     };
 
     for fail in [false, true] {
@@ -965,5 +980,69 @@ fn verbose_shows_output_live_and_logs_are_kept_either_way() {
         // What is done, and reported, does not depend on it.
         assert_eq!(modes[0], modes[1]);
         assert_eq!(modes[0], modes[2]);
+    }
+}
+
+#[test]
+fn a_build_cannot_damage_its_log() {
+    for tool in ["perl", "make", "tar"] {
+        if !tool_available(tool) {
+            eprintln!("skipping cpan log integration test: `{tool}` not on PATH");
+            return;
+        }
+    }
+
+    let tmp = TempDir::new("rude");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // It overwrites its log when it is configured, and replaces it by a link to
+    // another file when it is tested.
+    let rude = MockDist::new(
+        "Acme-UPT-Rude",
+        r#"  do {
+            print "rude configure\n";
+            open my $log, '>', 'install.log' or die $!;
+            print $log "overwritten\n";
+            close $log;
+            ();
+        },"#,
+        r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}}}"#,
+        &[(
+            "rude.t",
+            "print qq(1..1\\n);\nprint STDERR qq(rude test\\n);\n\
+             unlink 'install.log' or die $!;\n\
+             symlink $ENV{UPT_TEST_OTHER}, 'install.log' or die $!;\n\
+             print $ENV{UPT_TEST_FAIL} ? qq(not ok 1\\n) : qq(ok 1\\n);\n",
+        )],
+    );
+    let mirror_dir = tmp.path().join("mirror");
+    write_disk_mirror(&mirror_dir, &src, &[rude]);
+    let base = format!("file://{}", mirror_dir.display());
+    let other = tmp.path().join("other");
+    std::fs::write(&other, "precious").unwrap();
+
+    for fail in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        let tag = format!("rude-{fail}");
+        let cache = install_cmd(&mut cmd, tmp.path(), &tag, &base, "Acme::UPT::Rude");
+        cmd.env("UPT_TEST_OTHER", &other);
+        if fail {
+            cmd.env("UPT_TEST_FAIL", "1");
+        }
+        let out = cmd.output().expect("run upt cpan install");
+        assert_eq!(out.status.code(), Some(i32::from(fail)), "{out:?}");
+
+        let dir = run_dir(&cache);
+        let path = dir.join("Acme-UPT-Rude-1.00/install.log");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        let log = std::fs::read_to_string(&path).unwrap();
+        for text in ["configure =====\n", "rude configure\n", "rude test\n"] {
+            assert!(log.contains(text), "{text}: {log}");
+        }
+        assert!(!log.contains("overwritten"), "{log}");
+        assert_eq!(log.contains("install =====\n"), !fail, "{log}");
+        let original = dir.join("Acme-UPT-Rude-1.00.install.log");
+        assert_eq!(std::fs::read_to_string(original).unwrap(), log);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "precious");
     }
 }

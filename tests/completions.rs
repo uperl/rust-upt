@@ -92,6 +92,7 @@ const WORDS: &[&str] = &[
     "patchperl",
     // Nested subcommands.
     "install",
+    "installdeps",
     "upload",
     "exec",
     "register",

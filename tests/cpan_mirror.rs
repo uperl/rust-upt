@@ -70,6 +70,8 @@ struct MockDist {
     prereqs: &'static str,
     /// `t/` test files as `(name, body)`.
     tests: &'static [(&'static str, &'static str)],
+    /// The `dynamic_config` of `META.json`.
+    dynamic: bool,
 }
 
 impl MockDist {
@@ -85,6 +87,15 @@ impl MockDist {
             makefile_extra,
             prereqs,
             tests,
+            dynamic: false,
+        }
+    }
+
+    /// The same, but `Makefile.PL` may add prerequisites to those in `META.json`.
+    fn dynamic(self) -> Self {
+        MockDist {
+            dynamic: true,
+            ..self
         }
     }
 
@@ -123,10 +134,12 @@ impl MockDist {
         std::fs::write(
             root.join("META.json"),
             format!(
-                "{{\"name\":\"{}\",\"version\":\"1.00\",\"dynamic_config\":0,\
+                "{{\"name\":\"{}\",\"version\":\"1.00\",\"dynamic_config\":{},\
                  \"release_status\":\"stable\",\"meta-spec\":{{\"version\":2}},\
                  \"prereqs\":{}}}",
-                self.dist, self.prereqs
+                self.dist,
+                u8::from(self.dynamic),
+                self.prereqs
             ),
         )
         .unwrap();
@@ -1451,4 +1464,206 @@ fn test_does_not_install_the_target_it_is_testing() {
     assert_eq!(ran.code, Some(0), "{}", ran.show());
     assert!(ran.installed("Ring"), "{}", ran.show());
     assert!(ran.steps("Link").ends_with(&TESTED), "{}", ran.show());
+}
+
+const ONLY_EUMM: &str = r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}}}"#;
+
+/// Distributions to install the prerequisites of. None of these can be built.
+fn deps_dists() -> Vec<MockDist> {
+    let mut dists = mock_dists();
+    dists.extend([
+        // This cannot even be configured, and there is no need to.
+        MockDist::new(
+            "Acme-UPT-Static",
+            "  do { die 'configured' },",
+            r#"{
+                "configure":{"requires":{"ExtUtils::MakeMaker":"0","Acme::UPT::Configure":"0"}},
+                "build":{"requires":{"Acme::UPT::Build":"0"}},
+                "test":{"requires":{"Acme::UPT::Test":"0"}},
+                "runtime":{
+                    "requires":{"Acme::UPT::Deep":"0"},
+                    "recommends":{"Acme::UPT::Recommended":"0"},
+                    "suggests":{"Acme::UPT::Broken":"0"}
+                }
+            }"#,
+            &[],
+        ),
+        // `Makefile.PL` needs a prerequisite, and is what knows of another.
+        MockDist::new(
+            "Acme-UPT-Dynamic",
+            "  do { require Acme::UPT::Configure; () },\n  \
+             PREREQ_PM => { 'Acme::UPT::Deep' => 0 },\n  \
+             TEST_REQUIRES => { 'Acme::UPT::Test' => 0 },\n  \
+             PL_FILES => { 'no-such-file.PL' => 'x' },",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0","Acme::UPT::Configure":"0"}}}"#,
+            &[],
+        )
+        .dynamic(),
+        MockDist::new(
+            "Acme-UPT-Deep",
+            "  PREREQ_PM => { 'Acme::UPT::Runtime' => 0 },",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Runtime":"0"}}}"#,
+            &[],
+        ),
+        MockDist::new("Acme-UPT-Recommended", "", ONLY_EUMM, &[]),
+        MockDist::new("Acme-UPT-Broken", "  do { die 'broken' },", ONLY_EUMM, &[]),
+        MockDist::new(
+            "Acme-UPT-Unlucky",
+            "",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Broken":"0"}}}"#,
+            &[],
+        ),
+    ]);
+    dists
+}
+
+/// Assert that these are all of `deps_dists` that are installed.
+fn assert_installed(ran: &Ran, expected: &[&str]) {
+    let mut installed: Vec<String> = deps_dists()
+        .iter()
+        .map(|dist| dist.dist.rsplit('-').next().unwrap().to_string())
+        .filter(|leaf| ran.installed(leaf))
+        .collect();
+    installed.sort();
+    assert_eq!(installed, expected, "{}", ran.show());
+}
+
+#[test]
+fn installdeps_installs_static_and_dynamic_prerequisites() {
+    let Some(mirror) = TestMirror::new("deps", &deps_dists()) else {
+        return;
+    };
+    let all = ["Build", "Configure", "Deep", "Runtime", "Test"];
+    let skipped = "Acme-UPT-Static-1.00  configure  skipped (static prerequisites)";
+
+    let ran = mirror.run("static", &["installdeps", "Acme::UPT::Static"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Static"), TESTED[..2], "{}", ran.show());
+    assert!(ran.stdout.contains(skipped), "{}", ran.show());
+    let missing = "Acme-UPT-Static-1.00  configure  missing: Acme::UPT::Build";
+    assert!(ran.stdout.contains(missing), "{}", ran.show());
+    assert_installed(&ran, &all);
+    assert!(ran.steps("Deep").contains(&"test"), "{}", ran.show());
+
+    // Again: it is all there, and that is found out.
+    let ran = mirror.run("static", &["installdeps", "Acme-UPT-Static"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Static"), TESTED[..2], "{}", ran.show());
+    assert!(!ran.stdout.contains("missing"), "{}", ran.show());
+    assert!(ran.steps("Deep").is_empty(), "{}", ran.show());
+
+    let ran = mirror.run("dynamic", &["installdeps", "-v", "Acme::UPT::Dynamic"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Dynamic"), TESTED[..3], "{}", ran.show());
+    assert_installed(&ran, &["Configure", "Deep", "Runtime", "Test"]);
+    // The log and the verbose output only have what was done.
+    let log = ran.run_dir.join("Acme-UPT-Dynamic-1.00/install.log");
+    for text in [&std::fs::read_to_string(log).unwrap(), &ran.stderr] {
+        let headers = text.matches("===== Acme-UPT-Dynamic-1.00  ").count();
+        assert_eq!(headers, 1, "{text}");
+        assert!(text.contains("===== Acme-UPT-Dynamic-1.00  configure ====="));
+    }
+}
+
+#[test]
+fn installdeps_without_tests_leaves_out_test_prerequisites() {
+    let Some(mirror) = TestMirror::new("deps-n", &deps_dists()) else {
+        return;
+    };
+    for (spec, expected) in [
+        (
+            "Acme::UPT::Static",
+            &["Build", "Configure", "Deep", "Runtime"][..],
+        ),
+        ("Acme::UPT::Dynamic", &["Configure", "Deep", "Runtime"]),
+    ] {
+        let tag = spec.rsplit(':').next().unwrap();
+        let ran = mirror.run(tag, &["installdeps", "-n", spec], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_installed(&ran, expected);
+        assert!(!ran.stdout.contains("  test  "), "{}", ran.show());
+    }
+}
+
+#[test]
+fn installdeps_and_optional_prerequisites() {
+    let Some(mirror) = TestMirror::new("deps-opt", &deps_dists()) else {
+        return;
+    };
+    let with = ["Build", "Configure", "Deep", "Recommended", "Runtime"];
+    for (tag, flags, code) in [
+        ("recommended", &["--recommended"][..], 0),
+        ("try", &["--try-recommended", "--try-suggested"], 0),
+        ("suggested", &["--recommended", "--suggested"], 1),
+    ] {
+        let args = [&["installdeps", "-n"], flags, &["Acme::UPT::Static"]].concat();
+        let ran = mirror.run(tag, &args, &[]);
+        assert_eq!(ran.code, Some(code), "{}", ran.show());
+        assert_installed(&ran, &with);
+        let skipped = ran.stderr.contains("skipped optional Acme::UPT::Broken");
+        assert_eq!(skipped, tag == "try", "{}", ran.show());
+    }
+}
+
+#[test]
+fn installdeps_fails_when_a_prerequisite_does() {
+    let Some(mirror) = TestMirror::new("deps-fail", &deps_dists()) else {
+        return;
+    };
+    let args = ["installdeps", "Acme::UPT::Unlucky"];
+    let ran = mirror.run("fail", &args, &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let failed = "configure failed for Acme-UPT-Broken-1.00";
+    assert!(ran.stderr.contains(failed), "{}", ran.show());
+    assert_installed(&ran, &[]);
+}
+
+#[test]
+fn installdeps_does_not_care_whether_the_target_is_installed() {
+    let Some(mirror) = TestMirror::new("deps-again", &mock_dists()) else {
+        return;
+    };
+    // Without its test prerequisite, so that there is something left to do.
+    let ran = mirror.run("again", &["install", "-n", "Acme::UPT::Top"], &[]);
+    assert!(ran.installed("Top") && !ran.installed("Test"));
+    let ran = mirror.run("again", &["installdeps", "Acme::UPT::Top"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Top"), TESTED[..2], "{}", ran.show());
+    assert!(ran.installed("Test"), "{}", ran.show());
+
+    let args = ["installdeps", "--reinstall", "Acme::UPT::Top"];
+    let ran = mirror.run("again", &args, &[]);
+    assert_eq!(ran.code, Some(2), "{}", ran.show());
+    assert!(ran.stderr.contains("--reinstall"), "{}", ran.show());
+}
+
+#[test]
+fn installdeps_only_installs_a_target_for_another() {
+    let mut dists = mock_dists();
+    dists.extend(circular_dists());
+    let Some(mirror) = TestMirror::new("deps-both", &dists) else {
+        return;
+    };
+    let (top, runtime) = ("Acme::UPT::Top", "Acme::UPT::Runtime");
+    for (tag, specs) in [("before", [runtime, top]), ("after", [top, runtime])] {
+        let args = ["installdeps", "-n", specs[0], specs[1]];
+        let ran = mirror.run(tag, &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(ran.installed("Runtime") && !ran.installed("Top"));
+    }
+
+    for (leaf, link) in [("Selfish", false), ("Ring", true)] {
+        let spec = format!("Acme::UPT::{leaf}");
+        let ran = mirror.run(leaf, &["installdeps", &spec], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(!ran.installed(leaf), "{}", ran.show());
+        assert_eq!(ran.installed("Link"), link, "{}", ran.show());
+        let warning = format!(
+            "{spec} is not installed, because Acme-UPT-{leaf}-1.00 is only to have its \
+             prerequisites installed"
+        );
+        assert!(ran.stderr.contains(&warning), "{}", ran.show());
+    }
 }

@@ -1,9 +1,20 @@
-//! Replacing several files of a mirror, so that it has either all of them or none.
+//! Replacing several files of a mirror, so that a replacement that does not get to its end
+//! can be undone.
 //!
-//! The index and the `CHECKSUMS` that go with it cannot be replaced at the same instant.
-//! So there is a journal of what is to be replaced, with the files that were there, until
-//! it is done. If something fails, or the next run finds a journal as this one never got
-//! to its end, everything is put back.
+//! There is a journal of what is to be replaced, with the files that were there, until it
+//! is done. If something fails, everything is put back. If the run itself is interrupted,
+//! the next one finds the journal, and does that.
+//!
+//! This is recoverable, but not atomic. Each file is replaced at once, but one after the
+//! other, and the clients that read the mirror know nothing of the journal or the lock. So
+//! they can find new `CHECKSUMS` with the old index:
+//!
+//! * for a moment, while a run replaces them;
+//! * after a run was interrupted while doing that, until another one has recovered.
+//!
+//! What they can run into then is an archive of the old index that the new `CHECKSUMS` do
+//! not have, which `cpanm --verify` refuses. The other way around does not happen: the
+//! index is replaced last and put back first, so a new one always has its `CHECKSUMS`.
 
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -54,7 +65,7 @@ fn is_kept(directory: &Path, n: usize) -> Result<bool> {
 }
 
 /// Put `files` in place: each is a path relative to the mirror in `directory`, and the
-/// file that is to be there. If this fails, the mirror is as it was.
+/// file that is to be there. If this fails, what was replaced is put back.
 pub(super) fn publish(directory: &Path, files: &[(String, PathBuf)]) -> Result<()> {
     if files.is_empty() {
         return Ok(());

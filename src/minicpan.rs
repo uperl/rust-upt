@@ -21,6 +21,8 @@
 //! What was not there before is put in place at once, as that does not affect what the
 //! old index refers to, and the next run need not download it again. `CHECKSUMS` that
 //! replace others wait for the index: they need not have what the old one refers to.
+//! These files are not replaced atomically: see [`publish`] for what that means for who
+//! reads the mirror meanwhile.
 //!
 //! # State
 //!

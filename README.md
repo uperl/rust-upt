@@ -368,8 +368,16 @@ the archives of the index in their directory. The new index is put in place once
 are all there, together with the `CHECKSUMS` that replace others, and after that what
 the index does not refer to is removed. If anything fails, such as when the upstream
 does not have some `CHECKSUMS`, so does the command. The mirror can still be used with
-the index and `CHECKSUMS` it had, and another run goes on from there. If a run is
-interrupted while it replaces those, the next one first puts the old ones back.
+the index and `CHECKSUMS` it had, and another run goes on from there.
+
+Replacing the index and `CHECKSUMS` can be undone, but it is not atomic: they are
+replaced one after the other, at the end of the update, and clients do not wait for that.
+One that uses the mirror at that moment can find new `CHECKSUMS` with the old index, and
+`cpanm --verify` can then refuse an archive that is fine. Trying again helps. If `upt` is
+interrupted right then, such as by a power failure, the mirror stays like that until
+`upt minicpan` is run again. It first puts the old files back, and tells so. (With both
+`--prune-only` and `--prune-dry-run`, it does not.) So after an interrupted update, run it
+again before you rely on the mirror.
 
 A mirror that an earlier `upt` made without `CHECKSUMS` gets them the next time it is
 updated. That earlier `upt` cannot update it anymore.

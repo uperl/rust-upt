@@ -1871,3 +1871,39 @@ fn local_directories_are_not_replaced_from_cpan() {
         assert!(ran.stderr.contains(why), "{}", ran.show());
     }
 }
+
+#[test]
+fn local_directories_only_need_the_mirror_for_what_is_missing() {
+    let Some(mut mirror) = TestMirror::new("offline", &mock_dists()) else {
+        return;
+    };
+    let dir = local_dist(&mirror.tmp.path().join("local"), &here_dist());
+    // Everything but the test prerequisite.
+    let ran = mirror.run("offline", &["install", "-n", "Acme::UPT::Runtime"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let available = std::mem::replace(&mut mirror.base, "http://127.0.0.1:1/".to_string());
+
+    let no_index = "loading the mirror package index";
+    for args in [&["installdeps", "."][..], &["test", "."], &["install", "."]] {
+        let ran = mirror.run_in(&dir, "offline", args, &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        // As far as it gets without that.
+        assert_eq!(ran.steps("Here"), ["pre-configure", "configure"]);
+        let missing = "resolving prerequisite Acme::UPT::Test";
+        assert!(ran.stderr.contains(missing), "{}", ran.show());
+        assert!(ran.stderr.contains(no_index), "{}", ran.show());
+    }
+    let ran = mirror.run("offline", &["install", "Acme::UPT::Runtime"], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    assert!(ran.stderr.contains(no_index), "{}", ran.show());
+
+    mirror.base = available;
+    let ran = mirror.run("offline", &["install", "-n", "Acme::UPT::Test"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    mirror.base = "http://127.0.0.1:1/".to_string();
+    for command in ["installdeps", "test", "install"] {
+        let ran = mirror.run_in(&dir, "offline", &[command, "."], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.installed("Here"), command == "install");
+    }
+}

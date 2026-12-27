@@ -100,7 +100,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -417,17 +417,6 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
         }
         let client = client.build().context("building the MetaCPAN client")?;
 
-        // In mirror mode, pull the mirror's package index once and resolve
-        // everything against it.
-        let packages = match resolved.source {
-            CpanSource::Metacpan => None,
-            CpanSource::Mirror => Some(
-                load_mirror_index(&client, &resolved.mirror_base_url)
-                    .await
-                    .context("loading the mirror package index")?,
-            ),
-        };
-
         let installer = Installer {
             log_path,
             run_dir,
@@ -444,7 +433,8 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             reinstall,
             kind: args.kind(),
             mirror_base_url: resolved.mirror_base_url,
-            packages,
+            source: resolved.source,
+            packages: OnceLock::new(),
             started: Mutex::new(HashSet::new()),
             target: Mutex::new(None),
         };
@@ -907,9 +897,11 @@ struct Installer {
     /// module or else a distribution.
     kind: Option<Kind>,
     mirror_base_url: String,
-    /// The mirror's `02packages.details.txt` index, loaded once when
-    /// `source = "mirror"`; `None` in MetaCPAN mode, which is how to tell.
-    packages: Option<PackageDetails>,
+    /// Where to look up names.
+    source: CpanSource,
+    /// The mirror's `02packages.details.txt` index, once something was looked up in
+    /// it: see [`Installer::index`].
+    packages: OnceLock<PackageDetails>,
     /// Each distribution, or local directory, and what it was built for. One that was tested still has
     /// to be installed if something needs it, and the other way around.
     started: Mutex<HashSet<(String, Goal)>>,
@@ -1064,6 +1056,22 @@ impl Installer {
         }
     }
 
+    /// The mirror's package index, or `None` when not using a mirror. It is loaded the
+    /// first time that something has to be looked up, and then kept: a local
+    /// directory may need nothing from the mirror.
+    async fn index(&self, client: &Client) -> Result<Option<&PackageDetails>> {
+        if self.source != CpanSource::Mirror {
+            return Ok(None);
+        }
+        if let Some(index) = self.packages.get() {
+            return Ok(Some(index));
+        }
+        let index = load_mirror_index(client, &self.mirror_base_url)
+            .await
+            .context("loading the mirror package index")?;
+        Ok(Some(self.packages.get_or_init(|| index)))
+    }
+
     /// The version that `module` itself has in `release`, or `None` if the source
     /// does not tell.
     async fn module_version(
@@ -1072,7 +1080,7 @@ impl Installer {
         module: &str,
         release: &Resolved,
     ) -> Option<String> {
-        if let Some(index) = &self.packages {
+        if let Some(index) = self.index(client).await.ok()? {
             return index.get(module)?.version().map(str::to_string);
         }
         // The version from `download_url` is that of the release.
@@ -1373,7 +1381,7 @@ impl Installer {
     /// Resolve a top-level SPEC: a module name or, when there is no such module, a
     /// distribution name, unless `--module` or `--dist` tells which.
     async fn resolve_spec(&self, client: &Client, spec: &str) -> Result<(Resolved, Kind)> {
-        if let Some(index) = &self.packages {
+        if let Some(index) = self.index(client).await? {
             return resolve_index_entry(index, &self.mirror_base_url, spec, self.kind);
         }
         if self.kind != Some(Kind::Distribution) {
@@ -1404,7 +1412,7 @@ impl Installer {
 
     /// Resolve a module name to its providing release.
     async fn resolve_module(&self, client: &Client, module: &str) -> Result<Resolved> {
-        match &self.packages {
+        match self.index(client).await? {
             Some(index) => resolve_index_module(index, &self.mirror_base_url, module),
             None => {
                 let d = client
@@ -2384,6 +2392,36 @@ mod tests {
         assert_eq!(ftp.path, "/CPAN/authors/id/A/a+b");
     }
 
+    #[tokio::test]
+    async fn the_mirror_index_is_loaded_once_and_only_when_needed() {
+        let dir = std::env::temp_dir().join(format!("upt-lazy-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("modules")).unwrap();
+        let file = dir.join("modules/02packages.details.txt.gz");
+        let client = Client::builder().build().unwrap();
+
+        // There is no need for one, whatever the mirror is.
+        assert!(resolver(None, None).index(&client).await.unwrap().is_none());
+
+        let installer = Installer {
+            source: CpanSource::Mirror,
+            mirror_base_url: Url::from_directory_path(&dir).unwrap().to_string(),
+            ..resolver(None, None)
+        };
+        let err = installer.resolve_module(&client, "Moo").await.unwrap_err();
+        assert!(format!("{err:#}").contains("loading the mirror package index"));
+
+        // Failing to is not remembered, unlike the index.
+        let mut packages = PackageDetails::new();
+        let path = "H/HA/HAARG/Moo-2.0.tar.gz".to_string();
+        let entry = cpan_packagedetails::Entry::new("Moo", Some("2.0".to_string()), path);
+        packages.add_entry(entry).unwrap();
+        fs::write(&file, packages.to_gz_bytes().unwrap()).unwrap();
+        installer.resolve_module(&client, "Moo").await.unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        installer.resolve_module(&client, "Moo").await.unwrap();
+    }
+
     #[test]
     fn a_target_is_a_directory_if_it_is_written_as_one() {
         let cwd = std::env::current_dir().unwrap();
@@ -2567,7 +2605,11 @@ mod tests {
             reinstall: false,
             kind,
             mirror_base_url: "https://m/".to_string(),
-            packages,
+            source: match packages {
+                Some(_) => CpanSource::Mirror,
+                None => CpanSource::Metacpan,
+            },
+            packages: packages.map(OnceLock::from).unwrap_or_default(),
             started: Mutex::new(HashSet::new()),
             target: Mutex::new(None),
         }

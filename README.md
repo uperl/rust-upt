@@ -140,7 +140,8 @@ and are handled in the order they are in.
 * It is never skipped, even if its version is installed: it can have changes that are
   not released.
 * Its prerequisites come from CPAN, as always, unless they are installed already. If
-  one of those is in a local directory too, put that first.
+  they all are, nothing is fetched, not even the index of a mirror. If one of them is
+  in a local directory too, put that first.
 
 A `SPEC` that is already current is reported as skipped, and nothing is built:
 
@@ -158,13 +159,14 @@ still left alone.
 
 Resolution follows `cpan.source`. With `metacpan` (the default) each SPEC goes
 through the MetaCPAN `download_url` API. With `mirror`, the mirror's own index
-(`<mirror-base-url>/modules/02packages.details.txt.gz`) is fetched once and
-every SPEC — prerequisites included — is looked up there; tarballs come from
-`<mirror-base-url>/authors/id/...` and MetaCPAN is never contacted (the index
-has no checksums, so downloads are unverified in this mode). `mirror-base-url`
-may be `http(s)://`, a `file:///absolute/path` for a mirror on local disk, or
-`ftp://` (anonymous unless the URL carries credentials; `ftps` is not
-supported). A redirect from `https://` to `http://` is refused.
+(`<mirror-base-url>/modules/02packages.details.txt.gz`) is fetched once, when
+something has to be looked up, and every SPEC — prerequisites included — is
+looked up there; tarballs come from `<mirror-base-url>/authors/id/...` and
+MetaCPAN is never contacted (the index has no checksums, so downloads are
+unverified in this mode). `mirror-base-url` may be `http(s)://`, a
+`file:///absolute/path` for a mirror on local disk, or `ftp://` (anonymous
+unless the URL carries credentials; `ftps` is not supported). A redirect from
+`https://` to `http://` is refused.
 
 The `[cpan]` config section supplies the defaults; `--source <metacpan|mirror>`,
 `--metacpan-base-url <url>` and `--mirror-base-url <url>` override

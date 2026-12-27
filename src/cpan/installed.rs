@@ -138,13 +138,14 @@ fn still_there(perl: &Perl, record: &Record) -> bool {
         let Some(found) = perl.module(module) else {
             return false;
         };
-        // A version missing on either side says nothing: it can be one that
-        // only running the module would tell.
-        if let (Some(recorded), Some(installed)) = (provided.version(), found.version) {
-            if !same_version(&recorded, &installed) {
-                return false;
+        match (provided.version(), found.version) {
+            (Some(recorded), Some(installed)) if same_version(&recorded, &installed) => {
+                confirmed = true;
             }
-            confirmed = true;
+            // Some modules have no version, which confirms nothing.
+            (None, None) => {}
+            // Another version, or one that cannot be compared.
+            _ => return false,
         }
     }
     confirmed
@@ -441,6 +442,34 @@ mod tests {
         fs::write(base.0.join("lib/perl5/Acme/UPT/Other.pm"), other).unwrap();
         assert!(!base.has_dist("Acme-UPT-Mod", "Acme::UPT::Other", "3.0"));
         assert!(base.has_dist("Acme-UPT-Mod", "Acme::UPT::Other", "2.0"));
+    }
+
+    #[test]
+    fn every_recorded_version_has_to_be_confirmed() {
+        let base = Base::new("every");
+        let other = |version: &str| {
+            let text = format!("package Acme::UPT::Other;\n{version}\n1;\n");
+            fs::write(base.0.join("lib/perl5/Acme/UPT/Other.pm"), text).unwrap();
+        };
+        let record = |version: &str| {
+            let dir = base.0.join("lib/perl5/.meta/Acme-UPT-Mod-2.0");
+            fs::create_dir_all(&dir).unwrap();
+            let json = format!(
+                r#"{{"dist":"Acme-UPT-Mod-2.0","provides":{{
+                      "Acme::UPT::Mod":{{"file":"lib/Acme/UPT/Mod.pm","version":"0.5"}},
+                      "Acme::UPT::Other":{{"file":"lib/Acme/UPT/Other.pm"{version}}}
+                    }}}}"#
+            );
+            fs::write(dir.join("install.json"), json).unwrap();
+        };
+        base.module("our $VERSION = '0.5';");
+        other("our $VERSION = '0.7';");
+        record(r#","version":"0.7""#);
+        assert!(base.has("2.0"));
+        other("our $VERSION = compute();");
+        assert!(!base.has("2.0"), "the installed version is unknown");
+        record("");
+        assert!(base.has("2.0"), "a module without a version");
     }
 
     #[test]

@@ -20,12 +20,12 @@
 //!
 //! Any doubt means "not known to be installed".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use cpan_distribution_build::Perl;
 use serde::{Deserialize, Serialize};
 
@@ -240,13 +240,7 @@ pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path) -> Result
             .map(|(_, path)| path.to_string()),
     };
 
-    let dir = install_lib(perl)?
-        .join(
-            perl.archname()
-                .context("perl did not report its archname")?,
-        )
-        .join(".meta")
-        .join(label);
+    let dir = install_arch(perl)?.join(".meta").join(label);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("install.json");
     fs::write(&path, serde_json::to_vec(&record)?)
@@ -259,21 +253,33 @@ pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path) -> Result
     Ok(())
 }
 
-/// The library directory the install step writes to.
-fn install_lib(perl: &Perl) -> Result<PathBuf> {
+/// The architecture-specific library directory the install step writes to.
+fn install_arch(perl: &Perl) -> Result<PathBuf> {
     if let Some(base) = &perl.install_base {
-        return Ok(base.join("lib/perl5"));
+        let arch = perl
+            .archname()
+            .context("perl did not report its archname")?;
+        return Ok(base.join("lib/perl5").join(arch));
     }
-    let output = perl
-        .perl_command()
-        .args(["-MConfig", "-e", "print $Config{sitelibexp}"])
-        .output()
-        .context("asking perl for its site library")?;
-    let dir = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() || dir.is_empty() {
-        bail!("perl did not report its site library");
-    }
-    Ok(PathBuf::from(dir))
+    // Not always `sitelibexp/archname`: it is not in Debian's perl.
+    config(perl)
+        .remove("sitearchexp")
+        .context("perl did not report its site library")
+}
+
+/// The library directories in `perl`'s configuration, by the name they have in
+/// `%Config`. Empty when it cannot be run.
+fn config(perl: &Perl) -> HashMap<String, PathBuf> {
+    const SCRIPT: &str = "use Config; print map { qq($_\\t$Config{$_}\\n) } \
+         grep { $Config{$_} } qw(sitelibexp sitearchexp);";
+    let Ok(output) = perl.perl_command().args(["-e", SCRIPT]).output() else {
+        return HashMap::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(key, dir)| (key.to_string(), PathBuf::from(dir)))
+        .collect()
 }
 
 /// The modules in `dist_dir`'s `blib`, which is what gets installed.
@@ -376,15 +382,72 @@ mod tests {
         }
 
         fn has_dist(&self, distribution: &str, spec: &str, version: &str) -> bool {
-            let release = Resolved {
-                distribution: distribution.to_string(),
-                version: version.to_string(),
-                url: String::new(),
-                checksum: None,
-                archive_name: String::new(),
-            };
+            let release = release(distribution, version);
             is_current(&self.perl(), spec, &release)
         }
+    }
+
+    fn release(distribution: &str, version: &str) -> Resolved {
+        Resolved {
+            distribution: distribution.to_string(),
+            version: version.to_string(),
+            url: String::new(),
+            checksum: None,
+            archive_name: String::new(),
+        }
+    }
+
+    /// A stand-in for perl, whose architecture is called `arch`, that reports
+    /// this `@INC` and these directories.
+    #[cfg(unix)]
+    fn fake_perl(base: &Base, inc: &[&Path], config: &[(&str, &Path)]) -> Perl {
+        let mut report = "archname\tarch\n".to_string();
+        for dir in inc {
+            report += &format!("inc\t{}\n", dir.display());
+        }
+        for (key, dir) in config {
+            report += &format!("{key}\t{}\n", dir.display());
+        }
+        let path = base.0.join("perl");
+        // Written by another process: if this one had it open for writing, a
+        // child that another test starts could keep it from being run.
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod +x "$1""#, "sh"])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\ncat <<'END'\n{report}END\n"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        Perl::with_perl(path)
+    }
+
+    /// Records are found where they are written, and nowhere else.
+    #[cfg(unix)]
+    #[test]
+    fn records_go_to_the_architecture_library() {
+        let base = Base::new("sitearch");
+        let (lib, arch) = (base.0.join("share/perl"), base.0.join("lib/arch/perl"));
+        let dist = base.0.join("dist");
+        for dir in [&lib, &dist.join("blib/lib")] {
+            fs::create_dir_all(dir.join("Acme")).unwrap();
+            let text = "package Acme::Mod;\nour $VERSION = '0.5';\n1;\n";
+            fs::write(dir.join("Acme/Mod.pm"), text).unwrap();
+        }
+        let config = [("sitelibexp", lib.as_path()), ("sitearchexp", &arch)];
+        let perl = fake_perl(&base, &[&arch, &lib], &config);
+        let release = release("Acme-Mod", "2.0");
+        assert!(!is_current(&perl, "Acme-Mod", &release));
+        record(&perl, &release, &dist).unwrap();
+        assert!(arch.join(".meta/Acme-Mod-2.0/install.json").is_file());
+        assert!(!lib.join("arch").exists());
+        assert!(is_current(&perl, "Acme-Mod", &release));
+
+        // An install base always has the same layout.
+        let install = base.0.join("base");
+        let perl = perl.with_install_base(&install);
+        record(&perl, &release, &dist).unwrap();
+        let expected = "lib/perl5/arch/.meta/Acme-Mod-2.0/install.json";
+        assert!(install.join(expected).is_file());
     }
 
     #[test]

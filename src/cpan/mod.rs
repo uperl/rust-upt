@@ -1512,7 +1512,7 @@ impl Installer {
         if let Some(meta) = meta {
             cpanfile::merge(&mut tree, &Dependencies::from_meta(meta));
         }
-        self.check_perl(&label, &found.perl_version, &tree)?;
+        self.check_perl(&label, &found.perl_version, &tree, self.no_test)?;
         let missing = self.missing(
             &self.perl,
             self.resolved_requires(&tree, self.no_test).into_iter(),
@@ -1636,31 +1636,25 @@ impl Installer {
 
     /// Fail if the perl, which has the given `version`, is not one that `tree` allows. It
     /// is the one prerequisite that cannot be installed.
-    fn check_perl(&self, label: &str, version: &str, tree: &Dependencies) -> Result<()> {
-        let is_in = |dep: &Dependency| crate::dist::version_satisfies(&dep.version, version);
-        self.check_perl_version(label, version, tree, self.no_test)?;
-        for dep in applicable_conflicts(tree, self.no_test) {
-            if dep.module == "perl" && is_in(dep) {
-                bail!(
-                    "{label} conflicts with perl {}, and this is {version}",
-                    dep.version
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// The part of that which is about the versions it needs.
-    fn check_perl_version(
+    fn check_perl(
         &self,
         label: &str,
         version: &str,
         tree: &Dependencies,
         no_test: bool,
     ) -> Result<()> {
+        let is_in = |dep: &Dependency| crate::dist::version_satisfies(&dep.version, version);
         for dep in self.resolved_requires(tree, no_test) {
-            if dep.module == "perl" && !crate::dist::version_satisfies(&dep.version, version) {
+            if dep.module == "perl" && !is_in(dep) {
                 bail!("{label} needs perl {}, but this is {version}", dep.version);
+            }
+        }
+        for dep in applicable_conflicts(tree, no_test) {
+            if dep.module == "perl" && is_in(dep) {
+                bail!(
+                    "{label} conflicts with perl {}, and this is {version}",
+                    dep.version
+                );
             }
         }
         Ok(())
@@ -1835,7 +1829,7 @@ impl Installer {
                 // Before anything is installed or run.
                 let mut tree = dist.dependencies();
                 cpanfile::merge(&mut tree, &found.prereqs);
-                self.check_perl(&label, &found.perl_version, &tree)?;
+                self.check_perl(&label, &found.perl_version, &tree, self.no_test)?;
                 // What is missing is reported along with the rest.
                 self.report(&label, "cpanfile", true, 0, &[]);
                 Some(found)
@@ -1901,7 +1895,7 @@ impl Installer {
             let mut tree = dist.dependencies();
             tree.configure = Default::default();
             // Otherwise the script would do that.
-            self.check_perl_version(&label, native.perl_version(), &tree, no_test)?;
+            self.check_perl(&label, native.perl_version(), &tree, no_test)?;
             if goal != Goal::InstallDeps {
                 let outcome = logs.run_static(native, "configure")?;
                 step::prerequisites(&mut dist)?;
@@ -1945,10 +1939,14 @@ impl Installer {
         }
         if let Some(version) = perl_version {
             // Configuring may have added one.
-            self.check_perl(&label, version, &tree)?;
+            self.check_perl(&label, version, &tree, self.no_test)?;
         }
         self.install_tree(client, &label, "configure", &tree, missing, no_test)
             .await?;
+        if native.is_some() {
+            // There is no script that would look at these.
+            self.check_conflicts(&label, applicable_conflicts(&tree, no_test))?;
+        }
         if cpanfile.is_some() {
             self.check_installed(&label, self.resolved_requires(&tree, self.no_test))?;
             self.check_conflicts(&label, applicable_conflicts(&tree, self.no_test))?;

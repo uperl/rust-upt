@@ -215,8 +215,8 @@ reports `configure  ok (static install)`:
   for local directories, whose metadata can be out of date. The log says why, except for
   directories.
 * That is decided first. A step that fails is not tried again in the usual way.
-* As there is no script that could do it, `upt` checks the perl version, also with
-  `installdeps`.
+* As there is no script that could do it, `upt` checks the perl version, and, once the
+  prerequisites are installed, `conflicts`, also with `installdeps`.
 * `--no-static-install` always runs the script, for prerequisites too.
 
 stdout stays terse — one line per step per distribution, plus the missing
@@ -305,7 +305,7 @@ upt cpan installdeps ./cpanfile
   allows, and then before it installs or configures anything if it can tell by then.
 * It fails too if a module is installed, once the prerequisites are, in a version that
   the `cpanfile`, or the metadata next to it, has under `conflicts`. Without a
-  `cpanfile`, `conflicts` is not looked at.
+  `cpanfile`, `conflicts` is only looked at for a static install.
 * Options that say where a module comes from, such as `git`, `url` or `dist`, are not
   supported. The command fails, before it installs anything for the `cpanfile`, if a
   module with one is needed, even if it is installed already. With `--try-recommended`

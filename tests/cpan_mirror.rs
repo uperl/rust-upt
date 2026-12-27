@@ -3625,3 +3625,55 @@ fn the_commands_do_their_part_of_a_static_install() {
         assert_eq!(ran.code, Some(code), "{}", ran.show());
     }
 }
+
+#[test]
+fn a_static_install_enforces_conflicts() {
+    // Only known to be a conflict once it is installed.
+    const MODULE: &str = r#"{"runtime":{"requires":{"Acme::UPT::Other":"0"},
+        "conflicts":{"Acme::UPT::Other":"<= 1.0"}}}"#;
+    const FINE: &str = r#"{"runtime":{"requires":{"Acme::UPT::Other":"0"},
+        "conflicts":{"Acme::UPT::Other":"< 1.0","perl":"< 5.006"}}}"#;
+    const PERL: &str = r#"{"runtime":{"requires":{"Acme::UPT::Other":"0"},
+        "conflicts":{"perl":">= 5.006"}}}"#;
+    const TEST: &str = r#"{"runtime":{"requires":{"Acme::UPT::Other":"0"}},
+        "test":{"conflicts":{"Acme::UPT::Other":"<= 1.0"}}}"#;
+    const CONFIGURE: &str = r#"{"runtime":{"requires":{"Acme::UPT::Other":"0"}},
+        "configure":{"conflicts":{"Acme::UPT::Other":"<= 1.0","perl":">= 5.006"}}}"#;
+    let dist = |name, prereqs| MockDist::new(name, DIES, prereqs, PASSING).declares("1");
+    let dists = [
+        dist("Acme-UPT-Other", "{}"),
+        dist("Acme-UPT-Module", MODULE),
+        dist("Acme-UPT-Fine", FINE),
+        dist("Acme-UPT-Perl", PERL),
+        dist("Acme-UPT-InTest", TEST),
+        dist("Acme-UPT-Configure", CONFIGURE),
+    ];
+    let Some(mirror) = TestMirror::new("static-conflicts", &dists) else {
+        return;
+    };
+    let module = Some("conflicts with what is installed: Acme::UPT::Other");
+    let perl = Some("conflicts with perl >= 5.006, and this is 5.");
+    for (leaf, args, why) in [
+        ("Module", &["install"][..], module),
+        ("Module", &["test"], module),
+        ("Module", &["installdeps", "-n"], module),
+        ("Fine", &["install"], None),
+        ("Perl", &["install", "-n"], perl),
+        ("Perl", &["installdeps"], perl),
+        ("InTest", &["install"], module),
+        ("InTest", &["install", "-n"], None),
+        ("InTest", &["test", "-n"], module),
+        ("InTest", &["installdeps", "-n"], None),
+        ("Configure", &["install"], None),
+    ] {
+        let tag = format!("{leaf}-{}", args.concat());
+        let spec = format!("Acme::UPT::{leaf}");
+        let ran = mirror.run(&tag, &[args, &[&spec]].concat(), &[]);
+        assert_eq!(ran.code, Some(why.is_some().into()), "{}", ran.show());
+        assert!(ran.stderr.contains(why.unwrap_or("")), "{}", ran.show());
+        let installed = why.is_none() && args[0] == "install";
+        assert_eq!(ran.installed(leaf), installed, "{}", ran.show());
+        // That about the perl is known before anything is installed.
+        assert_eq!(ran.installed("Other"), leaf != "Perl", "{}", ran.show());
+    }
+}

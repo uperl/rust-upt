@@ -1133,7 +1133,37 @@ impl Installer {
             .await;
         *self.target.lock().unwrap() = None;
         result?;
-        self.check_installed(&label, self.resolved_requires(&tree, self.no_test))
+        self.check_installed(&label, self.resolved_requires(&tree, self.no_test))?;
+        self.check_conflicts(&label, applicable_conflicts(&tree, self.no_test))
+    }
+
+    /// Fail if a version that is installed is one of the `conflicts`.
+    fn check_conflicts<'a>(
+        &self,
+        label: &str,
+        conflicts: impl IntoIterator<Item = &'a Dependency>,
+    ) -> Result<()> {
+        let mut found = BTreeSet::new();
+        for dep in conflicts {
+            // That is not a module: see `load_cpanfile`.
+            if dep.module == "perl" || !satisfied(&self.perl, dep) {
+                continue;
+            }
+            let version = self.perl.module(&dep.module).and_then(|m| m.version);
+            found.insert(format!(
+                "{} is installed as {}",
+                format_missing(std::slice::from_ref(dep)),
+                version.as_deref().unwrap_or("an unknown version")
+            ));
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        let found: Vec<String> = found.into_iter().collect();
+        bail!(
+            "{label} conflicts with what is installed: {}",
+            found.join(", ")
+        )
     }
 
     /// Run the `cpanfile` at `path`, as a step of the distribution or project that the
@@ -1216,6 +1246,18 @@ impl Installer {
             {
                 bail!(
                     "{} needs perl {}, but this is {}",
+                    path.display(),
+                    dep.version,
+                    found.perl_version
+                );
+            }
+        }
+        for dep in applicable_conflicts(&found.prereqs, self.no_test) {
+            if dep.module == "perl"
+                && crate::dist::version_satisfies(&dep.version, &found.perl_version)
+            {
+                bail!(
+                    "{} conflicts with perl {}, and this is {}",
                     path.display(),
                     dep.version,
                     found.perl_version
@@ -1466,6 +1508,7 @@ impl Installer {
         if cpanfile.is_some() {
             // Before anything is run with the wrong version.
             self.check_installed(&label, pre.iter().chain(more))?;
+            self.check_conflicts(&label, cpanfile.map_or(&[][..], |c| &c.configure.conflicts))?;
         }
 
         // --- configure.
@@ -1500,6 +1543,7 @@ impl Installer {
             .await?;
         if cpanfile.is_some() {
             self.check_installed(&label, self.resolved_requires(&tree, self.no_test))?;
+            self.check_conflicts(&label, applicable_conflicts(&tree, self.no_test))?;
         }
 
         // --- build / test / install.
@@ -1759,6 +1803,16 @@ impl DepKinds {
             suggests,
         }
     }
+}
+
+/// What `tree` says it conflicts with, in the phases that [`phase_deps`] is about.
+fn applicable_conflicts(tree: &Dependencies, no_test: bool) -> Vec<&Dependency> {
+    let test = (!no_test).then_some(&tree.test);
+    [&tree.configure, &tree.build, &tree.runtime]
+        .into_iter()
+        .chain(test)
+        .flat_map(|phase| &phase.conflicts)
+        .collect()
 }
 
 /// The prerequisites a resolved dependency `tree` contributes to an install run:

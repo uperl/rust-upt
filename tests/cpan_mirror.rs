@@ -2241,3 +2241,72 @@ fn cpanfile_configure_prerequisites_are_checked_before_configuring() {
         assert_eq!(ran.stderr.contains(why), !ok, "{}", ran.show());
     }
 }
+
+#[test]
+fn cpanfile_conflicts_are_enforced() {
+    let Some(mirror) = TestMirror::new("cpanfile-conflict", &mock_dists()) else {
+        return;
+    };
+    let why = "Acme::UPT::Runtime (== 1.0) is installed as 1.00";
+    for (n, (text, option, expected)) in [
+        ("conflicts 'Acme::UPT::Runtime', '== 1.0';", "-v", Some(why)),
+        ("conflicts 'Acme::UPT::Runtime', '== 1.5';", "-v", None),
+        (
+            "conflicts 'Acme::UPT::Runtime';",
+            "-v",
+            Some("is installed as 1.00"),
+        ),
+        ("conflicts 'Acme::UPT::Build';", "-v", None),
+        (
+            "on test => sub { conflicts 'Acme::UPT::Runtime', '== 1.0' };",
+            "-v",
+            Some(why),
+        ),
+        (
+            "on test => sub { conflicts 'Acme::UPT::Runtime', '== 1.0' };",
+            "-n",
+            None,
+        ),
+        (
+            "on develop => sub { conflicts 'Acme::UPT::Runtime' };",
+            "-v",
+            None,
+        ),
+        (
+            "conflicts 'perl', '>= 5.006';",
+            "-v",
+            Some("conflicts with perl >= 5.006"),
+        ),
+        ("conflicts 'perl', '< 5.006';", "-v", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = format!("conflict-{n}");
+        let text = format!("requires 'Acme::UPT::Runtime', '0.5';\n{text}");
+        let dir = cpanfile_project(&mirror, &tag, &text);
+        // The second time, there is nothing to install.
+        for _ in 0..2 {
+            let ran = mirror.run_in(&dir, &tag, &["installdeps", option, "."], &[]);
+            let code = i32::from(expected.is_some());
+            assert_eq!(ran.code, Some(code), "{text}: {}", ran.show());
+            let said = expected.is_none_or(|why| ran.stderr.contains(why));
+            assert!(said, "{text}: {}", ran.show());
+        }
+    }
+
+    // Before configuring, if it is for that, and otherwise after.
+    let dir = local_dist(mirror.tmp.path(), &here_dist());
+    for (tag, phase, configured) in [("early", "configure", false), ("late", "runtime", true)] {
+        let text = format!(
+            "configure_requires 'Acme::UPT::Configure';\n\
+             on {phase} => sub {{ conflicts 'Acme::UPT::Configure', '1.0' }};\n"
+        );
+        std::fs::write(dir.join("cpanfile"), text).unwrap();
+        let ran = mirror.run_in(&dir, tag, &["installdeps", "."], &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        assert_eq!(ran.steps("Here").contains(&"configure"), configured);
+        let why = "Acme-UPT-Here-1.00 conflicts with what is installed: Acme::UPT::Configure";
+        assert!(ran.stderr.contains(why), "{}", ran.show());
+    }
+}

@@ -1,4 +1,4 @@
-//! `upt cpan` — install distributions from CPAN by name.
+//! `upt cpan` — install and test distributions from CPAN by name.
 //!
 //! Where [`upt dist`](crate::dist) drives the build lifecycle of an *already
 //! unpacked* distribution, `upt cpan` starts from a module or distribution
@@ -25,6 +25,13 @@
 //!   and else for a distribution; `--module` and `--dist` allow only the one.
 //!   `--verbose` shows the output of the build steps on standard error while
 //!   they run; the logs have it either way.
+//!
+//! * `upt cpan test <SPEC>...` does the same, with the same options, except that
+//!   each SPEC is tested and not installed. It is always built and tested, even
+//!   if it is current, so there is no `--reinstall`. Prerequisites, including
+//!   those of its tests, are installed as usual, and `--no-test` is only about
+//!   them. A release can be both, when one SPEC needs another: it is then built
+//!   once to be tested, and once to be installed.
 //!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
@@ -67,6 +74,8 @@
 //! * `install.log` — the merged raw output of every build step, for every dist.
 //! * `<dist>-<version>/` — the unpacked tarball (its `Makefile.PL` / `Build.PL`
 //!   sits directly in here), with an `install.log` of its own.
+//!   If `upt cpan test` builds a release twice, the second one's files are named
+//!   `<dist>-<version>_2`.
 //! * `<dist>-<version>.install.log` — the original of that, which the build does
 //!   not touch. The one in the build directory is restored from it after each
 //!   step.
@@ -130,17 +139,18 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
 
     let Cli { command } = cli;
     match command {
-        Command::Install(args) => install(cx, args),
+        Command::Install(args) => build(cx, args.build, Goal::Install, args.reinstall),
+        Command::Test(args) => build(cx, args, Goal::Test, false),
         Command::Upload(args) => upload(cx, args),
     }
 }
 
-/// Install distributions from CPAN by name.
+/// Install and test distributions from CPAN by name.
 #[derive(Debug, Parser)]
 #[command(
     name = "upt cpan",
     version,
-    about = "Install distributions from CPAN by name",
+    about = "Install and test distributions from CPAN by name",
     long_about = None,
 )]
 struct Cli {
@@ -148,8 +158,8 @@ struct Cli {
     command: Command,
 }
 
-/// Options that override the `[cpan]` config section for `upt cpan install`
-/// (`upt cpan upload` doesn't fetch anything, so it has no use for these).
+/// Options that override the `[cpan]` config section for `upt cpan install` and
+/// `test` (`upt cpan upload` doesn't fetch anything, so it has no use for these).
 #[derive(Debug, Args)]
 struct CommonArgs {
     /// Where to fetch releases from, overriding `cpan.source`.
@@ -222,6 +232,11 @@ enum Command {
     /// `--try-suggested`).
     Install(InstallArgs),
 
+    /// Build and test each SPEC like `install` does, but do not install it. Its
+    /// prerequisites, including those of its tests, are installed. It is tested
+    /// even if it is already installed.
+    Test(BuildArgs),
+
     /// Upload one or more distribution tarballs to PAUSE, using credentials
     /// from `~/.pause`, the same way `cpan-upload` does for a local file
     /// (none of its extra options are implemented). `--check` instead
@@ -233,9 +248,21 @@ enum Command {
 #[derive(Debug, Args)]
 struct InstallArgs {
     #[command(flatten)]
+    build: BuildArgs,
+
+    /// Install each SPEC even when it is already current.
+    /// Prerequisites that are already satisfied are still left alone.
+    #[arg(long)]
+    reinstall: bool,
+}
+
+/// Arguments for both `upt cpan install` and `upt cpan test`.
+#[derive(Debug, Args)]
+struct BuildArgs {
+    #[command(flatten)]
     common: CommonArgs,
 
-    /// Modules or distributions to install (e.g. `JSON::PP`, `JSON-PP`).
+    /// Modules or distributions to install or test (e.g. `JSON::PP`, `JSON-PP`).
     #[arg(value_name = "SPEC", required = true)]
     packages: Vec<String>,
 
@@ -250,7 +277,8 @@ struct InstallArgs {
     verbose: bool,
 
     /// Install without running the test suite first, and without installing
-    /// `test`-phase prerequisites.
+    /// `test`-phase prerequisites. With `upt cpan test`, this is only for
+    /// prerequisites: each SPEC is still tested.
     #[arg(long = "no-test", visible_alias = "no-tests", short = 'n')]
     no_test: bool,
 
@@ -280,11 +308,6 @@ struct InstallArgs {
     #[arg(long = "pure-perl", visible_alias = "pureperl")]
     pure_perl: bool,
 
-    /// Install each SPEC even when it is already current.
-    /// Prerequisites that are already satisfied are still left alone.
-    #[arg(long)]
-    reinstall: bool,
-
     /// Take each SPEC for a module, and fail if there is none by that name,
     /// rather than try it as a distribution.
     #[arg(long, conflicts_with = "dist")]
@@ -296,7 +319,7 @@ struct InstallArgs {
     dist: bool,
 }
 
-impl InstallArgs {
+impl BuildArgs {
     /// What every SPEC has to be, if that was given.
     fn kind(&self) -> Option<Kind> {
         match (self.module, self.dist) {
@@ -326,9 +349,9 @@ struct UploadArgs {
     check: bool,
 }
 
-/// `upt cpan install`: set up the run directory, then walk each SPEC through the
-/// build pipeline on a Tokio runtime.
-fn install(cx: &crate::Cx, args: InstallArgs) -> Result<i32> {
+/// `upt cpan install` and `upt cpan test`, depending on the `goal`: set up the run
+/// directory, then walk each SPEC through the build pipeline on a Tokio runtime.
+fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result<i32> {
     let resolved = args.common.resolve(cx);
 
     let (_name, perl_config) = crate::perl::resolve_perl(cx, args.perl.as_deref())?;
@@ -392,7 +415,8 @@ fn install(cx: &crate::Cx, args: InstallArgs) -> Result<i32> {
             try_recommend: args.try_recommend,
             try_suggest: args.try_suggest,
             pure_perl: args.pure_perl,
-            reinstall: args.reinstall,
+            goal,
+            reinstall,
             kind: args.kind(),
             mirror_base_url: resolved.mirror_base_url,
             packages,
@@ -400,7 +424,7 @@ fn install(cx: &crate::Cx, args: InstallArgs) -> Result<i32> {
         };
 
         for spec in &args.packages {
-            installer.install_spec(&client, spec.clone()).await?;
+            installer.build_spec(&client, spec.clone()).await?;
         }
         println!("logs: {}", installer.log_path.display());
         anyhow::Ok(())
@@ -829,6 +853,8 @@ struct Installer {
     /// Build every distribution without compiling XS, via
     /// `Distribution::with_pure_perl` (`--pure-perl`).
     pure_perl: bool,
+    /// What to do with top-level SPECs. Prerequisites are always installed.
+    goal: Goal,
     /// Install top-level SPECs even when they are current (`--reinstall`).
     reinstall: bool,
     /// What top-level SPECs have to be (`--module`, `--dist`); `None` for a
@@ -838,7 +864,17 @@ struct Installer {
     /// The mirror's `02packages.details.txt` index, loaded once when
     /// `source = "mirror"`; `None` in MetaCPAN mode, which is how to tell.
     packages: Option<PackageDetails>,
-    started: Mutex<HashSet<String>>,
+    /// Each distribution and what it was built for. One that was tested still has
+    /// to be installed if something needs it, and the other way around.
+    started: Mutex<HashSet<(String, Goal)>>,
+}
+
+/// What a distribution is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Goal {
+    Install,
+    /// To run its tests, and not install it.
+    Test,
 }
 
 /// What a SPEC turned out to be the name of. `Moo` could be either.
@@ -864,9 +900,9 @@ struct Resolved {
 }
 
 impl Installer {
-    /// Install one top-level SPEC (a module *or* distribution name), unless it is
-    /// already current. `--reinstall` skips that check.
-    fn install_spec<'a>(
+    /// Install or test one top-level SPEC (a module *or* distribution name). One to
+    /// install is skipped if it is already current, without `--reinstall`.
+    fn build_spec<'a>(
         &'a self,
         client: &'a Client,
         spec: String,
@@ -874,8 +910,9 @@ impl Installer {
         Box::pin(async move {
             let (resolved, kind) = self.resolve_spec(client, &spec).await?;
             // What this run has itself installed was reported already.
-            if !self.reinstall
-                && !self.is_started(&resolved.distribution)
+            if self.goal == Goal::Install
+                && !self.reinstall
+                && !self.is_started(&resolved.distribution, Goal::Install)
                 && let Some(why) = self.current(client, &spec, kind, &resolved).await
             {
                 println!(
@@ -884,7 +921,7 @@ impl Installer {
                 );
                 return Ok(());
             }
-            self.install_resolved(client, resolved).await
+            self.build_resolved(client, resolved, self.goal).await
         })
     }
 
@@ -932,7 +969,7 @@ impl Installer {
 
     /// Install the distribution that provides `dep.module`, unless it is already
     /// satisfied on the build interpreter's search path or has already been
-    /// built in this run.
+    /// installed in this run.
     fn install_dep<'a>(
         &'a self,
         client: &'a Client,
@@ -946,16 +983,19 @@ impl Installer {
                 .resolve_module(client, &dep.module)
                 .await
                 .with_context(|| format!("resolving prerequisite {}", dep.module))?;
-            self.install_resolved(client, resolved).await
+            self.build_resolved(client, resolved, Goal::Install).await
         })
     }
 
-    /// Download, unpack, and run the pipeline for an already-resolved release.
-    async fn install_resolved(&self, client: &Client, resolved: Resolved) -> Result<()> {
+    /// Download, unpack, and run the pipeline for an already-resolved release, as
+    /// far as the `goal` needs.
+    async fn build_resolved(&self, client: &Client, resolved: Resolved, goal: Goal) -> Result<()> {
         let label = format!("{}-{}", resolved.distribution, resolved.version);
-        if !self.mark_started(&resolved.distribution) {
+        if !self.mark_started(&resolved.distribution, goal) {
             return Ok(());
         }
+        // `--no-test` is not about what is there to be tested.
+        let no_test = self.no_test && goal == Goal::Install;
 
         let bytes = fetch(client, &resolved.url)
             .await
@@ -966,26 +1006,29 @@ impl Installer {
         fs::write(&archive_path, &bytes)
             .with_context(|| format!("writing {}", archive_path.display()))?;
 
-        let extracted = cpan_distribution_extractor::extract(&archive_path, &self.run_dir)
+        // A build for the other goal, and its logs, can be there already.
+        let name = if self.run_dir.join(&label).exists() {
+            format!("{label}_2")
+        } else {
+            label.clone()
+        };
+        let target = self.run_dir.join(&name);
+        // Not directly into the run directory, for the same reason.
+        let unpacking = self.run_dir.join(format!("{name}.unpacking"));
+        let extracted = cpan_distribution_extractor::extract(&archive_path, &unpacking)
             .with_context(|| format!("unpacking {}", archive_path.display()))?;
-        let target = self.run_dir.join(&label);
-        if extracted != target {
-            if target.exists() {
-                let _ = fs::remove_dir_all(&target);
-            }
-            fs::rename(&extracted, &target).with_context(|| {
-                format!("renaming {} to {}", extracted.display(), target.display())
-            })?;
-        }
+        fs::rename(&extracted, &target)
+            .with_context(|| format!("renaming {} to {}", extracted.display(), target.display()))?;
+        let _ = fs::remove_dir(&unpacking);
         println!("{label}  fetch  ok");
 
-        let logs = step::Logs::create(&label, &self.run_dir, &self.log_path, self.verbose)?;
+        let logs = step::Logs::create(&label, &name, &self.run_dir, &self.log_path, self.verbose)?;
         let mut dist = self.open_distribution(&target)?;
 
         // --- pre-configure: compute configure prerequisites, install missing.
         let pre = dist.execute_pre_configure();
         self.write_step_json(
-            &label,
+            &name,
             "pre-configure",
             envelope(
                 Some(crate::dist::pre_configure_prereqs_json(&pre)),
@@ -1004,8 +1047,11 @@ impl Installer {
         let outcome = logs.run(&dist, "configure")?;
         let tree = step::prerequisites(&mut dist)?;
         let prereqs = crate::dist::resolved_prereqs_json(&tree);
-        self.finish_step(&logs, &label, "configure", &outcome, Some(prereqs))?;
-        let missing = self.missing(&dist.perl, self.resolved_requires(&tree).into_iter());
+        self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+        let missing = self.missing(
+            &dist.perl,
+            self.resolved_requires(&tree, no_test).into_iter(),
+        );
         self.report(&label, "configure", true, 0, &missing);
         for dep in missing {
             self.install_dep(client, dep).await?;
@@ -1013,7 +1059,10 @@ impl Installer {
 
         // `--try-recommended` / `--try-suggested`: attempt these, but a build
         // failure for one is logged and stepped over, not fatal.
-        let optional = self.missing(&dist.perl, self.resolved_optional(&tree).into_iter());
+        let optional = self.missing(
+            &dist.perl,
+            self.resolved_optional(&tree, no_test).into_iter(),
+        );
         for dep in optional {
             let module = dep.module.clone();
             if let Err(err) = self.install_dep(client, dep).await {
@@ -1022,12 +1071,19 @@ impl Installer {
         }
 
         // --- build / test / install.
-        let mut steps = vec!["build", "test", "install"];
-        steps.retain(|step| *step != "test" || !self.no_test);
+        let steps: &[&str] = match goal {
+            Goal::Test => &["build", "test"],
+            Goal::Install if no_test => &["build", "install"],
+            Goal::Install => &["build", "test", "install"],
+        };
         for step in steps {
             let outcome = logs.run(&dist, step)?;
-            self.finish_step(&logs, &label, step, &outcome, None)?;
+            self.finish_step(&logs, step, &outcome, None)?;
             self.report(&label, step, true, 0, &[]);
+        }
+
+        if goal == Goal::Test {
+            return Ok(());
         }
 
         // The release is installed either way; without the record, the next run
@@ -1039,12 +1095,11 @@ impl Installer {
         Ok(())
     }
 
-    /// Write `<label>.<step>.json` for a step that has run, and stop the whole run
-    /// if it failed.
+    /// Write `<name>.<step>.json` for a step that has run, and stop the whole run if
+    /// it failed.
     fn finish_step(
         &self,
         logs: &step::Logs,
-        label: &str,
         step: &str,
         outcome: &step::Outcome,
         prereqs: Option<Value>,
@@ -1052,11 +1107,12 @@ impl Installer {
         let success = outcome.status.success();
         let code = exit_code_parts(success, outcome.status.code());
         self.write_step_json(
-            label,
+            &logs.name,
             step,
             envelope(prereqs, &outcome.output, code, success),
         )?;
         if !success {
+            let label = &logs.label;
             self.report(label, step, false, code, &[]);
             bail!(
                 "{step} failed for {label} (exit {code}); see {}",
@@ -1066,29 +1122,32 @@ impl Installer {
         Ok(())
     }
 
-    /// Record that `distribution` is being handled this run. Returns `false`
-    /// when it was already recorded, so the caller should skip it.
-    fn mark_started(&self, distribution: &str) -> bool {
+    /// Record that `distribution` is being built for `goal` this run. Returns
+    /// `false` when it was already recorded, so the caller should skip it.
+    fn mark_started(&self, distribution: &str, goal: Goal) -> bool {
         self.started
             .lock()
             .unwrap()
-            .insert(distribution.to_string())
+            .insert((distribution.to_string(), goal))
     }
 
-    /// Whether [`mark_started`](Self::mark_started) has recorded `distribution`.
-    fn is_started(&self, distribution: &str) -> bool {
-        self.started.lock().unwrap().contains(distribution)
+    /// Whether [`mark_started`](Self::mark_started) has recorded this.
+    fn is_started(&self, distribution: &str, goal: Goal) -> bool {
+        self.started
+            .lock()
+            .unwrap()
+            .contains(&(distribution.to_string(), goal))
     }
 
     /// The prerequisites from a resolved dependency tree that `upt cpan` must
     /// install (a failure is fatal): the `requires` of `configure`, `build` and
-    /// `runtime` always, plus `test` unless `--no-test`; and, when
+    /// `runtime` always, plus `test` unless `no_test`; and, when
     /// `--recommended` / `--suggested` are given, the `recommends` / `suggests`
     /// of those same phases alongside them.
-    fn resolved_requires<'a>(&self, tree: &'a Dependencies) -> Vec<&'a Dependency> {
+    fn resolved_requires<'a>(&self, tree: &'a Dependencies, no_test: bool) -> Vec<&'a Dependency> {
         phase_deps(
             tree,
-            self.no_test,
+            no_test,
             DepKinds::required(self.recommend, self.suggest),
         )
     }
@@ -1096,11 +1155,11 @@ impl Installer {
     /// The prerequisites from a resolved dependency tree that `--try-recommended`
     /// / `--try-suggested` ask `upt cpan` to attempt without letting a failure
     /// stop the run: the `recommends` / `suggests` of `configure`, `build` and
-    /// `runtime`, plus `test` unless `--no-test`.
-    fn resolved_optional<'a>(&self, tree: &'a Dependencies) -> Vec<&'a Dependency> {
+    /// `runtime`, plus `test` unless `no_test`.
+    fn resolved_optional<'a>(&self, tree: &'a Dependencies, no_test: bool) -> Vec<&'a Dependency> {
         phase_deps(
             tree,
-            self.no_test,
+            no_test,
             DepKinds {
                 requires: false,
                 recommends: self.try_recommend,
@@ -1228,10 +1287,10 @@ impl Installer {
         })
     }
 
-    /// Write `<label>.<step>.json` with the same body `upt dist <step> --json`
+    /// Write `<name>.<step>.json` with the same body `upt dist <step> --json`
     /// produces.
-    fn write_step_json(&self, label: &str, step: &str, body: Value) -> Result<()> {
-        let path = self.run_dir.join(format!("{label}.{step}.json"));
+    fn write_step_json(&self, name: &str, step: &str, body: Value) -> Result<()> {
+        let path = self.run_dir.join(format!("{name}.{step}.json"));
         fs::write(&path, crate::json::to_string(&body, false))
             .with_context(|| format!("writing {}", path.display()))
     }
@@ -1613,10 +1672,11 @@ mod tests {
         Cli::try_parse_from(argv).unwrap()
     }
 
-    fn install_args(args: &[&str]) -> InstallArgs {
+    /// The arguments of `install`, except for what only that has.
+    fn install_args(args: &[&str]) -> BuildArgs {
         match parse(args).command {
-            Command::Install(args) => args,
-            Command::Upload(_) => panic!("expected an `install` command"),
+            Command::Install(args) => args.build,
+            other => panic!("expected an `install` command, not {other:?}"),
         }
     }
 
@@ -1820,10 +1880,37 @@ mod tests {
 
     #[test]
     fn only_install_accepts_the_reinstall_flag() {
-        assert!(!install_args(&["install", "JSON::PP"]).reinstall);
-        assert!(install_args(&["install", "--reinstall", "JSON::PP"]).reinstall);
-        let upload = ["upt cpan", "upload", "--reinstall", "x.tar.gz"];
-        assert!(Cli::try_parse_from(upload).is_err());
+        for (argv, expected) in [
+            (&["install", "Moo"][..], false),
+            (&["install", "--reinstall", "Moo"], true),
+        ] {
+            let Command::Install(args) = parse(argv).command else {
+                panic!("expected an `install` command");
+            };
+            assert_eq!(args.reinstall, expected);
+        }
+        for command in ["test", "upload"] {
+            let argv = ["upt cpan", command, "--reinstall", "Moo"];
+            let err = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
+    }
+
+    #[test]
+    fn test_accepts_what_install_does_except_reinstall() {
+        let cli = command();
+        let options = |name: &str| -> Vec<String> {
+            cli.find_subcommand(name)
+                .unwrap()
+                .get_arguments()
+                .map(|arg| format!("{arg:?}"))
+                .collect()
+        };
+        let (mut install, test) = (options("install"), options("test"));
+        let count = install.len();
+        install.retain(|arg| !arg.contains("\"reinstall\""));
+        assert_eq!(install.len(), count - 1);
+        assert_eq!(install, test);
     }
 
     #[test]
@@ -2190,6 +2277,7 @@ mod tests {
             try_recommend: false,
             try_suggest: false,
             pure_perl: false,
+            goal: Goal::Install,
             reinstall: false,
             kind,
             mirror_base_url: "https://m/".to_string(),

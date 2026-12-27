@@ -175,6 +175,24 @@ newest where symlinks are supported):
 * `<dist>-<version>.<step>.json` — written as each step completes, with the same
   JSON body `upt dist <step> --json` produces.
 
+### `upt cpan test <SPEC>...`
+
+Test distributions from CPAN without installing them. This does what
+[`upt cpan install`](#upt-cpan-install-spec) does, up to and including the `test`
+step of each `SPEC`. What it needs, for its tests too, is installed. If its tests
+fail, so does the command.
+
+A `SPEC` is always built and tested, even if it is already installed. The options
+are those of `install`, except that:
+
+* there is no `--reinstall`;
+* `--no-test` (`-n`) is only for prerequisites, which are then installed untested
+  and without their own `test`-phase prerequisites. Each `SPEC` is still tested.
+
+If one `SPEC` is a prerequisite of another, it is installed for that as well. It is
+then built twice, and the files of the second build are named
+`<dist>-<version>_2`.
+
 ### `upt perl <SUBCOMMAND>`
 
 Run a configured `perl` and manage the named `perl-wrapper` configurations in

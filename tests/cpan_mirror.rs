@@ -1046,3 +1046,128 @@ fn a_build_cannot_damage_its_log() {
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "precious");
     }
 }
+
+/// Publish `Acme-UPT-Built-1.00` on the disk mirror `dir`, as all there is. Its
+/// `Build.PL` and the `Build` script that writes only report how they are run,
+/// so `Module::Build` is not needed. `Build test` waits for `UPT_TEST_GO`.
+fn publish_built(dir: &Path, src: &Path) {
+    let name = "Acme-UPT-Built-1.00";
+    let root = src.join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("META.json"),
+        r#"{"name":"Acme-UPT-Built","version":"1.00","dynamic_config":0,
+            "release_status":"stable","meta-spec":{"version":2},
+            "prereqs":{"configure":{"requires":{"Module::Build::AcmeUPT":"0"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Build.PL"),
+        r#"$| = 1;
+print "Build.PL got [@ARGV]\n";
+print STDERR "Build.PL on stderr\n";
+open my $build, '>', 'Build' or die $!;
+print $build <<'END';
+$| = 1;
+die "not in the build directory" unless -e 'Build.PL';
+print "Build got [@ARGV]\n";
+print STDERR "Build [@ARGV] on stderr\n";
+if ("@ARGV" eq 'test') {
+    my $go = $ENV{UPT_TEST_GO};
+    for (1 .. 200) { last if -e $go; select undef, undef, undef, 0.1 }
+    die "nobody saw the output" unless -e $go;
+}
+END
+close $build or die $!;
+"#,
+    )
+    .unwrap();
+
+    let path = format!("A/AC/ACME/{name}.tar.gz");
+    let archive = dir.join("authors/id").join(&path);
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dir.join("modules")).unwrap();
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(src)
+        .arg(name)
+        .status()
+        .expect("run tar");
+    assert!(status.success());
+    let mut index = PackageDetails::new();
+    let version = Some("1.00".to_string());
+    index
+        .add_entry(Entry::new("Acme::UPT::Built".to_string(), version, path))
+        .unwrap();
+    std::fs::write(
+        dir.join("modules/02packages.details.txt.gz"),
+        index.to_gz_bytes().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_distribution_with_a_build_pl_is_run_and_logged_like_others() {
+    for tool in ["perl", "tar"] {
+        if !tool_available(tool) {
+            eprintln!("skipping cpan Build.PL integration test: `{tool}` not on PATH");
+            return;
+        }
+    }
+
+    let tmp = TempDir::new("built");
+    let src = tmp.path().join("src");
+    let mirror_dir = tmp.path().join("mirror");
+    publish_built(&mirror_dir, &src);
+    let base = format!("file://{}", mirror_dir.display());
+
+    for (tag, flags, configure) in [
+        ("plain", &["-v"][..], "Build.PL got []\n"),
+        (
+            "pure",
+            &["-v", "--pure-perl"][..],
+            "Build.PL got [--pureperl-only]\n",
+        ),
+    ] {
+        // Its configure prerequisite, already installed.
+        let lib = tmp.path().join(format!("install-{tag}/lib/perl5"));
+        std::fs::create_dir_all(lib.join("Module/Build")).unwrap();
+        let text = "package Module::Build::AcmeUPT;\nour $VERSION = '1';\n1;\n";
+        std::fs::write(lib.join("Module/Build/AcmeUPT.pm"), text).unwrap();
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        let cache = install_cmd(&mut cmd, tmp.path(), tag, &base, "Acme::UPT::Built");
+        let go = tmp.path().join(format!("go-{tag}"));
+        cmd.args(flags).env("UPT_TEST_GO", &go);
+        // The test step ends only once these have been seen.
+        let seen = ["Build got [test]\n", "Build [test] on stderr\n"];
+        let (code, stdout, stderr) = run_live(cmd, &go, &seen);
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        for step in ["configure", "build", "test", "install"] {
+            let line = format!("Acme-UPT-Built-1.00  {step}  ok\n");
+            assert!(stdout.contains(&line), "{stdout}");
+        }
+
+        // This is all there is to log, in order.
+        let mut expected =
+            format!("===== Acme-UPT-Built-1.00  configure =====\n{configure}Build.PL on stderr\n");
+        for (step, target) in [("build", ""), ("test", "test"), ("install", "install")] {
+            expected += &format!(
+                "===== Acme-UPT-Built-1.00  {step} =====\n\
+                 Build got [{target}]\nBuild [{target}] on stderr\n"
+            );
+        }
+        assert!(stderr.contains(&expected), "{stderr}");
+        let dir = run_dir(&cache);
+        for log in [
+            "Acme-UPT-Built-1.00/install.log",
+            "Acme-UPT-Built-1.00.install.log",
+            "install.log",
+        ] {
+            let text = std::fs::read_to_string(dir.join(log)).unwrap();
+            assert_eq!(text, expected, "{log}");
+        }
+    }
+}

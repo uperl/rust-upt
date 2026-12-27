@@ -2830,6 +2830,7 @@ fn download_from_metacpan_is_verified() {
         let url = format!("http://127.0.0.1:{port}/");
         let args = [
             "download",
+            "-v",
             "--source",
             "metacpan",
             "--metacpan-base-url",
@@ -2837,6 +2838,17 @@ fn download_from_metacpan_is_verified() {
             "Acme::UPT::Top",
         ];
         let (code, stdout, stderr) = run_fetch(fetch_cmd(tmp.path(), "", &args), "");
+        let archive_url = format!("{url}{}", dist.archive_name());
+        for line in [
+            format!("Acme::UPT::Top  resolve  asking MetaCPAN for a module at {url}\n"),
+            "Acme::UPT::Top  resolve  found the module in Acme-UPT-Top-1.00\n".to_string(),
+            format!("Acme-UPT-Top-1.00  download  {archive_url}\n"),
+        ] {
+            assert!(stderr.contains(&line), "{line}{stderr}");
+        }
+        let verified = format!("Acme-UPT-Top-1.00  verify  SHA-256 is {checksum}\n");
+        assert_eq!(stderr.contains(&verified), ok, "{stderr}");
+        assert_eq!(stderr.contains("  unpack  "), ok, "{stderr}");
         if ok {
             assert_eq!(code, Some(0), "{stderr}");
             assert_only_unpacked(Path::new(stdout.trim_end()), "Acme-UPT-Top");
@@ -2950,5 +2962,67 @@ fn look_does_not_run_a_shell_from_the_release() {
         assert!(lines[1].ends_with("/Acme-UPT-Top-1.00"), "{case}");
         let warned = stderr.contains("warning: could not run");
         assert_eq!(warned, says == "fallback", "{case}");
+    }
+}
+
+/// It only adds to standard error.
+#[cfg(unix)]
+#[test]
+fn verbose_download_and_look_tell_what_they_do() {
+    let Some(mirror) = TestMirror::new("fetch-verbose", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    for (command, spec, status) in [
+        ("download", "Acme-UPT-Top", 0),
+        ("download", "Acme::UPT::None", 1),
+        ("look", "Acme-UPT-Top", 5),
+        ("look", "Acme::UPT::None", 1),
+    ] {
+        let mut plain = Vec::new();
+        for flag in [None, Some("-v"), Some("--verbose")] {
+            let args: Vec<&str> = [command, spec].into_iter().chain(flag).collect();
+            let mut cmd = fetch_cmd(tmp, &mirror.base, &args);
+            cmd.env_remove("SHELL");
+            let (code, stdout, stderr) = run_fetch(cmd, "pwd -P; exit 5\n");
+            let case = format!("{args:?}: {stdout}\n{stderr}");
+            assert_eq!(code, Some(status), "{case}");
+            assert_eq!(stdout.lines().count(), usize::from(status != 1), "{case}");
+
+            let looking = format!(
+                "{spec}  resolve  looking in {}/modules/02packages.details.txt.gz",
+                mirror.base
+            );
+            let mut notes = vec![looking];
+            if status != 1 {
+                let dir = Path::new(stdout.trim_end());
+                assert_only_unpacked(dir, "Acme-UPT-Top");
+                let archive = mirror.tmp.path().join("mirror/authors/id");
+                let size = std::fs::metadata(archive.join("A/AC/ACME/Acme-UPT-Top-1.00.tar.gz"));
+                let label = "Acme-UPT-Top-1.00";
+                notes.extend([
+                    format!("{spec}  resolve  found the distribution in {label}"),
+                    format!(
+                        "{label}  download  {}/authors/id/A/AC/ACME/{label}.tar.gz",
+                        mirror.base
+                    ),
+                    format!("{label}  download  got {} bytes", size.unwrap().len()),
+                    format!("{label}  unpack  {0}.tar.gz to {0}", dir.display()),
+                ]);
+            }
+            // The other lines are the same as without it, except for the run directory.
+            let (told, rest): (Vec<&str>, Vec<&str>) = stderr
+                .lines()
+                .filter(|line| !line.starts_with("run: ") && !line.starts_with("running "))
+                .partition(|line| notes.iter().any(|note| note == line));
+            let rest: Vec<String> = rest.into_iter().map(str::to_string).collect();
+            if flag.is_none() {
+                assert!(told.is_empty(), "{case}");
+                plain = rest;
+            } else {
+                assert_eq!(told, notes, "{case}");
+                assert_eq!(rest, plain, "{case}");
+            }
+        }
     }
 }

@@ -421,6 +421,7 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             mirror_base_url: resolved.mirror_base_url,
             packages,
             started: Mutex::new(HashSet::new()),
+            testing: Mutex::new(None),
         };
 
         for spec in &args.packages {
@@ -867,6 +868,8 @@ struct Installer {
     /// Each distribution and what it was built for. One that was tested still has
     /// to be installed if something needs it, and the other way around.
     started: Mutex<HashSet<(String, Goal)>>,
+    /// The distribution being tested right now, until its tests are done.
+    testing: Mutex<Option<String>>,
 }
 
 /// What a distribution is built for.
@@ -921,7 +924,12 @@ impl Installer {
                 );
                 return Ok(());
             }
-            self.build_resolved(client, resolved, self.goal).await
+            if self.goal == Goal::Test {
+                *self.testing.lock().unwrap() = Some(resolved.distribution.clone());
+            }
+            let result = self.build_resolved(client, resolved, self.goal).await;
+            *self.testing.lock().unwrap() = None;
+            result
         })
     }
 
@@ -969,7 +977,9 @@ impl Installer {
 
     /// Install the distribution that provides `dep.module`, unless it is already
     /// satisfied on the build interpreter's search path or has already been
-    /// installed in this run.
+    /// installed in this run. The distribution being tested is not installed for
+    /// its own sake, or that of its prerequisites: like in any other cycle, the
+    /// build goes on without, and fails if it cannot do that.
     fn install_dep<'a>(
         &'a self,
         client: &'a Client,
@@ -983,6 +993,13 @@ impl Installer {
                 .resolve_module(client, &dep.module)
                 .await
                 .with_context(|| format!("resolving prerequisite {}", dep.module))?;
+            if self.testing.lock().unwrap().as_ref() == Some(&resolved.distribution) {
+                eprintln!(
+                    "warning: {} is not installed, because {}-{} is being tested",
+                    dep.module, resolved.distribution, resolved.version
+                );
+                return Ok(());
+            }
             self.build_resolved(client, resolved, Goal::Install).await
         })
     }
@@ -2283,6 +2300,7 @@ mod tests {
             mirror_base_url: "https://m/".to_string(),
             packages,
             started: Mutex::new(HashSet::new()),
+            testing: Mutex::new(None),
         }
     }
 

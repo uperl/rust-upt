@@ -189,6 +189,10 @@ are those of `install`, except that:
 * `--no-test` (`-n`) is only for prerequisites, which are then installed untested
   and without their own `test`-phase prerequisites. Each `SPEC` is still tested.
 
+A distribution is not installed while it is being tested, even if it is a
+prerequisite of itself or of one of its prerequisites. There is a warning about
+that, and the build goes on without it.
+
 If one `SPEC` is a prerequisite of another, it is installed for that as well. It is
 then built twice, and the files of the second build are named
 `<dist>-<version>_2`.

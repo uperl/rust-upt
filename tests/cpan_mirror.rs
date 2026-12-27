@@ -1388,3 +1388,63 @@ fn test_targets_can_be_prerequisites_of_each_other() {
         assert!(!leftover);
     }
 }
+
+/// `Selfish` needs itself, and `Ring` and `Link` need each other.
+fn circular_dists() -> Vec<MockDist> {
+    vec![
+        MockDist::new(
+            "Acme-UPT-Selfish",
+            "  PREREQ_PM => { 'Acme::UPT::Selfish' => 0 },",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Selfish":"0"}}}"#,
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-Ring",
+            "  PREREQ_PM => { 'Acme::UPT::Link' => 0 },",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Link":"0"}}}"#,
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-Link",
+            "  PREREQ_PM => { 'Acme::UPT::Ring' => 0 },",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Ring":"0"}}}"#,
+            &[],
+        ),
+    ]
+}
+
+/// Not even when it is its own prerequisite, directly or not.
+#[test]
+fn test_does_not_install_the_target_it_is_testing() {
+    let Some(mirror) = TestMirror::new("circular", &circular_dists()) else {
+        return;
+    };
+    let ran = mirror.run("self", &["test", "Acme::UPT::Selfish"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Selfish"), TESTED, "{}", ran.show());
+    assert!(!ran.installed("Selfish"), "{}", ran.show());
+    let warning =
+        "Acme::UPT::Selfish is not installed, because Acme-UPT-Selfish-1.00 is being tested";
+    assert!(ran.stderr.contains(warning), "{}", ran.show());
+
+    let ran = mirror.run("ring", &["test", "Acme::UPT::Ring"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Ring"), TESTED, "{}", ran.show());
+    assert!(
+        !ran.installed("Ring") && ran.installed("Link"),
+        "{}",
+        ran.show()
+    );
+    let warning = "Acme::UPT::Ring is not installed, because Acme-UPT-Ring-1.00 is being tested";
+    assert!(ran.stderr.contains(warning), "{}", ran.show());
+
+    // Once it has been tested, it can be installed for another target.
+    let args = ["test", "Acme::UPT::Ring", "Acme::UPT::Link"];
+    let ran = mirror.run("both", &args, &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.installed("Ring"), "{}", ran.show());
+    assert!(ran.steps("Link").ends_with(&TESTED), "{}", ran.show());
+}

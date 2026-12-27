@@ -121,6 +121,7 @@ use crate::config::CpanSource;
 
 mod cpanfile;
 mod installed;
+mod metadata;
 mod pause;
 mod step;
 
@@ -1059,15 +1060,7 @@ impl Installer {
             let has = |name: &&str| dir.join(name).is_file();
             if !["Build.PL", "Makefile.PL"].iter().any(has) {
                 // There is nothing to configure, but there can be metadata.
-                let meta = ["META.json", "META.yml"]
-                    .into_iter()
-                    .find(has)
-                    .map(|name| dir.join(name))
-                    .map(|path| {
-                        cpan_distribution_meta::from_path(&path)
-                            .with_context(|| format!("reading {}", path.display()))
-                    })
-                    .transpose()?;
+                let meta = metadata::read(dir, metadata::META)?;
                 return self
                     .install_cpanfile(client, &cpanfile, meta.as_ref())
                     .await;

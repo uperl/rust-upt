@@ -2492,6 +2492,59 @@ fn local_directories_without_metadata() {
     );
 }
 
+/// `Makefile.PL` for something that uses no module, and writes no metadata.
+const PLAIN_MAKEFILE_PL: &str =
+    "open my $fh, '>', 'Makefile' or die; print $fh \"all:\\ntest:\\ninstall:\\n\";";
+
+/// Make a directory `parent/name` with a `PLAIN_MAKEFILE_PL` and no metadata.
+fn plain_dist(parent: &Path, name: &str) -> PathBuf {
+    let dir = parent.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Makefile.PL"), PLAIN_MAKEFILE_PL).unwrap();
+    dir
+}
+
+/// Metadata that is optional still has to be valid if it is there.
+#[cfg(unix)]
+#[test]
+fn optional_metadata_is_not_ignored_when_it_is_invalid() {
+    let Some(mirror) = TestMirror::new("invalid-meta", &mock_dists()) else {
+        return;
+    };
+    let meta = r#"{"name":"Acme-UPT-Here","version":"1.00","meta-spec":{"version":2},
+        "prereqs":{"runtime":{"requires":{"Acme::UPT::Runtime":"0"}}}}"#;
+    // What configuring leaves, and what is next to a `cpanfile` without configuring.
+    for file in ["MYMETA", "META"] {
+        for kind in ["directory", "broken", "link"] {
+            let tag = format!("{file}-{kind}");
+            let dir = if file == "MYMETA" {
+                plain_dist(mirror.tmp.path(), &tag)
+            } else {
+                let dir = cpanfile_project(&mirror, &tag, "");
+                // This is only for when there is no other.
+                let other = "---\nname: Other\nversion: '1'\nmeta-spec:\n  version: 1.4\n";
+                std::fs::write(dir.join("META.yml"), other).unwrap();
+                dir
+            };
+            let json = dir.join(format!("{file}.json"));
+            if kind == "directory" {
+                std::fs::create_dir(&json).unwrap();
+            } else {
+                std::os::unix::fs::symlink("real", &json).unwrap();
+            }
+            if kind == "link" {
+                std::fs::write(dir.join("real"), meta).unwrap();
+            }
+            let ran = mirror.run_in(&dir, &tag, &["installdeps", "."], &[]);
+            let ok = kind == "link";
+            assert_eq!(ran.code, Some(i32::from(!ok)), "{tag}: {}", ran.show());
+            assert_eq!(ran.installed("Runtime"), ok, "{tag}: {}", ran.show());
+            let named = ran.stderr.contains(&json.display().to_string());
+            assert!(ok || named, "{tag}: {}", ran.show());
+        }
+    }
+}
+
 /// `Build.PL` for something that uses no module, and does nothing.
 const PLAIN_BUILD_PL: &str = "open my $fh, '>', 'Build' or die; print $fh \"1;\\n\";";
 

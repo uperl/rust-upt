@@ -14,6 +14,8 @@ use std::process::{Command, ExitStatus};
 use anyhow::{Context, Result, bail};
 use cpan_distribution_build::{BuildTool, Dependencies, Distribution};
 
+use super::metadata;
+
 /// How a step went.
 pub(super) struct Outcome {
     pub status: ExitStatus,
@@ -147,14 +149,9 @@ impl Logs {
 
 /// The prerequisites of `dist` once it is configured: from the `MYMETA` file
 /// that this normally writes, or else from its `META`. It may have neither, and
-/// then none are known.
+/// then none are known. A `MYMETA` that is not valid is an error.
 pub(super) fn prerequisites(dist: &mut Distribution) -> Result<Dependencies> {
-    if ["MYMETA.json", "MYMETA.yml"]
-        .iter()
-        .any(|name| dist.root.join(name).is_file())
-    {
-        dist.read_mymeta()?;
-    }
+    dist.distribution_mymeta = metadata::read(&dist.root, metadata::MYMETA)?;
     Ok(dist.dependencies())
 }
 

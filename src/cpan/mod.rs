@@ -23,6 +23,8 @@
 //!   distribution when that whole release is known to be installed. See
 //!   [`installed`]. A SPEC is taken for a module if there is one by that name,
 //!   and else for a distribution; `--module` and `--dist` allow only the one.
+//!   `--verbose` shows the output of the build steps on standard error while
+//!   they run; the logs have it either way.
 //!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
@@ -64,7 +66,7 @@
 //!
 //! * `install.log` — the merged raw output of every build step, for every dist.
 //! * `<dist>-<version>/` — the unpacked tarball (its `Makefile.PL` / `Build.PL`
-//!   sits directly in here).
+//!   sits directly in here), with an `install.log` of its own.
 //! * `<dist>-<version>.<step>.json` — written as each step completes, with the
 //!   same JSON body `upt dist <step> --json` produces.
 
@@ -81,9 +83,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use cpan_distribution_build::{
-    BuildTool, Dependencies, Dependency, Distribution, ExecuteResult, Perl,
-};
+use cpan_distribution_build::{BuildTool, Dependencies, Dependency, Distribution, Perl};
 use cpan_packagedetails::PackageDetails;
 use metacpan_api_modern::Client;
 use metacpan_api_modern::reqwest::Url;
@@ -97,6 +97,7 @@ use crate::config::CpanSource;
 
 mod installed;
 mod pause;
+mod step;
 
 /// `User-Agent` sent with every MetaCPAN request and tarball download.
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
@@ -240,6 +241,11 @@ struct InstallArgs {
     #[arg(long, value_name = "NAME")]
     perl: Option<String>,
 
+    /// Show the output of the configure, build, test and install steps as they
+    /// run, on standard error. It is logged with or without this.
+    #[arg(long, short = 'v')]
+    verbose: bool,
+
     /// Install without running the test suite first, and without installing
     /// `test`-phase prerequisites.
     #[arg(long = "no-test", visible_alias = "no-tests", short = 'n')]
@@ -323,7 +329,7 @@ fn install(cx: &crate::Cx, args: InstallArgs) -> Result<i32> {
     let resolved = args.common.resolve(cx);
 
     let (_name, perl_config) = crate::perl::resolve_perl(cx, args.perl.as_deref())?;
-    let perl = crate::perl::build_wrapper(perl_config)?.with_capture_output(true);
+    let perl = crate::perl::build_wrapper(perl_config)?;
 
     let cpan_cache = cx
         .cache_dir
@@ -376,6 +382,7 @@ fn install(cx: &crate::Cx, args: InstallArgs) -> Result<i32> {
             run_dir,
             perl,
             prefer,
+            verbose: args.verbose,
             no_test: args.no_test,
             recommend: args.recommend,
             suggest: args.suggest,
@@ -796,12 +803,13 @@ fn ftp_redact(command: &str) -> String {
 struct Installer {
     run_dir: PathBuf,
     log_path: PathBuf,
-    /// The build interpreter, with output capture on so each step's log can be
-    /// written to disk while stdout stays a concise summary.
+    /// The build interpreter.
     perl: Perl,
     /// Build-tool preference for a dual-config distribution (`dist.prefer`);
     /// `None` means "the build library's own choice".
     prefer: Option<BuildTool>,
+    /// Show the output of each step as it runs (`--verbose`).
+    verbose: bool,
     no_test: bool,
     /// Promote every phase's `recommends` prerequisites to install like a
     /// `requires` (`--recommended`).
@@ -968,6 +976,7 @@ impl Installer {
         }
         println!("{label}  fetch  ok");
 
+        let logs = step::Logs::create(&label, &target, &self.log_path, self.verbose)?;
         let mut dist = self.open_distribution(&target)?;
 
         // --- pre-configure: compute configure prerequisites, install missing.
@@ -989,28 +998,10 @@ impl Installer {
         }
 
         // --- configure.
-        let (result, tree) = dist
-            .execute_configure()
-            .with_context(|| format!("starting the configure step for {label}"))?;
-        let code = exit_code(&result);
-        self.log(&label, "configure", &captured(&result))?;
-        self.write_step_json(
-            &label,
-            "configure",
-            envelope(
-                Some(crate::dist::resolved_prereqs_json(&tree)),
-                &captured(&result),
-                code,
-                result.is_success,
-            ),
-        )?;
-        if !result.is_success {
-            self.report(&label, "configure", false, code, &[]);
-            bail!(
-                "configure failed for {label} (exit {code}); see {}",
-                self.log_path.display()
-            );
-        }
+        let outcome = logs.run(&dist, "configure")?;
+        let tree = step::prerequisites(&mut dist)?;
+        let prereqs = crate::dist::resolved_prereqs_json(&tree);
+        self.finish_step(&logs, &label, "configure", &outcome, Some(prereqs))?;
         let missing = self.missing(&dist.perl, self.resolved_requires(&tree).into_iter());
         self.report(&label, "configure", true, 0, &missing);
         for dep in missing {
@@ -1028,11 +1019,13 @@ impl Installer {
         }
 
         // --- build / test / install.
-        self.run_step(&dist, &label, "build")?;
-        if !self.no_test {
-            self.run_step(&dist, &label, "test")?;
+        let mut steps = vec!["build", "test", "install"];
+        steps.retain(|step| *step != "test" || !self.no_test);
+        for step in steps {
+            let outcome = logs.run(&dist, step)?;
+            self.finish_step(&logs, &label, step, &outcome, None)?;
+            self.report(&label, step, true, 0, &[]);
         }
-        self.run_step(&dist, &label, "install")?;
 
         // The release is installed either way; without the record, the next run
         // just installs it again.
@@ -1043,34 +1036,30 @@ impl Installer {
         Ok(())
     }
 
-    /// Run one of `build` / `test` / `install`: execute it, append its output to
-    /// the shared log, write `<label>.<step>.json`, and stop the whole run on a
-    /// non-zero exit.
-    fn run_step(&self, dist: &Distribution, label: &str, step: &str) -> Result<()> {
-        let result = match step {
-            "build" => dist.execute_build(),
-            "test" => dist.execute_test(),
-            "install" => dist.execute_install(),
-            other => unreachable!("unknown build step {other}"),
-        }
-        .with_context(|| format!("starting the {step} step for {label}"))?;
-
-        let code = exit_code(&result);
-        self.log(label, step, &captured(&result))?;
+    /// Write `<label>.<step>.json` for a step that has run, and stop the whole run
+    /// if it failed.
+    fn finish_step(
+        &self,
+        logs: &step::Logs,
+        label: &str,
+        step: &str,
+        outcome: &step::Outcome,
+        prereqs: Option<Value>,
+    ) -> Result<()> {
+        let success = outcome.status.success();
+        let code = exit_code_parts(success, outcome.status.code());
         self.write_step_json(
             label,
             step,
-            envelope(None, &captured(&result), code, result.is_success),
+            envelope(prereqs, &outcome.output, code, success),
         )?;
-
-        if !result.is_success {
+        if !success {
             self.report(label, step, false, code, &[]);
             bail!(
                 "{step} failed for {label} (exit {code}); see {}",
-                self.log_path.display()
+                logs.path().display()
             );
         }
-        self.report(label, step, true, 0, &[]);
         Ok(())
     }
 
@@ -1234,22 +1223,6 @@ impl Installer {
             distribution,
             version,
         })
-    }
-
-    /// Append one step's captured output to the shared `install.log`, under a
-    /// header line so the steps stay separable.
-    fn log(&self, label: &str, step: &str, output: &str) -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .with_context(|| format!("opening {}", self.log_path.display()))?;
-        writeln!(file, "===== {label}  {step} =====")?;
-        file.write_all(output.as_bytes())?;
-        if !output.ends_with('\n') {
-            writeln!(file)?;
-        }
-        Ok(())
     }
 
     /// Write `<label>.<step>.json` with the same body `upt dist <step> --json`
@@ -1556,10 +1529,6 @@ fn envelope(prereqs: Option<Value>, output: &str, exit: u8, success: bool) -> Va
 
 /// The exit code to record for a finished step: `0` on success, the child's code
 /// (coerced into `1..=255`) on a non-zero exit, `1` when killed by a signal.
-fn exit_code(result: &ExecuteResult) -> u8 {
-    exit_code_parts(result.is_success, result.code)
-}
-
 fn exit_code_parts(is_success: bool, code: Option<i32>) -> u8 {
     if is_success {
         return 0;
@@ -1590,15 +1559,6 @@ fn satisfied(perl: &Perl, dep: &Dependency) -> bool {
             None => crate::dist::version_satisfies(&dep.version, ""),
         },
     }
-}
-
-/// A step's captured, merged stdout+stderr as a lossy UTF-8 string (`""` when
-/// nothing was captured).
-fn captured(result: &ExecuteResult) -> String {
-    result
-        .output_lossy()
-        .map(|text| text.into_owned())
-        .unwrap_or_default()
 }
 
 /// Verify `bytes` against `expected` (hex SHA-256, case-insensitive). A missing
@@ -1846,6 +1806,13 @@ mod tests {
         assert!(install_args(&["install", "--pure-perl", "JSON::PP"]).pure_perl);
         // `--pureperl` is accepted as an alias.
         assert!(install_args(&["install", "--pureperl", "JSON::PP"]).pure_perl);
+    }
+
+    #[test]
+    fn install_accepts_the_verbose_flag() {
+        assert!(!install_args(&["install", "Moo"]).verbose);
+        assert!(install_args(&["install", "-v", "Moo"]).verbose);
+        assert!(install_args(&["install", "--verbose", "Moo"]).verbose);
     }
 
     #[test]
@@ -2213,6 +2180,7 @@ mod tests {
             log_path: PathBuf::new(),
             perl: Perl::with_perl("/nonexistent/perl"),
             prefer: None,
+            verbose: false,
             no_test: false,
             recommend: false,
             suggest: false,

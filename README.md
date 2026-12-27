@@ -155,6 +155,10 @@ The `[cpan]` config section supplies the defaults; `--source <metacpan|mirror>`,
 `cpan.source`, `cpan.metacpan-base-url` and `cpan.mirror-base-url` for a single
 invocation.
 
+`-v` (`--verbose`) also shows the output of the configure, build, test and
+install steps on stderr while they run, for prerequisites too. Nothing else
+changes: stdout and the logs are the same with or without it.
+
 stdout stays terse — one line per step per distribution, plus the missing
 prerequisites listed at `pre-configure` and `configure`. Everything else goes
 under a per-run cache directory `<cache>/upt/cpan/<run-id>/` (`<run-id>` is a
@@ -162,7 +166,9 @@ UTC timestamp, so runs sort oldest-first; a `latest` symlink points at the
 newest where symlinks are supported):
 
 * `install.log` — the merged raw output of every build step.
-* `<dist>-<version>/` — the unpacked tarball.
+* `<dist>-<version>/` — the unpacked tarball, with an `install.log` that has only
+  the output of that distribution's steps. It is written as they run, and kept
+  whether or not they succeed.
 * `<dist>-<version>.<step>.json` — written as each step completes, with the same
   JSON body `upt dist <step> --json` produces.
 

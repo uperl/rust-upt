@@ -76,7 +76,7 @@ pub static BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "cpan",
-        summary: "Install distributions from CPAN by name",
+        summary: "Install and test distributions from CPAN by name",
         legacy_name: None,
         help: None,
         run: crate::cpan::run,

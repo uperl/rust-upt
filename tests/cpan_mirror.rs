@@ -1,4 +1,4 @@
-//! Integration tests for `upt cpan install --source mirror`.
+//! Integration tests for `upt cpan install` and `test` with `--source mirror`.
 //!
 //! A CPAN mirror is stood up two ways — a throwaway in-process HTTP server, and
 //! a plain directory reached with a `file://` URL — each serving a
@@ -1170,4 +1170,285 @@ fn a_distribution_with_a_build_pl_is_run_and_logged_like_others() {
             assert_eq!(text, expected, "{log}");
         }
     }
+}
+
+/// A disk mirror with `dists`, to run `upt cpan` commands against.
+struct TestMirror {
+    tmp: TempDir,
+    base: String,
+}
+
+/// How a command went.
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    install_base: PathBuf,
+    run_dir: PathBuf,
+}
+
+impl TestMirror {
+    /// `None`, with a message, when the tools it takes are not there.
+    fn new(tag: &str, dists: &[MockDist]) -> Option<Self> {
+        for tool in ["perl", "make", "tar"] {
+            if !tool_available(tool) {
+                eprintln!("skipping cpan {tag} integration test: `{tool}` not on PATH");
+                return None;
+            }
+        }
+        let tmp = TempDir::new(tag);
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mirror_dir = tmp.path().join("mirror");
+        write_disk_mirror(&mirror_dir, &src, dists);
+        let base = format!("file://{}", mirror_dir.display());
+        Some(TestMirror { tmp, base })
+    }
+
+    /// Run `upt cpan` with `args`, the first of which is the subcommand. Runs with
+    /// the same `tag` have the same install base.
+    fn run(&self, tag: &str, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        let (template, install_base, _) =
+            build_cmd(self.tmp.path(), tag, &self.base, false, "mirror");
+        let mut cmd = Command::new(template.get_program());
+        let count = template.get_args().count();
+        for arg in template.get_args().take(count - 1) {
+            cmd.arg(if arg == "install" {
+                args[0].as_ref()
+            } else {
+                arg
+            });
+        }
+        cmd.args(&args[1..]);
+        for (key, value) in template.get_envs() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        let out = cmd
+            .envs(env.iter().copied())
+            .output()
+            .expect("run upt cpan");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let run_dir = stdout.lines().find_map(|line| line.strip_prefix("run: "));
+        Ran {
+            code: out.status.code(),
+            run_dir: run_dir.unwrap_or_default().into(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            stdout,
+            install_base,
+        }
+    }
+}
+
+impl Ran {
+    /// The steps reported as done for `Acme-UPT-<leaf>`, in order.
+    fn steps(&self, leaf: &str) -> Vec<&str> {
+        let prefix = format!("Acme-UPT-{leaf}-1.00  ");
+        self.stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix)?.strip_suffix("  ok"))
+            .collect()
+    }
+
+    fn installed(&self, leaf: &str) -> bool {
+        installed_module(&self.install_base, &format!("Acme/UPT/{leaf}.pm"))
+    }
+
+    fn show(&self) -> String {
+        format!("{:?}\n{}\n{}", self.code, self.stdout, self.stderr)
+    }
+}
+
+const TESTED: [&str; 5] = ["fetch", "pre-configure", "configure", "build", "test"];
+
+#[test]
+fn test_installs_prerequisites_but_not_the_target() {
+    let Some(mirror) = TestMirror::new("test", &mock_dists()) else {
+        return;
+    };
+    for (tag, args) in [
+        ("tested", &["test", "Acme::UPT::Top"][..]),
+        // Only prerequisites go untested, and the target's test prerequisites
+        // are still needed.
+        ("untested", &["test", "-n", "Acme::UPT::Top"]),
+    ] {
+        let ran = mirror.run(tag, args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.steps("Top"), TESTED, "{}", ran.show());
+        assert!(!ran.installed("Top"), "{}", ran.show());
+        for leaf in ["Configure", "Build", "Test", "Runtime"] {
+            assert!(ran.installed(leaf), "{leaf}: {}", ran.show());
+            let tested = ran.steps(leaf).contains(&"test");
+            assert_eq!(tested, tag == "tested", "{leaf}: {}", ran.show());
+        }
+        // Nor is it recorded as installed, unlike the others.
+        let records = find_dir(&ran.install_base, ".meta").expect("a .meta directory");
+        assert!(records.join("Acme-UPT-Runtime-1.00").is_dir());
+        assert!(!records.join("Acme-UPT-Top-1.00").exists());
+        assert!(ran.run_dir.join("Acme-UPT-Top-1.00/install.log").is_file());
+    }
+}
+
+/// The directory called `name` somewhere under `dir`.
+fn find_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let dirs = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    dirs.into_iter().find_map(|path| {
+        if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+        find_dir(&path, name)
+    })
+}
+
+#[test]
+fn test_does_not_care_whether_the_target_is_installed() {
+    let Some(mirror) = TestMirror::new("retest", &mock_dists()) else {
+        return;
+    };
+    let ran = mirror.run("retest", &["install", "-n", "Acme::UPT::Runtime"], &[]);
+    assert!(ran.installed("Runtime"), "{}", ran.show());
+    let ran = mirror.run("retest", &["install", "Acme::UPT::Runtime"], &[]);
+    assert!(ran.stdout.contains("skipped"), "{}", ran.show());
+    for spec in ["Acme::UPT::Runtime", "Acme-UPT-Runtime"] {
+        let ran = mirror.run("retest", &["test", spec], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.steps("Runtime"), TESTED, "{}", ran.show());
+        assert!(!ran.stdout.contains("skipped"), "{}", ran.show());
+    }
+
+    let ran = mirror.run(
+        "retest",
+        &["test", "--reinstall", "Acme::UPT::Runtime"],
+        &[],
+    );
+    assert_eq!(ran.code, Some(2), "{}", ran.show());
+    assert!(ran.stderr.contains("--reinstall"), "{}", ran.show());
+    assert!(ran.stdout.is_empty(), "{}", ran.show());
+}
+
+#[test]
+fn test_fails_when_the_tests_of_the_target_do() {
+    let Some(mirror) = TestMirror::new("failing", &loud_dists()) else {
+        return;
+    };
+    for args in [
+        &["test", "Acme::UPT::Loud"][..],
+        &["test", "--no-test", "Acme::UPT::Loud"],
+    ] {
+        let tag = format!("failing-{}", args.len());
+        let ran = mirror.run(&tag, args, &[("UPT_TEST_FAIL", "1")]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        let failed = "Acme-UPT-Loud-1.00  test  FAILED";
+        assert!(ran.stdout.contains(failed), "{}", ran.show());
+        assert!(ran.stderr.contains("Acme-UPT-Loud-1.00/install.log"));
+        assert!(ran.installed("Quiet") && !ran.installed("Loud"));
+    }
+}
+
+/// Being tested and being installed do not stand in for each other.
+#[test]
+fn test_targets_can_be_prerequisites_of_each_other() {
+    let Some(mirror) = TestMirror::new("both", &mock_dists()) else {
+        return;
+    };
+    let untested = ["fetch", "pre-configure", "configure", "build", "install"];
+    let (top, runtime) = ("Acme::UPT::Top", "Acme::UPT::Runtime");
+    for (tag, specs, steps) in [
+        ("before", [runtime, top], [TESTED, untested]),
+        ("after", [top, runtime], [untested, TESTED]),
+    ] {
+        // The second name for the same distribution adds nothing.
+        let args = ["test", "-nv", specs[0], specs[1], "Acme-UPT-Top"];
+        let ran = mirror.run(tag, &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.steps("Top"), TESTED, "{}", ran.show());
+        assert_eq!(ran.steps("Runtime"), steps.concat(), "{}", ran.show());
+        assert!(ran.installed("Runtime") && !ran.installed("Top"));
+
+        // Each build has its own files, and the merged log tells them apart, as
+        // does the verbose output.
+        let merged = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+        for (name, steps) in ["", ".attempt-2"].iter().zip(steps) {
+            let name = format!("Acme-UPT-Runtime-1.00{name}");
+            for log in [format!("{name}/install.log"), format!("{name}.install.log")] {
+                let log = std::fs::read_to_string(ran.run_dir.join(log)).unwrap();
+                for step in ["test", "install"] {
+                    let header = format!("===== {name}  {step} =====");
+                    for log in [&log, &merged, &ran.stderr] {
+                        assert_eq!(log.contains(&header), steps.contains(&step), "{log}");
+                    }
+                    let json = ran.run_dir.join(format!("{name}.{step}.json"));
+                    assert_eq!(json.exists(), steps.contains(&step), "{name} {step}");
+                }
+            }
+        }
+        let leftover = std::fs::read_dir(&ran.run_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("unpacking"));
+        assert!(!leftover);
+    }
+}
+
+/// `Selfish` needs itself, and `Ring` and `Link` need each other.
+fn circular_dists() -> Vec<MockDist> {
+    vec![
+        MockDist::new(
+            "Acme-UPT-Selfish",
+            "  PREREQ_PM => { 'Acme::UPT::Selfish' => 0 },",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Selfish":"0"}}}"#,
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-Ring",
+            "  PREREQ_PM => { 'Acme::UPT::Link' => 0 },",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Link":"0"}}}"#,
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-Link",
+            "  PREREQ_PM => { 'Acme::UPT::Ring' => 0 },",
+            r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+                "runtime":{"requires":{"Acme::UPT::Ring":"0"}}}"#,
+            &[],
+        ),
+    ]
+}
+
+/// Not even when it is its own prerequisite, directly or not.
+#[test]
+fn test_does_not_install_the_target_it_is_testing() {
+    let Some(mirror) = TestMirror::new("circular", &circular_dists()) else {
+        return;
+    };
+    let ran = mirror.run("self", &["test", "Acme::UPT::Selfish"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Selfish"), TESTED, "{}", ran.show());
+    assert!(!ran.installed("Selfish"), "{}", ran.show());
+    let warning =
+        "Acme::UPT::Selfish is not installed, because Acme-UPT-Selfish-1.00 is being tested";
+    assert!(ran.stderr.contains(warning), "{}", ran.show());
+
+    let ran = mirror.run("ring", &["test", "Acme::UPT::Ring"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(ran.steps("Ring"), TESTED, "{}", ran.show());
+    assert!(
+        !ran.installed("Ring") && ran.installed("Link"),
+        "{}",
+        ran.show()
+    );
+    let warning = "Acme::UPT::Ring is not installed, because Acme-UPT-Ring-1.00 is being tested";
+    assert!(ran.stderr.contains(warning), "{}", ran.show());
+
+    // Once it has been tested, it can be installed for another target.
+    let args = ["test", "Acme::UPT::Ring", "Acme::UPT::Link"];
+    let ran = mirror.run("both", &args, &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.installed("Ring"), "{}", ran.show());
+    assert!(ran.steps("Link").ends_with(&TESTED), "{}", ran.show());
 }

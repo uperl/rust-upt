@@ -24,7 +24,10 @@ pub(super) struct Outcome {
 /// The logs that a distribution's steps are written to, and maybe the console.
 pub(super) struct Logs {
     /// `<dist>-<version>`.
-    label: String,
+    pub label: String,
+    /// What this build's files are named after, and how the logs refer to it. It
+    /// is the label, except for the second build of a release in a run.
+    pub name: String,
     /// The distribution's own, where its build has no reason to touch it.
     own: PathBuf,
     /// A copy of that in the build directory, which the build can overwrite,
@@ -38,15 +41,22 @@ pub(super) struct Logs {
 }
 
 impl Logs {
-    /// Start the logs of the distribution `label`, built in `run_dir/label`, next
+    /// Start the logs of the distribution `label`, built in `run_dir/name`, next
     /// to the one for the `run`.
-    pub fn create(label: &str, run_dir: &Path, run: &Path, verbose: bool) -> Result<Self> {
-        let own = run_dir.join(format!("{label}.install.log"));
+    pub fn create(
+        label: &str,
+        name: &str,
+        run_dir: &Path,
+        run: &Path,
+        verbose: bool,
+    ) -> Result<Self> {
+        let own = run_dir.join(format!("{name}.install.log"));
         File::create(&own).with_context(|| format!("creating {}", own.display()))?;
         let logs = Self {
             label: label.to_string(),
+            name: name.to_string(),
             own,
-            copy: run_dir.join(label).join("install.log"),
+            copy: run_dir.join(name).join("install.log"),
             copied: Cell::new(true),
             run: run.to_path_buf(),
             verbose,
@@ -69,7 +79,7 @@ impl Logs {
     pub fn run(&self, dist: &Distribution, step: &str) -> Result<Outcome> {
         // The build of a prerequisite may have run since the last step.
         let mut tee = Tee::new([&self.own, &self.run], self.publish(), self.verbose)?;
-        tee.write(format!("===== {}  {step} =====\n", self.label).as_bytes());
+        tee.write(format!("===== {}  {step} =====\n", self.name).as_bytes());
         let ran = command(dist, step)
             .and_then(|command| execute(command, &mut tee))
             .with_context(|| format!("starting the {step} step for {}", self.label));
@@ -277,7 +287,7 @@ mod tests {
         let dir = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Acme-1.0")).unwrap();
-        let logs = Logs::create("Acme-1.0", &dir, &dir.join("run.log"), true).unwrap();
+        let logs = Logs::create("Acme-1.0", "Acme-1.0", &dir, &dir.join("run.log"), true).unwrap();
         let mut tee = Tee::new([&logs.own, &logs.run], logs.publish(), true).unwrap();
         let paths = vec![logs.own.clone(), logs.copy.clone(), logs.run.clone()];
         tee.console = Some(Box::new(AfterLogs(paths, Vec::new())));
@@ -296,7 +306,7 @@ mod tests {
         let copy = dir.join("Acme-1.0/install.log");
         fs::create_dir_all(&copy).unwrap();
         fs::write(copy.join("file"), "precious").unwrap();
-        let logs = Logs::create("Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
+        let logs = Logs::create("Acme-1.0", "Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
         for _ in 0..2 {
             let copy = logs.publish();
             assert!(copy.is_none());
@@ -330,7 +340,7 @@ mod tests {
         // From the archive, empty like a new log.
         fs::write(&twin, "").unwrap();
         fs::hard_link(&twin, &copy).unwrap();
-        let logs = Logs::create("Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
+        let logs = Logs::create("Acme-1.0", "Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
         let mut expected = String::new();
         for step in ["one\n", "two\n"] {
             let before = expected.clone();
@@ -364,7 +374,7 @@ mod tests {
         fs::write(&other, "precious").unwrap();
         // As if from the archive.
         std::os::unix::fs::symlink(&other, &copy).unwrap();
-        let logs = Logs::create("Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
+        let logs = Logs::create("Acme-1.0", "Acme-1.0", &dir, &dir.join("run.log"), false).unwrap();
         assert_eq!(logs.path(), copy);
 
         let mut expected = String::new();

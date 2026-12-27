@@ -500,6 +500,7 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             reinstall,
             releases: Releases::new(resolved, kind),
             started: Mutex::new(HashSet::new()),
+            building: Mutex::new(HashSet::new()),
             target: Mutex::new(None),
         };
 
@@ -1078,8 +1079,21 @@ struct Installer {
     /// Each distribution, or local directory, and what it was built for. One that was tested still has
     /// to be installed if something needs it, and the other way around.
     started: Mutex<HashSet<(String, Goal)>>,
+    /// The distributions that are being built right now: one, what needs it, and so on.
+    building: Mutex<HashSet<String>>,
     /// The distribution that is being handled right now, and is not to be installed.
     target: Mutex<Option<String>>,
+}
+
+/// What became of a prerequisite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Installed {
+    /// The latest release is installed, or was tried before in this run. That need not
+    /// have the version it takes: see [`Installer::check_installed`].
+    Done,
+    /// It is not there yet, because what needs it is itself built for it, or is not to be
+    /// installed.
+    LeftOut,
 }
 
 /// What a distribution is built for.
@@ -1691,7 +1705,8 @@ impl Installer {
     }
 
     /// Install what is `missing` of the prerequisites in `tree`, which were found in
-    /// the `step`, and then try the optional ones.
+    /// the `step`, and then try the optional ones. Returns the modules that were left out
+    /// because of a cycle: see [`install_dep`](Self::install_dep).
     async fn install_tree(
         &self,
         client: &Client,
@@ -1700,9 +1715,13 @@ impl Installer {
         tree: &Dependencies,
         missing: Vec<Dependency>,
         no_test: bool,
-    ) -> Result<()> {
+    ) -> Result<HashSet<String>> {
+        let mut left_out = HashSet::new();
         for dep in missing {
-            self.install_dep(client, dep).await?;
+            let module = dep.module.clone();
+            if self.install_dep(client, dep).await? == Installed::LeftOut {
+                left_out.insert(module);
+            }
         }
 
         // `--try-recommended` / `--try-suggested`: attempt these, but a build
@@ -1717,7 +1736,7 @@ impl Installer {
                 eprintln!("{label}  {step}  skipped optional {module}: {err:#}");
             }
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// Why `spec`, which resolved to `release`, need not be installed, if so.
@@ -1748,10 +1767,10 @@ impl Installer {
         &'a self,
         client: &'a Client,
         dep: Dependency,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Installed>> + 'a>> {
         Box::pin(async move {
             if dep.module == "perl" || satisfied(&self.perl, &dep) {
-                return Ok(());
+                return Ok(Installed::Done);
             }
             let resolved = self
                 .releases
@@ -1768,9 +1787,18 @@ impl Installer {
                     "warning: {} is not installed, because {}-{} {why}",
                     dep.module, resolved.distribution, resolved.version
                 );
-                return Ok(());
+                return Ok(Installed::LeftOut);
             }
-            self.build_resolved(client, resolved, Goal::Install).await
+            if self
+                .building
+                .lock()
+                .unwrap()
+                .contains(&resolved.distribution)
+            {
+                return Ok(Installed::LeftOut);
+            }
+            self.build_resolved(client, resolved, Goal::Install).await?;
+            Ok(Installed::Done)
         })
     }
 
@@ -1780,7 +1808,22 @@ impl Installer {
         if !self.mark_started(&resolved.distribution, goal) {
             return Ok(());
         }
+        let distribution = resolved.distribution.clone();
+        self.building.lock().unwrap().insert(distribution.clone());
+        let result = self.build_started(client, label, resolved, goal).await;
+        // Also if it failed: it can be an optional one.
+        self.building.lock().unwrap().remove(&distribution);
+        result
+    }
 
+    /// The part of that for a release that was not built before in this run.
+    async fn build_started(
+        &self,
+        client: &Client,
+        label: String,
+        resolved: Resolved,
+        goal: Goal,
+    ) -> Result<()> {
         let (name, target) = self
             .releases
             .unpack(client, &self.run_dir, &resolved)
@@ -1941,10 +1984,14 @@ impl Installer {
             // Configuring may have added one.
             self.check_perl(&label, version, &tree, self.no_test)?;
         }
-        self.install_tree(client, &label, "configure", &tree, missing, no_test)
+        let left_out = self
+            .install_tree(client, &label, "configure", &tree, missing, no_test)
             .await?;
         if native.is_some() {
             // There is no script that would look at these.
+            let needed = self.resolved_requires(&tree, no_test).into_iter();
+            let needed = needed.filter(|dep| !left_out.contains(&dep.module));
+            self.check_installed(&label, needed)?;
             self.check_conflicts(&label, applicable_conflicts(&tree, no_test))?;
         }
         if cpanfile.is_some() {

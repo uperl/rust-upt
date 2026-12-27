@@ -3677,3 +3677,76 @@ fn a_static_install_enforces_conflicts() {
         assert_eq!(ran.installed("Other"), leaf != "Perl", "{}", ran.show());
     }
 }
+
+#[test]
+fn a_static_install_needs_the_versions_it_asks_for() {
+    const NEWER: &str = r#"{"runtime":{"requires":{"Acme::UPT::Other":"2.0"}}}"#;
+    const TEST: &str = r#"{"test":{"requires":{"Acme::UPT::Other":"2.0"}}}"#;
+    const OPTIONAL: &str = r#"{"runtime":{"recommends":{"Acme::UPT::Other":"2.0"}}}"#;
+    const BELOW: &str = r#"{"runtime":{"requires":{"Acme::UPT::Newer":"0"}}}"#;
+    let dist = |name, prereqs| MockDist::new(name, DIES, prereqs, PASSING).declares("1");
+    let dists = [
+        // This is 1.00, and the latest there is.
+        dist("Acme-UPT-Other", "{}"),
+        dist("Acme-UPT-Newer", NEWER),
+        dist("Acme-UPT-InTest", TEST),
+        dist("Acme-UPT-Optional", OPTIONAL),
+        dist("Acme-UPT-Above", BELOW),
+    ];
+    let Some(mirror) = TestMirror::new("static-versions", &dists) else {
+        return;
+    };
+    for (leaf, args, ok) in [
+        ("Newer", &["install"][..], false),
+        ("Newer", &["install", "-n"], false),
+        ("Newer", &["test"], false),
+        ("Newer", &["installdeps"], false),
+        ("Newer", &["installdeps", "-n"], false),
+        // It is not only about what was asked for.
+        ("Above", &["install", "-n"], false),
+        ("InTest", &["install"], false),
+        ("InTest", &["install", "-n"], true),
+        ("InTest", &["test", "-n"], false),
+        ("InTest", &["installdeps", "-n"], true),
+        ("Optional", &["install"], true),
+        ("Optional", &["install", "--try-recommended"], true),
+        ("Optional", &["install", "--recommended"], false),
+    ] {
+        let tag = format!("{leaf}-{}", args.concat());
+        let spec = format!("Acme::UPT::{leaf}");
+        let ran = mirror.run(&tag, &[args, &[&spec]].concat(), &[]);
+        assert_eq!(ran.code, Some((!ok).into()), "{}", ran.show());
+        if !ok {
+            let why = "is installed as 1.00";
+            assert!(ran.stderr.contains(why), "{}", ran.show());
+        }
+        let installed = ok && args[0] == "install";
+        assert_eq!(ran.installed(leaf), installed, "{}", ran.show());
+    }
+}
+
+#[test]
+fn static_installs_can_need_each_other() {
+    const ONE: &str = r#"{"runtime":{"requires":{"Acme::UPT::Two":"0"}}}"#;
+    const TWO: &str = r#"{"runtime":{"requires":{"Acme::UPT::Three":"0"}}}"#;
+    const THREE: &str = r#"{"runtime":{"requires":{"Acme::UPT::One":"0"}}}"#;
+    let dist = |name, prereqs| MockDist::new(name, DIES, prereqs, PASSING).declares("1");
+    let dists = [
+        dist("Acme-UPT-One", ONE),
+        dist("Acme-UPT-Two", TWO),
+        dist("Acme-UPT-Three", THREE),
+    ];
+    let Some(mirror) = TestMirror::new("static-ring", &dists) else {
+        return;
+    };
+    for command in ["install", "test", "installdeps"] {
+        let ran = mirror.run(command, &[command, "Acme::UPT::One"], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(ran.installed("One"), command == "install", "{}", ran.show());
+        assert!(
+            ran.installed("Two") && ran.installed("Three"),
+            "{}",
+            ran.show()
+        );
+    }
+}

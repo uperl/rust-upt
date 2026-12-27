@@ -215,8 +215,10 @@ reports `configure  ok (static install)`:
   for local directories, whose metadata can be out of date. The log says why, except for
   directories.
 * That is decided first. A step that fails is not tried again in the usual way.
-* As there is no script that could do it, `upt` checks the perl version, and, once the
-  prerequisites are installed, `conflicts`, also with `installdeps`.
+* As there is no script that could do it, `upt` checks the perl version, the versions of
+  the prerequisites once they are installed, and `conflicts`. It fails if any of them is
+  not as the metadata says, also with `installdeps`. Only a prerequisite that cannot be
+  there yet, since the two need each other, is let through.
 * `--no-static-install` always runs the script, for prerequisites too.
 
 stdout stays terse — one line per step per distribution, plus the missing

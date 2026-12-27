@@ -1938,6 +1938,9 @@ mod tests {
         // No trailing version segment: not a release-name split.
         assert_eq!(split_release_name("Foo-validator"), None);
         assert_eq!(split_release_name("Foo-v"), None);
+        // The digit must come right after the `v`.
+        assert_eq!(split_release_name("Foo-vNext"), None);
+        assert_eq!(split_release_name("Foo-vBeta1"), None);
         assert_eq!(split_release_name("Acme-Foo"), None);
         assert_eq!(split_release_name("nodash"), None);
     }

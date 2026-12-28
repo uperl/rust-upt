@@ -11,6 +11,10 @@
 //! could have its path in it, such as that of a shared library. It cannot be removed
 //! either, as what was built before can have that too. So there is a new directory then,
 //! with links to everything else, and the old one is no longer searched.
+//!
+//! The same goes for one that is there for good as well, but in an older version, which
+//! would not be found. If the version in here is not one that something allows at runtime,
+//! that is built with a [view](Ephemeral::view) without it instead.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -45,6 +49,8 @@ struct Current {
     files: BTreeSet<PathBuf>,
     /// Those of them that each distribution installed.
     installed: HashMap<String, Vec<PathBuf>>,
+    /// How many views there were.
+    views: usize,
     /// Finds what is in it and what is installed for good. It installs into it.
     perl: Perl,
 }
@@ -70,6 +76,7 @@ impl Ephemeral {
                 number: 0,
                 files: BTreeSet::new(),
                 installed: HashMap::new(),
+                views: 0,
                 perl: perl_with(perl, &first),
                 dir: first,
             }),
@@ -87,9 +94,39 @@ impl Ephemeral {
         perl
     }
 
-    /// Where the scripts are.
-    pub fn bin(&self) -> PathBuf {
-        self.current.lock().unwrap().dir.join("bin")
+    /// The perl that builds something for `place`, and where the scripts for that are. It
+    /// does not find what the distributions in `hidden` have in here.
+    pub fn view(&self, place: Place, hidden: &BTreeSet<String>) -> Result<(Perl, PathBuf)> {
+        if hidden.is_empty() {
+            let bin = self.current.lock().unwrap().dir.join("bin");
+            return Ok((self.perl(place), bin));
+        }
+        let mut current = self.current.lock().unwrap();
+        let dir = self.dir.join(format!("view-{}", current.views));
+        current.views += 1;
+        let mut left = current.files.clone();
+        for file in hidden.iter().filter_map(|name| current.installed.get(name)) {
+            for file in file {
+                left.remove(file);
+            }
+        }
+        link(&current.dir, &left, &dir)?;
+        let mut perl = perl_with(&self.perl, &dir);
+        perl.install_base = match place {
+            Place::Permanent => self.perl.install_base.clone(),
+            Place::Ephemeral => Some(current.dir.clone()),
+        };
+        Ok((perl, dir.join("bin")))
+    }
+
+    /// The distribution that `module` is found in, if that is one in here.
+    pub fn provider(&self, module: &str) -> Option<String> {
+        let current = self.current.lock().unwrap();
+        let found = current.perl.module(module)?.path;
+        let file = found.strip_prefix(&current.dir).ok()?;
+        let mut all = current.installed.iter();
+        all.find(|(_, files)| files.iter().any(|f| f == file))
+            .map(|(name, _)| name.clone())
     }
 
     /// How often something that was found in here was [installed for good](Self::keep).
@@ -121,18 +158,7 @@ impl Ephemeral {
         for file in &gone {
             left.remove(file);
         }
-        fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        for file in &left {
-            let (from, to) = (current.dir.join(file), dir.join(file));
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("creating {}", parent.display()))?;
-            }
-            // Not all file systems have links.
-            fs::hard_link(&from, &to)
-                .or_else(|_| fs::copy(&from, &to).map(|_| ()))
-                .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
-        }
+        link(&current.dir, &left, &dir)?;
         current.perl = perl_with(&self.perl, &dir);
         current.number = number;
         current.files = left;
@@ -163,6 +189,22 @@ fn perl_with(perl: &Perl, dir: &Path) -> Perl {
     // It asks the interpreter for this once, and each copy has the answer.
     perl.inc();
     perl
+}
+
+/// Create the directory `to` with links to the `files` in `from`.
+fn link(from: &Path, files: &BTreeSet<PathBuf>, to: &Path) -> Result<()> {
+    fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
+    for file in files {
+        let (from, to) = (from.join(file), to.join(file));
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        // Not all file systems have links.
+        fs::hard_link(&from, &to)
+            .or_else(|_| fs::copy(&from, &to).map(|_| ()))
+            .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    }
+    Ok(())
 }
 
 /// Add the files below `dir` in `root` to `out`. Links are not followed.
@@ -236,6 +278,16 @@ mod tests {
         install("Foo/Two.pm");
         ephemeral.add("Foo-Two").unwrap();
         let before = is_found("Foo::One").unwrap();
+        assert_eq!(ephemeral.provider("Foo::One").as_deref(), Some("Foo-One"));
+        // This one is not in here.
+        assert_eq!(ephemeral.provider("strict"), None);
+
+        let hidden = BTreeSet::from(["Foo-One".to_string()]);
+        let (view, _) = ephemeral.view(Place::Permanent, &hidden).unwrap();
+        assert!(view.module("Foo::One").is_none());
+        assert!(view.module("Foo::Two").is_some());
+        assert_eq!(view.install_base, None);
+        assert!(is_found("Foo::One").is_some());
 
         ephemeral.keep("Foo-Three").unwrap();
         assert_eq!(ephemeral.number(), 0);

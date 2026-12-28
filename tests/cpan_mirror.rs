@@ -4019,27 +4019,28 @@ fn static_installs_work_with_ephemeral_build_deps() {
     assert!(ran.steps("ForTest").contains(&"test"), "{}", ran.show());
 }
 
+// Like one that links to the shared library of an `Alien`: configuring it writes down
+// where that is.
+macro_rules! linked {
+    ($name:literal, $more:literal) => {
+        concat!(
+            "  do { require Acme::UPT::Lib; open my $f, '>', 'lib/Acme/UPT/Path.pm' or die;\n",
+            "    print $f \"package Acme::UPT::Path; our \\$VERSION = 1;\n",
+            "    -f '$INC{'Acme/UPT/Lib.pm'}' or die 'gone';\n1;\n\"; close $f; () },\n",
+            "  PM => { map { ($_ => '$(INST_LIB)/Acme/UPT/' . ($_ =~ m{Path} ? '",
+            $name,
+            "Path.pm' : '",
+            $name,
+            ".pm')) } 'lib/Acme/UPT/Path.pm', 'lib/Acme/UPT/",
+            $name,
+            ".pm' },\n",
+            $more
+        )
+    };
+}
+
 #[test]
 fn what_is_kept_does_not_refer_to_what_was_removed() {
-    // Like one that links to the shared library of an `Alien`: configuring it writes down
-    // where that is.
-    macro_rules! linked {
-        ($name:literal, $more:literal) => {
-            concat!(
-                "  do { require Acme::UPT::Lib; open my $f, '>', 'lib/Acme/UPT/Path.pm' or die;\n",
-                "    print $f \"package Acme::UPT::Path; our \\$VERSION = 1;\n",
-                "    -f '$INC{'Acme/UPT/Lib.pm'}' or die 'gone';\n1;\n\"; close $f; () },\n",
-                "  PM => { map { ($_ => '$(INST_LIB)/Acme/UPT/' . ($_ =~ m{Path} ? '",
-                $name,
-                "Path.pm' : '",
-                $name,
-                ".pm')) } 'lib/Acme/UPT/Path.pm', 'lib/Acme/UPT/",
-                $name,
-                ".pm' },\n",
-                $more
-            )
-        };
-    }
     const DECLARED: &str = r#"{"configure":{"requires":{"Acme::UPT::Lib":"0"}},
         "runtime":{"requires":{"Acme::UPT::Lib":"0"}}}"#;
     const CONFIGURE: &str = r#"{"configure":{"requires":{"Acme::UPT::Lib":"0"}}}"#;
@@ -4103,6 +4104,90 @@ fn what_is_kept_does_not_refer_to_what_was_removed() {
         let again = ran.stdout.contains("configure  ok (again)");
         let late = ["Acme::UPT::Found", "Acme::UPT::Last"].contains(specs.last().unwrap());
         assert_eq!(again, late, "{}", ran.show());
+    }
+}
+
+#[test]
+fn a_temporary_version_does_not_hide_the_one_that_is_kept() {
+    macro_rules! needs {
+        ($version:literal, $more:literal) => {
+            concat!(
+                r#"{"configure":{"requires":{"Acme::UPT::Lib":"0.5"}},
+                    "runtime":{"requires":{"Acme::UPT::Lib":""#,
+                $version,
+                r#""}}"#,
+                $more,
+                "}"
+            )
+        };
+    }
+    const NEW: &str = r#"{"test":{"requires":{"Acme::UPT::Lib":"1.00"}}}"#;
+    const CONFIGURE: &str = r#"{"configure":{"requires":{"Acme::UPT::Lib":"0.5"}}}"#;
+    let dists = [
+        MockDist::new("Acme-UPT-Lib", "", "{}", PASSING),
+        MockDist::new("Acme-UPT-Tool", "", NEW, PASSING),
+        MockDist::new("Acme-UPT-Any", linked!("Any", ""), needs!("0.5", ""), &[]),
+        MockDist::new(
+            "Acme-UPT-Old",
+            linked!("Old", ""),
+            needs!(">= 0.5, < 1", ""),
+            &[],
+        ),
+        // The temporary one only gets there after this is configured.
+        MockDist::new(
+            "Acme-UPT-Own",
+            linked!("Own", ""),
+            needs!("0.5", r#","test":{"requires":{"Acme::UPT::Lib":"1.00"}}"#),
+            PASSING,
+        ),
+        MockDist::new(
+            "Acme-UPT-OldOwn",
+            linked!("OldOwn", ""),
+            needs!("< 1", r#","test":{"requires":{"Acme::UPT::Tool":"0"}}"#),
+            PASSING,
+        ),
+        // What it allows is only known once it is configured.
+        MockDist::new(
+            "Acme-UPT-Found",
+            linked!("Found", "  PREREQ_PM => { 'Acme::UPT::Lib' => '< 1' },"),
+            CONFIGURE,
+            &[],
+        )
+        .dynamic(),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-shadow", &dists) else {
+        return;
+    };
+    for (leaf, with_tool, version, again) in [
+        ("Any", true, "1.00", false),
+        ("Old", true, "0.5", false),
+        ("Own", false, "1.00", true),
+        ("OldOwn", false, "0.5", true),
+        ("Found", true, "0.5", true),
+    ] {
+        let spec = format!("Acme::UPT::{leaf}");
+        let mut args = vec!["install", EPHEMERAL];
+        if with_tool {
+            args.push("Acme::UPT::Tool");
+        }
+        args.push(&spec);
+        let (_, install_base) = mirror.command(mirror.tmp.path(), leaf, &args, &[]);
+        let lib = install_base.join("lib/perl5/Acme/UPT/Lib.pm");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, "package Acme::UPT::Lib;\nour $VERSION = '0.5';\n1;\n").unwrap();
+
+        let ran = mirror.run(leaf, &args, &[]);
+        let path = format!("{leaf}Path");
+        let mut expected = vec!["Lib", leaf, &path];
+        if with_tool {
+            expected.push("Tool");
+        }
+        expected.sort();
+        assert_only_runtime(&ran, &expected);
+        let found = std::fs::read_to_string(&lib).unwrap();
+        assert!(found.contains(version), "{leaf}: {found}\n{}", ran.show());
+        let line = format!("Acme-UPT-{leaf}-1.00  configure  ok (again)\n");
+        assert_eq!(ran.stdout.contains(&line), again, "{}", ran.show());
     }
 }
 

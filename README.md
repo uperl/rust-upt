@@ -236,7 +236,8 @@ after an error.
   as for one with XS, where the second build could differ. It takes
   `--ephemeral-build-deps`, and `--no-test` still means no tests.
 * If what needs it was configured by then, that is done again too, reported as
-  `configure  ok (again)`, so that no path to the temporary directory is left in it.
+  `configure  ok (again)`, so that no path to the temporary directory is left in it. What
+  that finds to be needed is installed as well.
 * This goes by what each distribution declares. One that needs, say, the shared library
   of an `Alien` at runtime has to have that as a `runtime` prerequisite, and does not
   work afterwards if it does not.

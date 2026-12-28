@@ -4107,6 +4107,50 @@ fn what_is_kept_does_not_refer_to_what_was_removed() {
 }
 
 #[test]
+fn what_is_found_when_it_is_configured_again_is_installed() {
+    // Each time, one more of them is there for good.
+    const CONFIGURE: &str = "  do { require Acme::UPT::One; require Acme::UPT::Two; () },\n\
+        PREREQ_PM => { 'Acme::UPT::One' => 0,\n\
+          $INC{'Acme/UPT/One.pm'} =~ m{/ephemeral/} ? () : ('Acme::UPT::Two' => 0),\n\
+          $INC{'Acme/UPT/Two.pm'} =~ m{/ephemeral/} ? () : ('Acme::UPT::Extra' => 0) },";
+    const NEEDS: &str = r#"{"configure":{"requires":{"Acme::UPT::One":"0","Acme::UPT::Two":"0"}}}"#;
+    const EXTRA: &str = r#"{"runtime":{"requires":{"Acme::UPT::Deep":"0"}},
+        "test":{"requires":{"Acme::UPT::Tst":"0"}}}"#;
+    let plain = |name| MockDist::new(name, "", ONLY_EUMM, PASSING);
+    let dists = [
+        MockDist::new(
+            "Acme-UPT-Goal",
+            CONFIGURE,
+            NEEDS,
+            &[(
+                "uses.t",
+                "use Acme::UPT::Extra; print qq(1..1\\nok 1\\n);\n",
+            )],
+        )
+        .dynamic(),
+        plain("Acme-UPT-One"),
+        plain("Acme-UPT-Two"),
+        MockDist::new("Acme-UPT-Extra", "", EXTRA, PASSING),
+        plain("Acme-UPT-Deep"),
+        plain("Acme-UPT-Tst"),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-again", &dists) else {
+        return;
+    };
+    for (command, expected) in [
+        ("install", &["Deep", "Extra", "Goal", "One", "Two"][..]),
+        ("installdeps", &["Deep", "Extra", "One", "Two"]),
+    ] {
+        let ran = mirror.run(command, &[command, EPHEMERAL, "Acme::UPT::Goal"], &[]);
+        assert_only_runtime(&ran, expected);
+        let again = ran.stdout.matches("configure  ok (again)\n").count();
+        assert_eq!(again, 2, "{}", ran.show());
+        let missing = "Acme-UPT-Goal-1.00  configure  missing: Acme::UPT::Extra\n";
+        assert!(ran.stdout.contains(missing), "{}", ran.show());
+    }
+}
+
+#[test]
 fn what_is_kept_is_only_tested_again_if_asked_for() {
     const RETEST: &str = "--retest-on-promotion";
     let Some(mirror) = TestMirror::new("ephemeral-retest", &ephemeral_dists()) else {

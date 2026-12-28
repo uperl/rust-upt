@@ -1092,6 +1092,9 @@ struct Releases {
     verbose: bool,
 }
 
+/// How often something is configured, at most: see [`Installer::run_steps`].
+const MAX_CONFIGURE: usize = 10;
+
 /// One `upt cpan install` run: the immutable configuration plus the set of
 /// distributions already handled (so a prerequisite shared by several targets,
 /// or a dependency cycle, is built at most once).
@@ -2055,90 +2058,99 @@ impl Installer {
         }
 
         // --- configure.
-        self.refresh(place, &mut dist, &mut native, &mut logs);
-        let kept = self.kept();
-        let mut tree = if let Some(native) = &native {
-            let mut tree = dist.dependencies();
-            tree.configure = Default::default();
-            // Otherwise the script would do that.
-            self.check_perl(&label, native.perl_version(), &tree, no_test)?;
-            if goal != Goal::InstallDeps {
-                let outcome = logs.run_static(native, "configure")?;
-                step::prerequisites(&mut dist)?;
+        // It can have found something, and know where that was, that is then installed for good
+        // and will only be there. So that is done again, and can have
+        // other prerequisites then. Only a new one of those can make it go on.
+        for again in 0.. {
+            if again == MAX_CONFIGURE {
+                bail!(
+                    "{label} still finds new runtime prerequisites after it was configured {again} \
+                 times"
+                );
+            }
+            self.refresh(place, &mut dist, &mut native, &mut logs);
+            let kept = self.kept();
+            let mut tree = if let Some(native) = &native {
+                let mut tree = dist.dependencies();
+                tree.configure = Default::default();
+                // Otherwise the script would do that.
+                self.check_perl(&label, native.perl_version(), &tree, no_test)?;
+                if goal != Goal::InstallDeps {
+                    let outcome = logs.run_static(native, "configure")?;
+                    step::prerequisites(&mut dist)?;
+                    let prereqs = crate::dist::resolved_prereqs_json(&tree);
+                    self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+                }
+                tree
+            } else if is_static {
+                dist.dependencies()
+            } else {
+                let outcome = logs.run(&dist, "configure")?;
+                let tree = step::prerequisites(&mut dist)?;
                 let prereqs = crate::dist::resolved_prereqs_json(&tree);
                 self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+                tree
+            };
+            // Without metadata, this is the first to say what is in a local directory. It is
+            // still logged by the name it started with.
+            if release.is_none()
+                && let Some(mymeta) = &dist.distribution_mymeta
+            {
+                let found = local_release(mymeta);
+                *self.target.lock().unwrap() = Some(found.distribution.clone());
+                release = Some(found);
             }
-            tree
-        } else if is_static {
-            dist.dependencies()
-        } else {
-            let outcome = logs.run(&dist, "configure")?;
-            let tree = step::prerequisites(&mut dist)?;
-            let prereqs = crate::dist::resolved_prereqs_json(&tree);
-            self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
-            tree
-        };
-        // Without metadata, this is the first to say what is in a local directory. It is
-        // still logged by the name it started with.
-        if release.is_none()
-            && let Some(mymeta) = &dist.distribution_mymeta
-        {
-            let found = local_release(mymeta);
-            *self.target.lock().unwrap() = Some(found.distribution.clone());
-            release = Some(found);
-        }
-        if let Some(cpanfile) = cpanfile {
-            cpanfile::merge(&mut tree, cpanfile);
-        }
-        self.leave_out_unused(&mut tree, goal, !is_static);
-        let parts = self.by_place(&tree, place);
-        let missing = self.missing_in(&parts, no_test);
-        if is_static {
-            println!("{label}  configure  skipped (static prerequisites)");
-            report_missing(&label, "configure", &missing);
-        } else if native.is_some() {
-            println!("{label}  configure  ok (static install)");
-            report_missing(&label, "configure", &missing);
-        } else {
-            self.report(&label, "configure", true, 0, &missing);
-        }
-        if let Some(version) = perl_version {
-            // Configuring may have added one.
-            self.check_perl(&label, version, &tree, self.no_test)?;
-        }
-        let mut left_out = HashSet::new();
-        for (place, tree) in &parts {
-            let more = self
-                .install_tree(client, &label, "configure", *place, tree, no_test)
-                .await?;
-            left_out.extend(more);
-        }
-        for (place, tree) in &parts {
-            if native.is_some() {
-                // There is no script that would look at these.
-                let needed = self.resolved_requires(tree, no_test).into_iter();
-                let needed = needed.filter(|dep| !left_out.contains(&dep.module));
-                self.check_installed(&label, *place, needed)?;
-                self.check_conflicts(&label, *place, applicable_conflicts(tree, no_test))?;
+            if let Some(cpanfile) = cpanfile {
+                cpanfile::merge(&mut tree, cpanfile);
             }
-            if cpanfile.is_some() {
-                let needed = self.resolved_requires(tree, self.no_test);
-                self.check_installed(&label, *place, needed)?;
-                let conflicts = applicable_conflicts(tree, self.no_test);
-                self.check_conflicts(&label, *place, conflicts)?;
+            self.leave_out_unused(&mut tree, goal, !is_static);
+            let parts = self.by_place(&tree, place);
+            let missing = self.missing_in(&parts, no_test);
+            if is_static {
+                println!("{label}  configure  skipped (static prerequisites)");
+                report_missing(&label, "configure", &missing);
+            } else if native.is_some() {
+                println!("{label}  configure  ok (static install)");
+                report_missing(&label, "configure", &missing);
+            } else if again > 0 {
+                println!("{label}  configure  ok (again)");
+                report_missing(&label, "configure", &missing);
+            } else {
+                self.report(&label, "configure", true, 0, &missing);
             }
-        }
+            if let Some(version) = perl_version {
+                // Configuring may have added one.
+                self.check_perl(&label, version, &tree, self.no_test)?;
+            }
+            let mut left_out = HashSet::new();
+            for (place, tree) in &parts {
+                let more = self
+                    .install_tree(client, &label, "configure", *place, tree, no_test)
+                    .await?;
+                left_out.extend(more);
+            }
+            for (place, tree) in &parts {
+                if native.is_some() {
+                    // There is no script that would look at these.
+                    let needed = self.resolved_requires(tree, no_test).into_iter();
+                    let needed = needed.filter(|dep| !left_out.contains(&dep.module));
+                    self.check_installed(&label, *place, needed)?;
+                    self.check_conflicts(&label, *place, applicable_conflicts(tree, no_test))?;
+                }
+                if cpanfile.is_some() {
+                    let needed = self.resolved_requires(tree, self.no_test);
+                    self.check_installed(&label, *place, needed)?;
+                    let conflicts = applicable_conflicts(tree, self.no_test);
+                    self.check_conflicts(&label, *place, conflicts)?;
+                }
+            }
 
-        self.refresh(place, &mut dist, &mut native, &mut logs);
-        if self.kept() != kept && native.is_none() && goal != Goal::InstallDeps {
-            // It can have found something, and know where that was, that is now installed for
-            // good and will only be there.
-            let outcome = logs.run(&dist, "configure")?;
-            let tree = step::prerequisites(&mut dist)?;
-            let prereqs = crate::dist::resolved_prereqs_json(&tree);
-            self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
-            println!("{label}  configure  ok (again)");
+            // Nothing is run if it is static.
+            if self.kept() == kept || is_static || native.is_some() {
+                break;
+            }
         }
+        self.refresh(place, &mut dist, &mut native, &mut logs);
 
         // --- build / test / install.
         let steps: &[&str] = match goal {

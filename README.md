@@ -221,6 +221,26 @@ reports `configure  ok (static install)`:
   there yet, since the two need each other, is let through.
 * `--no-static-install` always runs the script, for prerequisites too.
 
+`--ephemeral-build-deps` keeps only what is needed at runtime, such as for a container
+image: each `SPEC`, its `runtime`-phase prerequisites, those of these, and so on. What is
+only needed to configure, build and test something is installed into a temporary
+directory instead, `ephemeral/` in the run directory, which is removed at the end, also
+after an error.
+
+* Everything is still built and tested as it would be. What went into the temporary
+  directory is reported as `install  ok (ephemeral)`. All steps find it, and what is in
+  its `bin`.
+* What is installed already is used, and never removed.
+* Something that is found to be needed at runtime after it was installed there is built
+  again to be kept, but not tested again. If what needs it was configured by then, that is
+  done again too, reported as `configure  ok (again)`, so that no path to the temporary
+  directory is left in it.
+* This goes by what each distribution declares. One that needs, say, the shared library
+  of an `Alien` at runtime has to have that as a `runtime` prerequisite, and does not
+  work afterwards if it does not.
+* The rest of the run directory is kept as always. In an image, remove `<cache>/upt` too.
+* If `upt` is interrupted, the temporary directory is left there.
+
 stdout stays terse — one line per step per distribution, plus the missing
 prerequisites listed at `pre-configure` and `configure`. Everything else goes
 under a per-run cache directory `<cache>/upt/cpan/<run-id>/` (`<run-id>` is a
@@ -247,7 +267,7 @@ fail, so does the command.
 A `SPEC` is always built and tested, even if it is already installed. It can be a
 local directory, as with `install`: `upt cpan test .`. The options are those of `install`, except that:
 
-* there is no `--reinstall`;
+* there is no `--reinstall` or `--ephemeral-build-deps`;
 * `--no-test` (`-n`) is only for prerequisites, which are then installed untested
   and without their own `test`-phase prerequisites. Each `SPEC` is still tested.
 
@@ -280,6 +300,12 @@ satisfied are left alone. The options are those of `install`, except that there 
 `--reinstall`. Unlike with [`upt cpan test`](#upt-cpan-test-spec), `--no-test` (`-n`)
 leaves out the `test`-phase prerequisites of the `SPEC` as well as those of its
 prerequisites, which are then installed untested.
+
+With [`--ephemeral-build-deps`](#upt-cpan-install-spec), only the `runtime`-phase
+prerequisites of the `SPEC` are installed and kept. Those for building and testing it are
+not installed at all, since that is not done, and those for configuring it only if it is
+configured, and then temporarily. What its prerequisites need for that is there while
+they are built.
 
 If a local directory has a `cpanfile`, the prerequisites in that are installed as
 well. There need not be anything else, so this also works for a project that is not a

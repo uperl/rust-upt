@@ -35,7 +35,7 @@ const BLIB: &str = "blib";
 #[derive(Debug)]
 pub(super) struct StaticInstall {
     root: PathBuf,
-    perl: Perl,
+    pub perl: Perl,
     /// The name in the metadata.
     name: String,
     config: HashMap<String, String>,

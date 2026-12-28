@@ -1609,22 +1609,29 @@ impl Installer {
             .await;
         *self.target.lock().unwrap() = None;
         result?;
-        self.check_installed(&label, place, self.resolved_requires(&tree, self.no_test))?;
-        self.check_conflicts(&label, place, applicable_conflicts(&tree, self.no_test))
+        self.check_installed(
+            &label,
+            &self.perl,
+            self.resolved_requires(&tree, self.no_test),
+        )?;
+        self.check_conflicts(
+            &label,
+            &self.perl,
+            applicable_conflicts(&tree, self.no_test),
+        )
     }
 
     /// Fail if a version that is installed is one of the `conflicts`.
     fn check_conflicts<'a>(
         &self,
         label: &str,
-        place: Place,
+        perl: &Perl,
         conflicts: impl IntoIterator<Item = &'a Dependency>,
     ) -> Result<()> {
-        let perl = self.perl_in(place);
         let mut found = BTreeSet::new();
         for dep in conflicts {
             // That is not a module: see `check_perl`.
-            if dep.module == "perl" || !satisfied(&perl, dep) {
+            if dep.module == "perl" || !satisfied(perl, dep) {
                 continue;
             }
             let version = perl.module(&dep.module).and_then(|m| m.version);
@@ -1754,11 +1761,10 @@ impl Installer {
     fn check_installed<'a>(
         &self,
         label: &str,
-        place: Place,
+        perl: &Perl,
         deps: impl IntoIterator<Item = &'a Dependency>,
     ) -> Result<()> {
-        let perl = self.perl_in(place);
-        let missing = self.missing(&perl, deps.into_iter());
+        let missing = self.missing(perl, deps.into_iter());
         if missing.is_empty() {
             return Ok(());
         }
@@ -1897,7 +1903,8 @@ impl Installer {
     /// by what is installed for good, but another version among what is temporary is found
     /// first, and removed later.
     ///
-    /// So that version is installed for good, too, unless `tree` does not allow it. Returns
+    /// So that version is installed for good, too, unless `tree` does not allow it, or
+    /// something else in the same distribution. Returns
     /// the distributions to hide from the build instead.
     async fn settle(
         &self,
@@ -1927,15 +1934,17 @@ impl Installer {
         // Each one that is installed can bring others that are temporary.
         loop {
             let perl = ephemeral.perl(place);
+            let conflicts = runtime.runtime.conflicts.iter();
+            let conflicts: HashSet<String> = conflicts
+                .filter(|dep| dep.module != "perl" && satisfied(&perl, dep))
+                .filter_map(|dep| ephemeral.provider(&dep.module))
+                .collect();
             let mut found = Vec::new();
             for (dep, is_required) in &needed {
                 let Some(distribution) = ephemeral.provider(&dep.module) else {
                     continue;
                 };
-                let mut conflicts = runtime.runtime.conflicts.iter();
-                if !satisfied(&perl, dep)
-                    || conflicts.any(|c| c.module == dep.module && satisfied(&perl, c))
-                {
+                if !satisfied(&perl, dep) || conflicts.contains(&distribution) {
                     hidden.insert(distribution);
                 } else {
                     found.push((distribution, *dep, *is_required));
@@ -2141,12 +2150,32 @@ impl Installer {
         if let Some(cpanfile) = cpanfile {
             // Before anything is run with the wrong version. What configuring leaves need
             // not have the conflicts that are in the metadata now.
-            self.check_installed(&label, build_place, pre.iter().chain(more))?;
+            let perl = self.perl_in(build_place);
+            self.check_installed(&label, &perl, pre.iter().chain(more))?;
             let meta = dist.dependencies();
             let conflicts = meta.configure.conflicts.iter();
             let conflicts = conflicts.chain(&cpanfile.configure.conflicts);
-            self.check_conflicts(&label, build_place, conflicts)?;
+            self.check_conflicts(&label, &perl, conflicts)?;
         }
+
+        // What is installed has to be what the prerequisites ask for, if there is no script
+        // that would look at these, or if they are in a cpanfile.
+        let is_native = native.is_some();
+        let validate = |perl: &Perl, tree: &Dependencies, left_out: &HashSet<String>| {
+            if is_native {
+                let needed = self.resolved_requires(tree, no_test).into_iter();
+                let needed = needed.filter(|dep| !left_out.contains(&dep.module));
+                self.check_installed(&label, perl, needed)?;
+                self.check_conflicts(&label, perl, applicable_conflicts(tree, no_test))?;
+            }
+            if cpanfile.is_some() {
+                let needed = self.resolved_requires(tree, self.no_test);
+                self.check_installed(&label, perl, needed)?;
+                let conflicts = applicable_conflicts(tree, self.no_test);
+                self.check_conflicts(&label, perl, conflicts)?;
+            }
+            anyhow::Ok(())
+        };
 
         // --- configure.
         // It can have found something, and know where that was, that is then installed for good
@@ -2221,19 +2250,7 @@ impl Installer {
                 left_out.extend(more);
             }
             for (place, tree) in &parts {
-                if native.is_some() {
-                    // There is no script that would look at these.
-                    let needed = self.resolved_requires(tree, no_test).into_iter();
-                    let needed = needed.filter(|dep| !left_out.contains(&dep.module));
-                    self.check_installed(&label, *place, needed)?;
-                    self.check_conflicts(&label, *place, applicable_conflicts(tree, no_test))?;
-                }
-                if cpanfile.is_some() {
-                    let needed = self.resolved_requires(tree, self.no_test);
-                    self.check_installed(&label, *place, needed)?;
-                    let conflicts = applicable_conflicts(tree, self.no_test);
-                    self.check_conflicts(&label, *place, conflicts)?;
-                }
+                validate(&self.perl_in(*place), tree, &left_out)?;
             }
 
             // Nothing is run if it is static.
@@ -2241,6 +2258,11 @@ impl Installer {
                 true => BTreeSet::new(),
                 false => self.settle(client, &label, place, &tree).await?,
             };
+            if self.kept() != kept {
+                // What was installed for good since then can be what this does not allow.
+                let (place, tree) = &parts[0];
+                validate(&self.perl_in(*place), tree, &left_out)?;
+            }
             let is_same = self.kept() == kept && hides == hidden;
             hidden = hides;
             if is_same || is_static || native.is_some() {

@@ -4275,3 +4275,74 @@ fn what_is_kept_is_only_tested_again_if_asked_for() {
     assert_eq!(ran.code, Some(2), "{}", ran.show());
     assert!(ran.stderr.contains(EPHEMERAL), "{}", ran.show());
 }
+
+/// `Acme-UPT-Lib` has two modules. Another distribution has that installed for its tests.
+fn two_module_dists() -> Vec<MockDist> {
+    const NEW: &str = r#"{"test":{"requires":{"Acme::UPT::Lib":"1.00"}}}"#;
+    const LIB: &str = r#"{"runtime":{"requires":{"Acme::UPT::Deep":"1.00"}}}"#;
+    const COMPAT: &[(&str, &str)] = &[(
+        "lib/Acme/UPT/Compat.pm",
+        "package Acme::UPT::Compat;\nour $VERSION = '1.00';\n1;\n",
+    )];
+    vec![
+        MockDist::new("Acme-UPT-Lib", "", LIB, PASSING).with_files(COMPAT),
+        MockDist::new("Acme-UPT-Deep", "", "{}", PASSING),
+        MockDist::new("Acme-UPT-Tool", "", NEW, PASSING),
+    ]
+}
+
+/// Install `Acme::UPT::<leaf>` after that, where older ones of these are installed.
+fn install_over_old(mirror: &TestMirror, leaf: &str) -> Ran {
+    let spec = format!("Acme::UPT::{leaf}");
+    let args = ["install", EPHEMERAL, "Acme::UPT::Tool", &spec];
+    let (_, install_base) = mirror.command(mirror.tmp.path(), leaf, &args, &[]);
+    let dir = install_base.join("lib/perl5/Acme/UPT");
+    std::fs::create_dir_all(&dir).unwrap();
+    for old in ["Lib", "Compat", "Deep"] {
+        let text = format!("package Acme::UPT::{old};\nour $VERSION = '0.5';\n1;\n");
+        std::fs::write(dir.join(format!("{old}.pm")), text).unwrap();
+    }
+    mirror.run(leaf, &args, &[])
+}
+
+/// Whether the older one of `leaf` is still what is installed.
+fn is_old(ran: &Ran, leaf: &str) -> bool {
+    let path = format!("lib/perl5/Acme/UPT/{leaf}.pm");
+    let text = std::fs::read_to_string(ran.install_base.join(path)).unwrap();
+    text.contains("'0.5'")
+}
+
+#[test]
+fn what_is_kept_does_not_bring_a_conflict() {
+    let mut dists = two_module_dists();
+    let static_dist = |name, prereqs| MockDist::new(name, DIES, prereqs, PASSING).declares("1");
+    dists.extend([
+        // With another module of the distribution that would be kept.
+        static_dist(
+            "Acme-UPT-Beside",
+            r#"{"runtime":{"requires":{"Acme::UPT::Lib":"0.5"},
+                "conflicts":{"Acme::UPT::Compat":">= 1"}}}"#,
+        ),
+        // With what that needs in turn.
+        static_dist(
+            "Acme-UPT-Below",
+            r#"{"runtime":{"requires":{"Acme::UPT::Lib":"0.5"},
+                "conflicts":{"Acme::UPT::Deep":">= 1"}}}"#,
+        ),
+    ]);
+    let Some(mirror) = TestMirror::new("ephemeral-conflict", &dists) else {
+        return;
+    };
+    let ran = install_over_old(&mirror, "Beside");
+    assert_only_runtime(&ran, &["Beside", "Compat", "Deep", "Lib", "Tool"]);
+    for leaf in ["Lib", "Compat", "Deep"] {
+        assert!(is_old(&ran, leaf), "{leaf}: {}", ran.show());
+    }
+
+    let ran = install_over_old(&mirror, "Below");
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let message = "Acme-UPT-Below-1.00 conflicts with what is installed: Acme::UPT::Deep";
+    assert!(ran.stderr.contains(message), "{}", ran.show());
+    assert!(!ran.installed("Below"), "{}", ran.show());
+    assert_removed(&ran);
+}

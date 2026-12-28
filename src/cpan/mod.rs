@@ -1787,6 +1787,46 @@ impl Installer {
         )
     }
 
+    /// Fail if what is needed to build something, `deps` without `conflicts`, is only there
+    /// for a build that finds the `hidden` distributions, and not in its `view`.
+    fn check_hidden<'a>(
+        &self,
+        label: &str,
+        hidden: &BTreeSet<String>,
+        view: &Perl,
+        deps: impl IntoIterator<Item = &'a Dependency>,
+        conflicts: impl IntoIterator<Item = &'a Dependency>,
+    ) -> Result<()> {
+        if hidden.is_empty() {
+            return Ok(());
+        }
+        let all = self.perl_in(Place::Ephemeral);
+        let mut problems = BTreeSet::new();
+        for dep in self.missing(view, deps.into_iter()) {
+            if satisfied(&all, &dep) {
+                let dep = format_missing(std::slice::from_ref(&dep));
+                problems.insert(format!("{dep} would be missing"));
+            }
+        }
+        for dep in conflicts {
+            if dep.module != "perl" && satisfied(view, dep) && !satisfied(&all, dep) {
+                let dep = format_missing(std::slice::from_ref(dep));
+                problems.insert(format!("it would conflict with {dep}"));
+            }
+        }
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let hidden: Vec<&str> = hidden.iter().map(String::as_str).collect();
+        let problems: Vec<String> = problems.into_iter().collect();
+        bail!(
+            "{label} cannot be built: what it needs at runtime rules out the versions that were \
+             installed temporarily of {}, but without these, {}",
+            hidden.join(", "),
+            problems.join(", ")
+        )
+    }
+
     /// Install the prerequisites in `tree`, which were found in the `step`, and are to be
     /// in `place`, and then try the optional ones. Returns the modules that were left out
     /// because of a cycle: see [`install_dep`](Self::install_dep).
@@ -2147,15 +2187,16 @@ impl Installer {
             self.install_dep(client, dep, build_place).await?;
         }
         let mut hidden = self.settle(client, &label, place, &both).await?;
+        let mut view = self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
+        self.check_hidden(&label, &hidden, &view, pre.iter().chain(more), [])?;
         if let Some(cpanfile) = cpanfile {
             // Before anything is run with the wrong version. What configuring leaves need
             // not have the conflicts that are in the metadata now.
-            let perl = self.perl_in(build_place);
-            self.check_installed(&label, &perl, pre.iter().chain(more))?;
+            self.check_installed(&label, &view, pre.iter().chain(more))?;
             let meta = dist.dependencies();
             let conflicts = meta.configure.conflicts.iter();
             let conflicts = conflicts.chain(&cpanfile.configure.conflicts);
-            self.check_conflicts(&label, &perl, conflicts)?;
+            self.check_conflicts(&label, &view, conflicts)?;
         }
 
         // What is installed has to be what the prerequisites ask for, if there is no script
@@ -2188,7 +2229,6 @@ impl Installer {
                  times"
                 );
             }
-            self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
             let kept = self.kept();
             let mut tree = if let Some(native) = &native {
                 let mut tree = dist.dependencies();
@@ -2249,27 +2289,30 @@ impl Installer {
                     .await?;
                 left_out.extend(more);
             }
-            for (place, tree) in &parts {
-                validate(&self.perl_in(*place), tree, &left_out)?;
-            }
+            // Before more is installed for good, for something that cannot be built.
+            let (first, runtime) = &parts[0];
+            validate(&self.perl_in(*first), runtime, &left_out)?;
 
             // Nothing is run if it is static.
             let hides = match is_static {
                 true => BTreeSet::new(),
                 false => self.settle(client, &label, place, &tree).await?,
             };
-            if self.kept() != kept {
-                // What was installed for good since then can be what this does not allow.
-                let (place, tree) = &parts[0];
-                validate(&self.perl_in(*place), tree, &left_out)?;
-            }
             let is_same = self.kept() == kept && hides == hidden;
             hidden = hides;
+            view = self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
+            // What was installed for good since then can be what this does not allow.
+            validate(&self.perl_in(*first), runtime, &left_out)?;
+            for (_, tree) in &parts[1..] {
+                let needed = self.resolved_requires(tree, no_test);
+                let conflicts = applicable_conflicts(tree, no_test);
+                self.check_hidden(&label, &hidden, &view, needed, conflicts)?;
+                validate(&view, tree, &left_out)?;
+            }
             if is_same || is_static || native.is_some() {
                 break;
             }
         }
-        self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
 
         // --- build / test / install.
         let steps: &[&str] = match goal {
@@ -2382,6 +2425,7 @@ impl Installer {
 
     /// Have the steps of `dist`, which is to be installed in `place`, find what is there
     /// now, after its prerequisites were installed, but not the `hidden` distributions.
+    /// Returns the perl that finds the same.
     fn refresh(
         &self,
         place: Place,
@@ -2389,17 +2433,17 @@ impl Installer {
         dist: &mut Distribution,
         native: &mut Option<static_install::StaticInstall>,
         logs: &mut step::Logs,
-    ) -> Result<()> {
+    ) -> Result<Perl> {
         let Some(ephemeral) = &self.ephemeral else {
-            return Ok(());
+            return Ok(self.perl.clone());
         };
         let (perl, bin) = ephemeral.view(place, hidden)?;
-        dist.perl = perl.with_current_dir(&dist.root);
+        dist.perl = perl.clone().with_current_dir(&dist.root);
         if let Some(native) = native {
             native.perl = dist.perl.clone();
         }
         logs.bin = Some(bin);
-        Ok(())
+        Ok(perl)
     }
 
     /// How often what was temporary was installed for good.

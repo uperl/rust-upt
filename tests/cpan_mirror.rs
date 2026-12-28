@@ -4346,3 +4346,75 @@ fn what_is_kept_does_not_bring_a_conflict() {
     assert!(!ran.installed("Below"), "{}", ran.show());
     assert_removed(&ran);
 }
+
+#[test]
+fn prerequisites_are_checked_without_what_is_hidden() {
+    macro_rules! phases {
+        ($more:literal) => {
+            concat!(
+                r#"{"runtime":{"requires":{"Acme::UPT::Lib":">= 0.5, < 1"}},"#,
+                $more,
+                "}"
+            )
+        };
+    }
+    const NEEDS_NEW: &str = phases!(r#""test":{"requires":{"Acme::UPT::Compat":"1.00"}}"#);
+    const NEEDS_OLD: &str = phases!(r#""test":{"requires":{"Acme::UPT::Compat":"0.5"}}"#);
+    const NOT_NEW: &str = phases!(r#""test":{"conflicts":{"Acme::UPT::Compat":">= 1"}}"#);
+    const NOT_OLD: &str = phases!(r#""test":{"conflicts":{"Acme::UPT::Compat":"< 1"}}"#);
+    const CONFIGURE: &str =
+        phases!(r#""configure":{"requires":{"Acme::UPT::Lib":"0.5","Acme::UPT::Compat":"1.00"}}"#);
+    const FINDS_OLD: &[(&str, &str)] = &[(
+        "old.t",
+        "use Acme::UPT::Compat;\n\
+         print qq(1..1\\n), Acme::UPT::Compat->VERSION < 1 ? '' : 'not ', qq(ok 1\\n);\n",
+    )];
+    let static_dist = |name, prereqs| MockDist::new(name, DIES, prereqs, FINDS_OLD).declares("1");
+    let mut dists = two_module_dists();
+    dists.extend([
+        MockDist::new("Acme-UPT-Script", "", NEEDS_NEW, PASSING),
+        static_dist("Acme-UPT-Native", NEEDS_NEW),
+        MockDist::new("Acme-UPT-ScriptNotOld", "", NOT_OLD, PASSING),
+        static_dist("Acme-UPT-NativeNotOld", NOT_OLD),
+        // It is not even configured.
+        MockDist::new("Acme-UPT-Early", DIES, CONFIGURE, PASSING),
+        MockDist::new("Acme-UPT-ScriptOld", "", NEEDS_OLD, FINDS_OLD),
+        static_dist("Acme-UPT-NativeOld", NEEDS_OLD),
+        static_dist("Acme-UPT-NativeNotNew", NOT_NEW),
+    ]);
+    let Some(mirror) = TestMirror::new("ephemeral-view", &dists) else {
+        return;
+    };
+    const MISSING: &str = "Acme::UPT::Compat (1.00) would be missing";
+    const CONFLICT: &str = "it would conflict with Acme::UPT::Compat";
+    let cases = [
+        ("Script", Some(MISSING)),
+        ("Native", Some(MISSING)),
+        ("ScriptNotOld", Some(CONFLICT)),
+        ("NativeNotOld", Some(CONFLICT)),
+        ("Early", Some(MISSING)),
+        ("ScriptOld", None),
+        ("NativeOld", None),
+        ("NativeNotNew", None),
+    ];
+    std::thread::scope(|scope| {
+        for (leaf, problem) in cases {
+            let mirror = &mirror;
+            scope.spawn(move || {
+                let ran = install_over_old(mirror, leaf);
+                assert!(is_old(&ran, "Lib") && is_old(&ran, "Compat"), "{leaf}");
+                let Some(problem) = problem else {
+                    let mut all = ["Compat", "Deep", "Lib", "Tool", leaf];
+                    all.sort();
+                    return assert_only_runtime(&ran, &all);
+                };
+                assert_eq!(ran.code, Some(1), "{leaf}: {}", ran.show());
+                let start = format!("Acme-UPT-{leaf}-1.00 cannot be built: ");
+                assert!(ran.stderr.contains(&start), "{leaf}: {}", ran.show());
+                assert!(ran.stderr.contains(problem), "{leaf}: {}", ran.show());
+                assert!(!ran.installed(leaf), "{leaf}: {}", ran.show());
+                assert_removed(&ran);
+            });
+        }
+    });
+}

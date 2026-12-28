@@ -241,7 +241,7 @@ after an error.
 * If a runtime prerequisite is already installed, but a newer version of it was installed
   temporarily, that version is installed to be kept too, so that nothing is built with one
   that is then removed. If the distribution that needs it does not allow that version, it
-  is built without finding it instead.
+  is built without finding it instead, and it is an error if it needs it for that.
 * This goes by what each distribution declares. One that needs, say, the shared library
   of an `Alien` at runtime has to have that as a `runtime` prerequisite, and does not
   work afterwards if it does not.

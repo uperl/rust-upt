@@ -1574,16 +1574,13 @@ impl Installer {
             None,
             self.mode,
         )?;
-        let found = self.load_cpanfile(&logs, path)?;
+        // There is nothing to configure.
+        let found = self.load_cpanfile(&logs, path, false)?;
         let mut tree = found.prereqs;
         if let Some(meta) = meta {
             cpanfile::merge(&mut tree, &Dependencies::from_meta(meta));
         }
-        self.leave_out_unused(&mut tree, self.goal);
-        if self.ephemeral.is_some() {
-            // Nor is there anything to configure.
-            tree.configure = Default::default();
-        }
+        self.leave_out_unused(&mut tree, self.goal, false);
         self.check_perl(&label, &found.perl_version, &tree, self.no_test)?;
         let place = Place::Permanent;
         let missing = self.missing(
@@ -1633,8 +1630,8 @@ impl Installer {
     }
 
     /// Run the `cpanfile` at `path`, as a step of the distribution or project that the
-    /// `logs` are for.
-    fn load_cpanfile(&self, logs: &step::Logs, path: &Path) -> Result<Cpanfile> {
+    /// `logs` are for. That `configures` if there is a script to do that with.
+    fn load_cpanfile(&self, logs: &step::Logs, path: &Path, configures: bool) -> Result<Cpanfile> {
         let records = self.run_dir.join(format!("{}.cpanfile.records", logs.name));
         let records = std::path::absolute(&records)
             .with_context(|| format!("the path of {}", records.display()))?;
@@ -1688,7 +1685,7 @@ impl Installer {
             each.collect::<Vec<_>>().join(", ")
         };
         let mut elsewhere = found.elsewhere.clone();
-        self.leave_out_unused(&mut elsewhere, self.goal);
+        self.leave_out_unused(&mut elsewhere, self.goal, configures);
         let unsupported = self.resolved_requires(&elsewhere, self.no_test);
         if !unsupported.is_empty() {
             let line = format!(
@@ -1953,11 +1950,11 @@ impl Installer {
 
         let cpanfile = match local.as_ref().and_then(|local| local.cpanfile.as_ref()) {
             Some(path) => {
-                let found = self.load_cpanfile(&logs, path)?;
+                let found = self.load_cpanfile(&logs, path, true)?;
                 // Before anything is installed or run.
                 let mut tree = dist.dependencies();
                 cpanfile::merge(&mut tree, &found.prereqs);
-                self.leave_out_unused(&mut tree, goal);
+                self.leave_out_unused(&mut tree, goal, true);
                 self.check_perl(&label, &found.perl_version, &tree, self.no_test)?;
                 // What is missing is reported along with the rest.
                 self.report(&label, "cpanfile", true, 0, &[]);
@@ -2060,11 +2057,7 @@ impl Installer {
             }
             tree
         } else if is_static {
-            let mut tree = dist.dependencies();
-            if is_unused {
-                tree.configure = Default::default();
-            }
-            tree
+            dist.dependencies()
         } else {
             let outcome = logs.run(&dist, "configure")?;
             let tree = step::prerequisites(&mut dist)?;
@@ -2084,7 +2077,7 @@ impl Installer {
         if let Some(cpanfile) = cpanfile {
             cpanfile::merge(&mut tree, cpanfile);
         }
-        self.leave_out_unused(&mut tree, goal);
+        self.leave_out_unused(&mut tree, goal, !is_static);
         let parts = self.by_place(&tree, place);
         let missing = self.missing_in(&parts, no_test);
         if is_static {
@@ -2291,9 +2284,13 @@ impl Installer {
     }
 
     /// Leave out of a `tree` what would be installed only to be removed again: nothing is
-    /// built or tested for the target of `installdeps` before that.
-    fn leave_out_unused(&self, tree: &mut Dependencies, goal: Goal) {
+    /// built or tested for the target of `installdeps` before that, and it need not be
+    /// configured either.
+    fn leave_out_unused(&self, tree: &mut Dependencies, goal: Goal, configures: bool) {
         if self.ephemeral.is_some() && goal == Goal::InstallDeps {
+            if !configures {
+                tree.configure = Default::default();
+            }
             tree.build = Default::default();
             tree.test = Default::default();
         }

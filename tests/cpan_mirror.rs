@@ -3968,7 +3968,7 @@ fn only_the_runtime_prerequisites_in_a_cpanfile_are_kept() {
     };
     // An option that is not supported does not matter for what is not needed.
     let cpanfile = "requires 'Acme::UPT::Run';\n\
-        on configure => sub { requires 'Acme::UPT::Conf' };\n\
+        on configure => sub { requires 'Acme::UPT::Conf', git => 'nowhere' };\n\
         on build => sub { requires 'Acme::UPT::Bld' };\n\
         on test => sub { requires 'Acme::UPT::Tst', git => 'nowhere' };\n";
     let dir = cpanfile_project(&mirror, "app", cpanfile);
@@ -3977,6 +3977,11 @@ fn only_the_runtime_prerequisites_in_a_cpanfile_are_kept() {
         let ran = mirror.run_in(&dir, &tag, &["installdeps", EPHEMERAL, spec], &[]);
         assert_only_runtime(&ran, &["Deep", "Run"]);
         assert!(ran.steps("Conf").is_empty(), "{}", ran.show());
+        // It is needed otherwise.
+        let ran = mirror.run_in(&dir, "file-all", &["installdeps", "-n", spec], &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        let message = "which is not supported: Acme::UPT::Conf (";
+        assert!(ran.stderr.contains(message), "{}", ran.show());
     }
 
     // This one has to be configured, and that needs one of them.
@@ -3988,6 +3993,12 @@ fn only_the_runtime_prerequisites_in_a_cpanfile_are_kept() {
     assert!(ran.steps("Conf").contains(&"install"), "{}", ran.show());
     let ran = mirror.run_in(&dir, "local-install", &["install", EPHEMERAL, "."], &[]);
     assert_only_runtime(&ran, &["Deep", "Goal", "Run"]);
+    // So it matters where that is to come from.
+    std::fs::write(dir.join("cpanfile"), cpanfile).unwrap();
+    let ran = mirror.run_in(&dir, "local-git", &["installdeps", EPHEMERAL, "."], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let message = "which is not supported: Acme::UPT::Conf (";
+    assert!(ran.stderr.contains(message), "{}", ran.show());
 }
 
 #[test]

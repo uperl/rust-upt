@@ -232,9 +232,11 @@ after an error.
   its `bin`.
 * What is installed already is used, and never removed.
 * Something that is found to be needed at runtime after it was installed there is built
-  again to be kept, but not tested again. If what needs it was configured by then, that is
-  done again too, reported as `configure  ok (again)`, so that no path to the temporary
-  directory is left in it.
+  again to be kept, but not tested again. `--retest-on-promotion` does test it again, such
+  as for one with XS, where the second build could differ. It takes
+  `--ephemeral-build-deps`, and `--no-test` still means no tests.
+* If what needs it was configured by then, that is done again too, reported as
+  `configure  ok (again)`, so that no path to the temporary directory is left in it.
 * This goes by what each distribution declares. One that needs, say, the shared library
   of an `Alien` at runtime has to have that as a `runtime` prerequisite, and does not
   work afterwards if it does not.

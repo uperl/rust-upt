@@ -4105,3 +4105,44 @@ fn what_is_kept_does_not_refer_to_what_was_removed() {
         assert_eq!(again, late, "{}", ran.show());
     }
 }
+
+#[test]
+fn what_is_kept_is_only_tested_again_if_asked_for() {
+    const RETEST: &str = "--retest-on-promotion";
+    let Some(mirror) = TestMirror::new("ephemeral-retest", &ephemeral_dists()) else {
+        return;
+    };
+    for (n, (args, tested)) in [
+        (&["install", EPHEMERAL][..], 1),
+        (&["install", EPHEMERAL, RETEST], 2),
+        (&["installdeps", EPHEMERAL], 1),
+        (&["installdeps", EPHEMERAL, RETEST], 2),
+        (&["install", EPHEMERAL, RETEST, "-n"], 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // For the tests of the one, the other is there first. Those of that need `Tst`.
+        let specs = match args[0] {
+            "install" => &["Acme::UPT::Run", "Acme::UPT::Shared"][..],
+            _ => &["Acme::UPT::Goal", "Acme::UPT::Second"],
+        };
+        let ran = mirror.run(&format!("retest-{n}"), &[args, specs].concat(), &[]);
+        assert_only_runtime(&ran, &["Deep", "Run", "Shared"]);
+        let count = |line: &str| ran.stdout.matches(line).count();
+        assert_eq!(
+            count("Acme-UPT-Shared-1.00  test  ok\n"),
+            tested,
+            "{}",
+            ran.show()
+        );
+        let skipped = count("Acme-UPT-Shared-1.00  test  skipped (passed before)\n");
+        assert_eq!(skipped, usize::from(tested == 1), "{}", ran.show());
+        let is_there = ran.steps("Tst").contains(&"install");
+        assert_eq!(is_there, tested > 0, "{}", ran.show());
+    }
+
+    let ran = mirror.run("alone", &["install", RETEST, "Acme::UPT::Run"], &[]);
+    assert_eq!(ran.code, Some(2), "{}", ran.show());
+    assert!(ran.stderr.contains(EPHEMERAL), "{}", ran.show());
+}

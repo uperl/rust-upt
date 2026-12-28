@@ -169,14 +169,16 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
 
     let Cli { command } = cli;
     match command {
-        Command::Install(args) => {
-            let ephemeral = args.ephemeral.ephemeral_build_deps;
-            build(cx, args.build, Goal::Install, args.reinstall, ephemeral)
-        }
-        Command::Test(args) => build(cx, args, Goal::Test, false, false),
+        Command::Install(args) => build(
+            cx,
+            args.build,
+            Goal::Install,
+            args.reinstall,
+            args.ephemeral,
+        ),
+        Command::Test(args) => build(cx, args, Goal::Test, false, EphemeralArgs::default()),
         Command::Installdeps(args) => {
-            let ephemeral = args.ephemeral.ephemeral_build_deps;
-            build(cx, args.build, Goal::InstallDeps, false, ephemeral)
+            build(cx, args.build, Goal::InstallDeps, false, args.ephemeral)
         }
         Command::Upload(args) => upload(cx, args),
         Command::Download(args) => download(cx, args),
@@ -328,13 +330,18 @@ struct InstalldepsArgs {
 }
 
 /// Not for `upt cpan test`, which leaves nothing that would need them less.
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 struct EphemeralArgs {
     /// Only keep what is needed at runtime. What is only needed to configure, build
     /// and test something is installed into a temporary directory instead, which is
     /// removed at the end.
     #[arg(long = "ephemeral-build-deps")]
     ephemeral_build_deps: bool,
+
+    /// Run the tests of a distribution again if it was installed temporarily, and
+    /// tested, before it is built again to be kept.
+    #[arg(long, requires = "ephemeral_build_deps")]
+    retest_on_promotion: bool,
 }
 
 /// Arguments for `upt cpan install`, `upt cpan test` and `upt cpan installdeps`.
@@ -489,7 +496,7 @@ fn build(
     args: BuildArgs,
     goal: Goal,
     reinstall: bool,
-    ephemeral: bool,
+    ephemeral: EphemeralArgs,
 ) -> Result<i32> {
     let resolved = args.common.resolve(cx);
     // Before anything is done for one of them.
@@ -504,7 +511,9 @@ fn build(
 
     let run_dir = create_run_dir(cx)?;
     println!("run: {}", run_dir.display());
+    let retest = ephemeral.retest_on_promotion;
     let ephemeral = ephemeral
+        .ephemeral_build_deps
         .then(|| Ephemeral::create(&run_dir, &perl))
         .transpose()?;
 
@@ -530,6 +539,7 @@ fn build(
             perl,
             ephemeral,
             tested: Mutex::new(HashSet::new()),
+            retest,
             prefer,
             mode: args.mode(cx.cpan.interactive),
             no_test: args.no_test,
@@ -1094,6 +1104,8 @@ struct Installer {
     ephemeral: Option<Ephemeral>,
     /// The releases, by their label, that are in there and whose tests passed.
     tested: Mutex<HashSet<String>>,
+    /// Test these again when they are installed for good (`--retest-on-promotion`).
+    retest: bool,
     /// Build-tool preference for a dual-config distribution (`dist.prefer`);
     /// `None` means "the build library's own choice".
     prefer: Option<BuildTool>,
@@ -1930,8 +1942,9 @@ impl Installer {
             place,
         } = subject;
         // It was built before, but only for a while. It is built again, since what is built
-        // can depend on where it is installed, but that does not change the tests.
+        // can depend on where it is installed. Whether that is worth testing is up to the user.
         let is_tested = !self.no_test
+            && !self.retest
             && goal == Goal::Install
             && local.is_none()
             && self.tested.lock().unwrap().contains(&label);
@@ -3111,8 +3124,10 @@ mod tests {
         assert_eq!(install.len(), count - 1);
         assert_eq!(install, options("installdeps"));
         // This leaves nothing behind that would not need all of it.
-        install.retain(|arg| !arg.contains("\"ephemeral_build_deps\""));
-        assert_eq!(install.len(), count - 2);
+        for option in ["\"ephemeral_build_deps\"", "\"retest_on_promotion\""] {
+            install.retain(|arg| !arg.contains(&format!("id: {option}")));
+        }
+        assert_eq!(install.len(), count - 3);
         assert_eq!(install, options("test"));
     }
 

@@ -1322,6 +1322,7 @@ impl Ran {
         let prefix = format!("Acme-UPT-{leaf}-1.00  ");
         self.stdout
             .lines()
+            .map(|line| line.strip_suffix(" (ephemeral)").unwrap_or(line))
             .filter_map(|line| line.strip_prefix(&prefix)?.strip_suffix("  ok"))
             .collect()
     }
@@ -3749,4 +3750,671 @@ fn static_installs_can_need_each_other() {
             ran.show()
         );
     }
+}
+
+const EPHEMERAL: &str = "--ephemeral-build-deps";
+
+/// One distribution that needs others in every phase, and what those need.
+fn ephemeral_dists() -> Vec<MockDist> {
+    // It fails if something is not there when it is needed.
+    const CONFIGURE: &str = "  do { require Acme::UPT::Conf; () },\n\
+        BUILD_REQUIRES => { 'Acme::UPT::Bld' => 0 },";
+    const NEEDS: &str = r#"{"configure":{"requires":{"Acme::UPT::Conf":"0"}},
+        "build":{"requires":{"Acme::UPT::Bld":"0"}},
+        "test":{"requires":{"Acme::UPT::Tst":"0"}},
+        "runtime":{"requires":{"Acme::UPT::Run":"0"}}}"#;
+    const USES: &[(&str, &str)] = &[(
+        "uses.t",
+        "use Acme::UPT::Conf; use Acme::UPT::Bld; use Acme::UPT::Tst; use Acme::UPT::Run;\n\
+         print qq(1..1\\n), `acme-tst`;\n",
+    )];
+    const SCRIPT: &[(&str, &str)] = &[(
+        "script/acme-tst",
+        "#!perl\nuse Acme::UPT::TstDeep;\nprint qq(ok 1\\n);\n",
+    )];
+    const RUN: &str = r#"{"runtime":{"requires":{"Acme::UPT::Deep":"0"}},
+        "test":{"requires":{"Acme::UPT::Shared":"0"}}}"#;
+    const TST: &str = r#"{"runtime":{"requires":{"Acme::UPT::TstDeep":"0"}}}"#;
+    // The first one is built before this is known to be needed at runtime.
+    const LATE: &str = r#"{"runtime":{"requires":{"Acme::UPT::First":"0"}},
+        "test":{"requires":{"Acme::UPT::Tst":"0"}}}"#;
+    const FIRST: &str = r#"{"test":{"requires":{"Acme::UPT::Shared":"0"}},
+        "runtime":{"requires":{"Acme::UPT::Second":"0"}}}"#;
+    const SHARED: &str = r#"{"runtime":{"requires":{"Acme::UPT::Deep":"0"}},
+        "test":{"requires":{"Acme::UPT::Tst":"0"}}}"#;
+    const NEEDS_SHARED: &str = r#"{"runtime":{"requires":{"Acme::UPT::Shared":"0"}}}"#;
+    let plain = |name| MockDist::new(name, "", ONLY_EUMM, PASSING);
+    vec![
+        MockDist::new("Acme-UPT-Goal", CONFIGURE, NEEDS, USES),
+        plain("Acme-UPT-Conf"),
+        plain("Acme-UPT-Bld"),
+        MockDist::new(
+            "Acme-UPT-Tst",
+            "  EXE_FILES => ['script/acme-tst'],",
+            TST,
+            PASSING,
+        )
+        .with_files(SCRIPT),
+        plain("Acme-UPT-TstDeep"),
+        MockDist::new("Acme-UPT-Run", "", RUN, PASSING),
+        plain("Acme-UPT-Deep"),
+        MockDist::new("Acme-UPT-Late", "", LATE, PASSING),
+        MockDist::new("Acme-UPT-First", "", FIRST, PASSING),
+        MockDist::new("Acme-UPT-Shared", "", SHARED, PASSING),
+        MockDist::new("Acme-UPT-Second", "", NEEDS_SHARED, PASSING),
+        // What these need is only known once they are configured.
+        MockDist::new(
+            "Acme-UPT-Dynamic",
+            "  PREREQ_PM => { 'Acme::UPT::Run' => 0 }, TEST_REQUIRES => { 'Acme::UPT::Tst' => 0 },",
+            ONLY_EUMM,
+            PASSING,
+        )
+        .dynamic(),
+        MockDist::new(
+            "Acme-UPT-Fails",
+            "",
+            r#"{"test":{"requires":{"Acme::UPT::Tst":"0"}}}"#,
+            &[("no.t", "print qq(1..1\\nnot ok 1\\n);\n")],
+        ),
+    ]
+}
+
+/// What is in the install base is `expected`, and works without what was removed.
+fn assert_only_runtime(ran: &Ran, expected: &[&str]) {
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let mut found: Vec<String> = std::fs::read_dir(ran.install_base.join("lib/perl5/Acme/UPT"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| path.file_stem().unwrap().to_str().unwrap().to_string())
+        .collect();
+    found.sort();
+    assert_eq!(found, expected, "{}", ran.show());
+    let mut perl = Command::new("perl");
+    perl.env("PERL5LIB", ran.install_base.join("lib/perl5"));
+    for leaf in expected {
+        perl.arg(format!("-MAcme::UPT::{leaf}"));
+    }
+    let out = perl.args(["-e", "1"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_removed(ran);
+}
+
+/// The temporary directory is gone, and nothing that is installed refers to it.
+fn assert_removed(ran: &Ran) {
+    let dir = ran.run_dir.join("ephemeral");
+    assert!(!dir.exists(), "{}", ran.show());
+    if !ran.install_base.exists() {
+        return;
+    }
+    for name in installed_files(&ran.install_base).keys() {
+        let content = std::fs::read(ran.install_base.join(name)).unwrap();
+        let content = String::from_utf8_lossy(&content);
+        assert!(!content.contains(dir.to_str().unwrap()), "{name}");
+    }
+}
+
+#[test]
+fn only_runtime_prerequisites_are_kept_with_ephemeral_build_deps() {
+    let Some(mirror) = TestMirror::new("ephemeral", &ephemeral_dists()) else {
+        return;
+    };
+    let ran = mirror.run("install", &["install", EPHEMERAL, "Acme::UPT::Goal"], &[]);
+    assert_only_runtime(&ran, &["Deep", "Goal", "Run"]);
+    // Nothing is left out: all of them were tested.
+    for leaf in [
+        "Conf", "Bld", "Tst", "TstDeep", "Shared", "Run", "Deep", "Goal",
+    ] {
+        assert!(ran.steps(leaf).contains(&"test"), "{leaf}: {}", ran.show());
+        let ephemeral = format!("Acme-UPT-{leaf}-1.00  install  ok (ephemeral)\n");
+        let kept = ["Run", "Deep", "Goal"].contains(&leaf);
+        assert_eq!(ran.stdout.contains(&ephemeral), !kept, "{}", ran.show());
+    }
+    // The logs are.
+    for file in ["install.log", "Acme-UPT-Tst-1.00.install.log"] {
+        assert!(ran.run_dir.join(file).is_file(), "{file}");
+    }
+
+    let ran = mirror.run("deps", &["installdeps", EPHEMERAL, "Acme::UPT::Goal"], &[]);
+    assert_only_runtime(&ran, &["Deep", "Run"]);
+    // There is no use for these, since it is not built.
+    assert!(ran.steps("Bld").is_empty(), "{}", ran.show());
+    assert!(ran.steps("Conf").is_empty(), "{}", ran.show());
+
+    let args = ["install", EPHEMERAL, "Acme::UPT::Dynamic"];
+    let ran = mirror.run("dynamic", &args, &[]);
+    assert_only_runtime(&ran, &["Deep", "Dynamic", "Run"]);
+    assert!(ran.steps("Tst").contains(&"install"), "{}", ran.show());
+    let args = ["installdeps", EPHEMERAL, "Acme::UPT::Dynamic"];
+    let ran = mirror.run("dynamic-deps", &args, &[]);
+    assert_only_runtime(&ran, &["Deep", "Run"]);
+    assert!(ran.steps("Tst").contains(&"install"), "{}", ran.show());
+
+    let args = ["install", "-n", EPHEMERAL, "Acme::UPT::Goal"];
+    let ran = mirror.run("no-test", &args, &[]);
+    assert_only_runtime(&ran, &["Deep", "Goal", "Run"]);
+    assert!(ran.steps("Tst").is_empty(), "{}", ran.show());
+    assert!(ran.steps("Bld").contains(&"install"), "{}", ran.show());
+
+    // Without it, all of them are.
+    let ran = mirror.run("usual", &["installdeps", "Acme::UPT::Goal"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.installed("Tst") && ran.installed("Conf"));
+}
+
+#[test]
+fn what_turns_out_to_be_needed_at_runtime_is_kept() {
+    let Some(mirror) = TestMirror::new("ephemeral-late", &ephemeral_dists()) else {
+        return;
+    };
+    // In one distribution, and in two that were asked for.
+    for (tag, args, expected) in [
+        (
+            "late",
+            &["Acme::UPT::Late"][..],
+            &["Deep", "First", "Late", "Second", "Shared"][..],
+        ),
+        (
+            "both",
+            &["Acme::UPT::Run", "Acme::UPT::Shared"],
+            &["Deep", "Run", "Shared"],
+        ),
+    ] {
+        let ran = mirror.run(tag, &[&["install", EPHEMERAL], args].concat(), &[]);
+        assert_only_runtime(&ran, expected);
+        // Its tests are only run once.
+        let tested = ran
+            .stdout
+            .matches("Acme-UPT-Shared-1.00  test  ok\n")
+            .count();
+        assert_eq!(tested, 1, "{}", ran.show());
+        if tag == "both" {
+            let line = "Acme-UPT-Shared-1.00  test  skipped (passed before)\n";
+            assert!(ran.stdout.contains(line), "{}", ran.show());
+            let line = "Acme-UPT-Shared-1.00  install  ok (ephemeral)\n";
+            assert!(ran.stdout.contains(line), "{}", ran.show());
+        }
+    }
+}
+
+#[test]
+fn what_is_installed_already_is_used_with_ephemeral_build_deps() {
+    let Some(mirror) = TestMirror::new("ephemeral-reuse", &ephemeral_dists()) else {
+        return;
+    };
+    let ran = mirror.run("reuse", &["install", "Acme::UPT::Tst"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let ran = mirror.run("reuse", &["install", EPHEMERAL, "Acme::UPT::Shared"], &[]);
+    assert_only_runtime(&ran, &["Deep", "Shared", "Tst", "TstDeep"]);
+    assert!(ran.steps("Tst").is_empty(), "{}", ran.show());
+}
+
+#[test]
+fn nothing_ephemeral_is_left_after_a_failure() {
+    let Some(mirror) = TestMirror::new("ephemeral-fails", &ephemeral_dists()) else {
+        return;
+    };
+    let ran = mirror.run("fails", &["install", EPHEMERAL, "Acme::UPT::Fails"], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    assert!(ran.stdout.contains("install  ok (ephemeral)"));
+    assert!(!ran.installed("Fails") && !ran.installed("Tst"));
+    assert_removed(&ran);
+    assert!(ran.run_dir.join("install.log").is_file());
+}
+
+#[test]
+fn only_the_runtime_prerequisites_in_a_cpanfile_are_kept() {
+    let Some(mirror) = TestMirror::new("ephemeral-file", &ephemeral_dists()) else {
+        return;
+    };
+    // An option that is not supported does not matter for what is not needed.
+    let cpanfile = "requires 'Acme::UPT::Run';\n\
+        on configure => sub { requires 'Acme::UPT::Conf', git => 'nowhere' };\n\
+        on build => sub { requires 'Acme::UPT::Bld' };\n\
+        on test => sub { requires 'Acme::UPT::Tst', git => 'nowhere' };\n";
+    let dir = cpanfile_project(&mirror, "app", cpanfile);
+    for spec in [".", "./cpanfile"] {
+        let tag = format!("file-{}", spec.len());
+        let ran = mirror.run_in(&dir, &tag, &["installdeps", EPHEMERAL, spec], &[]);
+        assert_only_runtime(&ran, &["Deep", "Run"]);
+        assert!(ran.steps("Conf").is_empty(), "{}", ran.show());
+        // It is needed otherwise.
+        let ran = mirror.run_in(&dir, "file-all", &["installdeps", "-n", spec], &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        let message = "which is not supported: Acme::UPT::Conf (";
+        assert!(ran.stderr.contains(message), "{}", ran.show());
+    }
+
+    // This one has to be configured, and that needs one of them.
+    let goal = &ephemeral_dists()[0];
+    goal.write_tree(mirror.tmp.path());
+    let dir = mirror.tmp.path().join(goal.dir_name());
+    let ran = mirror.run_in(&dir, "local", &["installdeps", EPHEMERAL, "."], &[]);
+    assert_only_runtime(&ran, &["Deep", "Run"]);
+    assert!(ran.steps("Conf").contains(&"install"), "{}", ran.show());
+    let ran = mirror.run_in(&dir, "local-install", &["install", EPHEMERAL, "."], &[]);
+    assert_only_runtime(&ran, &["Deep", "Goal", "Run"]);
+    // So it matters where that is to come from.
+    std::fs::write(dir.join("cpanfile"), cpanfile).unwrap();
+    let ran = mirror.run_in(&dir, "local-git", &["installdeps", EPHEMERAL, "."], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let message = "which is not supported: Acme::UPT::Conf (";
+    assert!(ran.stderr.contains(message), "{}", ran.show());
+}
+
+#[test]
+fn static_installs_work_with_ephemeral_build_deps() {
+    const NEEDS: &str = r#"{"test":{"requires":{"Acme::UPT::ForTest":"0"}},
+        "runtime":{"requires":{"Acme::UPT::ForUse":"0"}}}"#;
+    let dist = |name, prereqs| MockDist::new(name, DIES, prereqs, PASSING).declares("1");
+    let dists = [
+        dist("Acme-UPT-Native", NEEDS),
+        dist("Acme-UPT-ForTest", "{}"),
+        dist("Acme-UPT-ForUse", "{}"),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-static", &dists) else {
+        return;
+    };
+    let ran = mirror.run("static", &["install", EPHEMERAL, "Acme::UPT::Native"], &[]);
+    assert_only_runtime(&ran, &["ForUse", "Native"]);
+    assert!(ran.steps("ForTest").contains(&"test"), "{}", ran.show());
+}
+
+// Like one that links to the shared library of an `Alien`: configuring it writes down
+// where that is.
+macro_rules! linked {
+    ($name:literal, $more:literal) => {
+        concat!(
+            "  do { require Acme::UPT::Lib; open my $f, '>', 'lib/Acme/UPT/Path.pm' or die;\n",
+            "    print $f \"package Acme::UPT::Path; our \\$VERSION = 1;\n",
+            "    -f '$INC{'Acme/UPT/Lib.pm'}' or die 'gone';\n1;\n\"; close $f; () },\n",
+            "  PM => { map { ($_ => '$(INST_LIB)/Acme/UPT/' . ($_ =~ m{Path} ? '",
+            $name,
+            "Path.pm' : '",
+            $name,
+            ".pm')) } 'lib/Acme/UPT/Path.pm', 'lib/Acme/UPT/",
+            $name,
+            ".pm' },\n",
+            $more
+        )
+    };
+}
+
+#[test]
+fn what_is_kept_does_not_refer_to_what_was_removed() {
+    const DECLARED: &str = r#"{"configure":{"requires":{"Acme::UPT::Lib":"0"}},
+        "runtime":{"requires":{"Acme::UPT::Lib":"0"}}}"#;
+    const CONFIGURE: &str = r#"{"configure":{"requires":{"Acme::UPT::Lib":"0"}}}"#;
+    const EARLIER: &str = r#"{"configure":{"requires":{"Acme::UPT::Lib":"0"}},
+        "runtime":{"requires":{"Acme::UPT::First":"0","Acme::UPT::Lib":"0"}}}"#;
+    const FIRST: &str = r#"{"test":{"requires":{"Acme::UPT::User":"0"}}}"#;
+    let dists = [
+        MockDist::new("Acme-UPT-Lib", "", "{}", PASSING),
+        MockDist::new("Acme-UPT-Declared", linked!("Declared", ""), DECLARED, &[]),
+        // That it is needed at runtime is only known once it is configured.
+        MockDist::new(
+            "Acme-UPT-Found",
+            linked!("Found", "  PREREQ_PM => { 'Acme::UPT::Lib' => 0 },"),
+            CONFIGURE,
+            &[],
+        )
+        .dynamic(),
+        // It is there for something else before that.
+        MockDist::new("Acme-UPT-Earlier", linked!("Earlier", ""), EARLIER, &[]),
+        MockDist::new("Acme-UPT-First", "", FIRST, PASSING),
+        // What is only there for the build still works after that.
+        MockDist::new("Acme-UPT-User", linked!("User", ""), CONFIGURE, &[]),
+        MockDist::new(
+            "Acme-UPT-Last",
+            "",
+            r#"{"runtime":{"requires":{"Acme::UPT::Earlier":"0"}},
+                "test":{"requires":{"Acme::UPT::User":"0"}}}"#,
+            &[(
+                "user.t",
+                "use Acme::UPT::UserPath; print qq(1..1\\nok 1\\n);\n",
+            )],
+        ),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-path", &dists) else {
+        return;
+    };
+    for (specs, expected, builds) in [
+        (
+            &["Acme::UPT::Declared"][..],
+            &["Declared", "DeclaredPath", "Lib"][..],
+            1,
+        ),
+        (&["Acme::UPT::Found"], &["Found", "FoundPath", "Lib"], 2),
+        (
+            &["Acme::UPT::First", "Acme::UPT::Earlier"],
+            &["Earlier", "EarlierPath", "First", "Lib"],
+            2,
+        ),
+        (
+            &["Acme::UPT::First", "Acme::UPT::Last"],
+            &["Earlier", "EarlierPath", "First", "Last", "Lib"],
+            2,
+        ),
+    ] {
+        let tag = specs.concat().replace("::", "");
+        let ran = mirror.run(&tag, &[&["install", EPHEMERAL], specs].concat(), &[]);
+        assert_only_runtime(&ran, expected);
+        let built = ran.stdout.matches("Acme-UPT-Lib-1.00  build  ok").count();
+        assert_eq!(built, builds, "{}", ran.show());
+        // If it was known in time, it is only configured once.
+        let again = ran.stdout.contains("configure  ok (again)");
+        let late = ["Acme::UPT::Found", "Acme::UPT::Last"].contains(specs.last().unwrap());
+        assert_eq!(again, late, "{}", ran.show());
+    }
+}
+
+#[test]
+fn a_temporary_version_does_not_hide_the_one_that_is_kept() {
+    macro_rules! needs {
+        ($version:literal, $more:literal) => {
+            concat!(
+                r#"{"configure":{"requires":{"Acme::UPT::Lib":"0.5"}},
+                    "runtime":{"requires":{"Acme::UPT::Lib":""#,
+                $version,
+                r#""}}"#,
+                $more,
+                "}"
+            )
+        };
+    }
+    const NEW: &str = r#"{"test":{"requires":{"Acme::UPT::Lib":"1.00"}}}"#;
+    const CONFIGURE: &str = r#"{"configure":{"requires":{"Acme::UPT::Lib":"0.5"}}}"#;
+    let dists = [
+        MockDist::new("Acme-UPT-Lib", "", "{}", PASSING),
+        MockDist::new("Acme-UPT-Tool", "", NEW, PASSING),
+        MockDist::new("Acme-UPT-Any", linked!("Any", ""), needs!("0.5", ""), &[]),
+        MockDist::new(
+            "Acme-UPT-Old",
+            linked!("Old", ""),
+            needs!(">= 0.5, < 1", ""),
+            &[],
+        ),
+        // The temporary one only gets there after this is configured.
+        MockDist::new(
+            "Acme-UPT-Own",
+            linked!("Own", ""),
+            needs!("0.5", r#","test":{"requires":{"Acme::UPT::Lib":"1.00"}}"#),
+            PASSING,
+        ),
+        MockDist::new(
+            "Acme-UPT-OldOwn",
+            linked!("OldOwn", ""),
+            needs!("< 1", r#","test":{"requires":{"Acme::UPT::Tool":"0"}}"#),
+            PASSING,
+        ),
+        // What it allows is only known once it is configured.
+        MockDist::new(
+            "Acme-UPT-Found",
+            linked!("Found", "  PREREQ_PM => { 'Acme::UPT::Lib' => '< 1' },"),
+            CONFIGURE,
+            &[],
+        )
+        .dynamic(),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-shadow", &dists) else {
+        return;
+    };
+    for (leaf, with_tool, version, again) in [
+        ("Any", true, "1.00", false),
+        ("Old", true, "0.5", false),
+        ("Own", false, "1.00", true),
+        ("OldOwn", false, "0.5", true),
+        ("Found", true, "0.5", true),
+    ] {
+        let spec = format!("Acme::UPT::{leaf}");
+        let mut args = vec!["install", EPHEMERAL];
+        if with_tool {
+            args.push("Acme::UPT::Tool");
+        }
+        args.push(&spec);
+        let (_, install_base) = mirror.command(mirror.tmp.path(), leaf, &args, &[]);
+        let lib = install_base.join("lib/perl5/Acme/UPT/Lib.pm");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, "package Acme::UPT::Lib;\nour $VERSION = '0.5';\n1;\n").unwrap();
+
+        let ran = mirror.run(leaf, &args, &[]);
+        let path = format!("{leaf}Path");
+        let mut expected = vec!["Lib", leaf, &path];
+        if with_tool {
+            expected.push("Tool");
+        }
+        expected.sort();
+        assert_only_runtime(&ran, &expected);
+        let found = std::fs::read_to_string(&lib).unwrap();
+        assert!(found.contains(version), "{leaf}: {found}\n{}", ran.show());
+        let line = format!("Acme-UPT-{leaf}-1.00  configure  ok (again)\n");
+        assert_eq!(ran.stdout.contains(&line), again, "{}", ran.show());
+    }
+}
+
+#[test]
+fn what_is_found_when_it_is_configured_again_is_installed() {
+    // Each time, one more of them is there for good.
+    const CONFIGURE: &str = "  do { require Acme::UPT::One; require Acme::UPT::Two; () },\n\
+        PREREQ_PM => { 'Acme::UPT::One' => 0,\n\
+          $INC{'Acme/UPT/One.pm'} =~ m{/ephemeral/} ? () : ('Acme::UPT::Two' => 0),\n\
+          $INC{'Acme/UPT/Two.pm'} =~ m{/ephemeral/} ? () : ('Acme::UPT::Extra' => 0) },";
+    const NEEDS: &str = r#"{"configure":{"requires":{"Acme::UPT::One":"0","Acme::UPT::Two":"0"}}}"#;
+    const EXTRA: &str = r#"{"runtime":{"requires":{"Acme::UPT::Deep":"0"}},
+        "test":{"requires":{"Acme::UPT::Tst":"0"}}}"#;
+    let plain = |name| MockDist::new(name, "", ONLY_EUMM, PASSING);
+    let dists = [
+        MockDist::new(
+            "Acme-UPT-Goal",
+            CONFIGURE,
+            NEEDS,
+            &[(
+                "uses.t",
+                "use Acme::UPT::Extra; print qq(1..1\\nok 1\\n);\n",
+            )],
+        )
+        .dynamic(),
+        plain("Acme-UPT-One"),
+        plain("Acme-UPT-Two"),
+        MockDist::new("Acme-UPT-Extra", "", EXTRA, PASSING),
+        plain("Acme-UPT-Deep"),
+        plain("Acme-UPT-Tst"),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-again", &dists) else {
+        return;
+    };
+    for (command, expected) in [
+        ("install", &["Deep", "Extra", "Goal", "One", "Two"][..]),
+        ("installdeps", &["Deep", "Extra", "One", "Two"]),
+    ] {
+        let ran = mirror.run(command, &[command, EPHEMERAL, "Acme::UPT::Goal"], &[]);
+        assert_only_runtime(&ran, expected);
+        let again = ran.stdout.matches("configure  ok (again)\n").count();
+        assert_eq!(again, 2, "{}", ran.show());
+        let missing = "Acme-UPT-Goal-1.00  configure  missing: Acme::UPT::Extra\n";
+        assert!(ran.stdout.contains(missing), "{}", ran.show());
+    }
+}
+
+#[test]
+fn what_is_kept_is_only_tested_again_if_asked_for() {
+    const RETEST: &str = "--retest-on-promotion";
+    let Some(mirror) = TestMirror::new("ephemeral-retest", &ephemeral_dists()) else {
+        return;
+    };
+    for (n, (args, tested)) in [
+        (&["install", EPHEMERAL][..], 1),
+        (&["install", EPHEMERAL, RETEST], 2),
+        (&["installdeps", EPHEMERAL], 1),
+        (&["installdeps", EPHEMERAL, RETEST], 2),
+        (&["install", EPHEMERAL, RETEST, "-n"], 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // For the tests of the one, the other is there first. Those of that need `Tst`.
+        let specs = match args[0] {
+            "install" => &["Acme::UPT::Run", "Acme::UPT::Shared"][..],
+            _ => &["Acme::UPT::Goal", "Acme::UPT::Second"],
+        };
+        let ran = mirror.run(&format!("retest-{n}"), &[args, specs].concat(), &[]);
+        assert_only_runtime(&ran, &["Deep", "Run", "Shared"]);
+        let count = |line: &str| ran.stdout.matches(line).count();
+        assert_eq!(
+            count("Acme-UPT-Shared-1.00  test  ok\n"),
+            tested,
+            "{}",
+            ran.show()
+        );
+        let skipped = count("Acme-UPT-Shared-1.00  test  skipped (passed before)\n");
+        assert_eq!(skipped, usize::from(tested == 1), "{}", ran.show());
+        let is_there = ran.steps("Tst").contains(&"install");
+        assert_eq!(is_there, tested > 0, "{}", ran.show());
+    }
+
+    let ran = mirror.run("alone", &["install", RETEST, "Acme::UPT::Run"], &[]);
+    assert_eq!(ran.code, Some(2), "{}", ran.show());
+    assert!(ran.stderr.contains(EPHEMERAL), "{}", ran.show());
+}
+
+/// `Acme-UPT-Lib` has two modules. Another distribution has that installed for its tests.
+fn two_module_dists() -> Vec<MockDist> {
+    const NEW: &str = r#"{"test":{"requires":{"Acme::UPT::Lib":"1.00"}}}"#;
+    const LIB: &str = r#"{"runtime":{"requires":{"Acme::UPT::Deep":"1.00"}}}"#;
+    const COMPAT: &[(&str, &str)] = &[(
+        "lib/Acme/UPT/Compat.pm",
+        "package Acme::UPT::Compat;\nour $VERSION = '1.00';\n1;\n",
+    )];
+    vec![
+        MockDist::new("Acme-UPT-Lib", "", LIB, PASSING).with_files(COMPAT),
+        MockDist::new("Acme-UPT-Deep", "", "{}", PASSING),
+        MockDist::new("Acme-UPT-Tool", "", NEW, PASSING),
+    ]
+}
+
+/// Install `Acme::UPT::<leaf>` after that, where older ones of these are installed.
+fn install_over_old(mirror: &TestMirror, leaf: &str) -> Ran {
+    let spec = format!("Acme::UPT::{leaf}");
+    let args = ["install", EPHEMERAL, "Acme::UPT::Tool", &spec];
+    let (_, install_base) = mirror.command(mirror.tmp.path(), leaf, &args, &[]);
+    let dir = install_base.join("lib/perl5/Acme/UPT");
+    std::fs::create_dir_all(&dir).unwrap();
+    for old in ["Lib", "Compat", "Deep"] {
+        let text = format!("package Acme::UPT::{old};\nour $VERSION = '0.5';\n1;\n");
+        std::fs::write(dir.join(format!("{old}.pm")), text).unwrap();
+    }
+    mirror.run(leaf, &args, &[])
+}
+
+/// Whether the older one of `leaf` is still what is installed.
+fn is_old(ran: &Ran, leaf: &str) -> bool {
+    let path = format!("lib/perl5/Acme/UPT/{leaf}.pm");
+    let text = std::fs::read_to_string(ran.install_base.join(path)).unwrap();
+    text.contains("'0.5'")
+}
+
+#[test]
+fn what_is_kept_does_not_bring_a_conflict() {
+    let mut dists = two_module_dists();
+    let static_dist = |name, prereqs| MockDist::new(name, DIES, prereqs, PASSING).declares("1");
+    dists.extend([
+        // With another module of the distribution that would be kept.
+        static_dist(
+            "Acme-UPT-Beside",
+            r#"{"runtime":{"requires":{"Acme::UPT::Lib":"0.5"},
+                "conflicts":{"Acme::UPT::Compat":">= 1"}}}"#,
+        ),
+        // With what that needs in turn.
+        static_dist(
+            "Acme-UPT-Below",
+            r#"{"runtime":{"requires":{"Acme::UPT::Lib":"0.5"},
+                "conflicts":{"Acme::UPT::Deep":">= 1"}}}"#,
+        ),
+    ]);
+    let Some(mirror) = TestMirror::new("ephemeral-conflict", &dists) else {
+        return;
+    };
+    let ran = install_over_old(&mirror, "Beside");
+    assert_only_runtime(&ran, &["Beside", "Compat", "Deep", "Lib", "Tool"]);
+    for leaf in ["Lib", "Compat", "Deep"] {
+        assert!(is_old(&ran, leaf), "{leaf}: {}", ran.show());
+    }
+
+    let ran = install_over_old(&mirror, "Below");
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let message = "Acme-UPT-Below-1.00 conflicts with what is installed: Acme::UPT::Deep";
+    assert!(ran.stderr.contains(message), "{}", ran.show());
+    assert!(!ran.installed("Below"), "{}", ran.show());
+    assert_removed(&ran);
+}
+
+#[test]
+fn prerequisites_are_checked_without_what_is_hidden() {
+    macro_rules! phases {
+        ($more:literal) => {
+            concat!(
+                r#"{"runtime":{"requires":{"Acme::UPT::Lib":">= 0.5, < 1"}},"#,
+                $more,
+                "}"
+            )
+        };
+    }
+    const NEEDS_NEW: &str = phases!(r#""test":{"requires":{"Acme::UPT::Compat":"1.00"}}"#);
+    const NEEDS_OLD: &str = phases!(r#""test":{"requires":{"Acme::UPT::Compat":"0.5"}}"#);
+    const NOT_NEW: &str = phases!(r#""test":{"conflicts":{"Acme::UPT::Compat":">= 1"}}"#);
+    const NOT_OLD: &str = phases!(r#""test":{"conflicts":{"Acme::UPT::Compat":"< 1"}}"#);
+    const CONFIGURE: &str =
+        phases!(r#""configure":{"requires":{"Acme::UPT::Lib":"0.5","Acme::UPT::Compat":"1.00"}}"#);
+    const FINDS_OLD: &[(&str, &str)] = &[(
+        "old.t",
+        "use Acme::UPT::Compat;\n\
+         print qq(1..1\\n), Acme::UPT::Compat->VERSION < 1 ? '' : 'not ', qq(ok 1\\n);\n",
+    )];
+    let static_dist = |name, prereqs| MockDist::new(name, DIES, prereqs, FINDS_OLD).declares("1");
+    let mut dists = two_module_dists();
+    dists.extend([
+        MockDist::new("Acme-UPT-Script", "", NEEDS_NEW, PASSING),
+        static_dist("Acme-UPT-Native", NEEDS_NEW),
+        MockDist::new("Acme-UPT-ScriptNotOld", "", NOT_OLD, PASSING),
+        static_dist("Acme-UPT-NativeNotOld", NOT_OLD),
+        // It is not even configured.
+        MockDist::new("Acme-UPT-Early", DIES, CONFIGURE, PASSING),
+        MockDist::new("Acme-UPT-ScriptOld", "", NEEDS_OLD, FINDS_OLD),
+        static_dist("Acme-UPT-NativeOld", NEEDS_OLD),
+        static_dist("Acme-UPT-NativeNotNew", NOT_NEW),
+    ]);
+    let Some(mirror) = TestMirror::new("ephemeral-view", &dists) else {
+        return;
+    };
+    const MISSING: &str = "Acme::UPT::Compat (1.00) would be missing";
+    const CONFLICT: &str = "it would conflict with Acme::UPT::Compat";
+    let cases = [
+        ("Script", Some(MISSING)),
+        ("Native", Some(MISSING)),
+        ("ScriptNotOld", Some(CONFLICT)),
+        ("NativeNotOld", Some(CONFLICT)),
+        ("Early", Some(MISSING)),
+        ("ScriptOld", None),
+        ("NativeOld", None),
+        ("NativeNotNew", None),
+    ];
+    std::thread::scope(|scope| {
+        for (leaf, problem) in cases {
+            let mirror = &mirror;
+            scope.spawn(move || {
+                let ran = install_over_old(mirror, leaf);
+                assert!(is_old(&ran, "Lib") && is_old(&ran, "Compat"), "{leaf}");
+                let Some(problem) = problem else {
+                    let mut all = ["Compat", "Deep", "Lib", "Tool", leaf];
+                    all.sort();
+                    return assert_only_runtime(&ran, &all);
+                };
+                assert_eq!(ran.code, Some(1), "{leaf}: {}", ran.show());
+                let start = format!("Acme-UPT-{leaf}-1.00 cannot be built: ");
+                assert!(ran.stderr.contains(&start), "{leaf}: {}", ran.show());
+                assert!(ran.stderr.contains(problem), "{leaf}: {}", ran.show());
+                assert!(!ran.installed(leaf), "{leaf}: {}", ran.show());
+                assert_removed(&ran);
+            });
+        }
+    });
 }

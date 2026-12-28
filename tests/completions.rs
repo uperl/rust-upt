@@ -132,6 +132,8 @@ const OPTIONS: &[&str] = &[
     "interactive",
     "non-interactive",
     "no-static-install",
+    "ephemeral-build-deps",
+    "retest-on-promotion",
     "module",
     "dist",
     "directory",

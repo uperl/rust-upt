@@ -103,6 +103,7 @@
 //! * `<dist>-<version>.<step>.json` — written as each step completes, with the
 //!   same JSON body `upt dist <step> --json` produces.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -128,9 +129,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use self::cpanfile::Cpanfile;
+use self::ephemeral::{Ephemeral, Place};
 use crate::config::CpanSource;
 
 mod cpanfile;
+mod ephemeral;
 mod installed;
 mod metadata;
 mod pause;
@@ -166,9 +169,17 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
 
     let Cli { command } = cli;
     match command {
-        Command::Install(args) => build(cx, args.build, Goal::Install, args.reinstall),
-        Command::Test(args) => build(cx, args, Goal::Test, false),
-        Command::Installdeps(args) => build(cx, args, Goal::InstallDeps, false),
+        Command::Install(args) => build(
+            cx,
+            args.build,
+            Goal::Install,
+            args.reinstall,
+            args.ephemeral,
+        ),
+        Command::Test(args) => build(cx, args, Goal::Test, false, EphemeralArgs::default()),
+        Command::Installdeps(args) => {
+            build(cx, args.build, Goal::InstallDeps, false, args.ephemeral)
+        }
         Command::Upload(args) => upload(cx, args),
         Command::Download(args) => download(cx, args),
         Command::Look(args) => look(cx, args),
@@ -279,7 +290,7 @@ enum Command {
     ///
     /// A SPEC can also be a local `cpanfile` (e.g. `./cpanfile`), or a directory with
     /// one. That is Perl code, which is run.
-    Installdeps(BuildArgs),
+    Installdeps(InstalldepsArgs),
 
     /// Build and test each SPEC like `install` does, but do not install it. Its
     /// prerequisites, including those of its tests, are installed. It is tested
@@ -299,10 +310,38 @@ struct InstallArgs {
     #[command(flatten)]
     build: BuildArgs,
 
+    #[command(flatten)]
+    ephemeral: EphemeralArgs,
+
     /// Install each SPEC even when it is already current.
     /// Prerequisites that are already satisfied are still left alone.
     #[arg(long)]
     reinstall: bool,
+}
+
+/// Arguments for `upt cpan installdeps`.
+#[derive(Debug, Args)]
+struct InstalldepsArgs {
+    #[command(flatten)]
+    build: BuildArgs,
+
+    #[command(flatten)]
+    ephemeral: EphemeralArgs,
+}
+
+/// Not for `upt cpan test`, which leaves nothing that would need them less.
+#[derive(Debug, Default, Args)]
+struct EphemeralArgs {
+    /// Only keep what is needed at runtime. What is only needed to configure, build
+    /// and test something is installed into a temporary directory instead, which is
+    /// removed at the end.
+    #[arg(long = "ephemeral-build-deps")]
+    ephemeral_build_deps: bool,
+
+    /// Run the tests of a distribution again if it was installed temporarily, and
+    /// tested, before it is built again to be kept.
+    #[arg(long, requires = "ephemeral_build_deps")]
+    retest_on_promotion: bool,
 }
 
 /// Arguments for `upt cpan install`, `upt cpan test` and `upt cpan installdeps`.
@@ -452,7 +491,13 @@ struct UploadArgs {
 
 /// `upt cpan install`, `test` and `installdeps`, depending on the `goal`: set up the
 /// run directory, then walk each SPEC through the build pipeline on a Tokio runtime.
-fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result<i32> {
+fn build(
+    cx: &crate::Cx,
+    args: BuildArgs,
+    goal: Goal,
+    reinstall: bool,
+    ephemeral: EphemeralArgs,
+) -> Result<i32> {
     let resolved = args.common.resolve(cx);
     // Before anything is done for one of them.
     let targets: Vec<Target> = args
@@ -466,6 +511,11 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
 
     let run_dir = create_run_dir(cx)?;
     println!("run: {}", run_dir.display());
+    let retest = ephemeral.retest_on_promotion;
+    let ephemeral = ephemeral
+        .ephemeral_build_deps
+        .then(|| Ephemeral::create(&run_dir, &perl))
+        .transpose()?;
 
     let prefer = match cx.dist_prefer {
         crate::config::DistPrefer::Auto => None,
@@ -487,6 +537,9 @@ fn build(cx: &crate::Cx, args: BuildArgs, goal: Goal, reinstall: bool) -> Result
             log_path,
             run_dir,
             perl,
+            ephemeral,
+            tested: Mutex::new(HashSet::new()),
+            retest,
             prefer,
             mode: args.mode(cx.cpan.interactive),
             no_test: args.no_test,
@@ -1039,14 +1092,23 @@ struct Releases {
     verbose: bool,
 }
 
+/// How often something is configured, at most: see [`Installer::run_steps`].
+const MAX_CONFIGURE: usize = 10;
+
 /// One `upt cpan install` run: the immutable configuration plus the set of
 /// distributions already handled (so a prerequisite shared by several targets,
 /// or a dependency cycle, is built at most once).
 struct Installer {
     run_dir: PathBuf,
     log_path: PathBuf,
-    /// The build interpreter.
+    /// The build interpreter, as it is without what is `ephemeral`.
     perl: Perl,
+    /// Where to install what is not needed at runtime (`--ephemeral-build-deps`).
+    ephemeral: Option<Ephemeral>,
+    /// The releases, by their label, that are in there and whose tests passed.
+    tested: Mutex<HashSet<String>>,
+    /// Test these again when they are installed for good (`--retest-on-promotion`).
+    retest: bool,
     /// Build-tool preference for a dual-config distribution (`dist.prefer`);
     /// `None` means "the build library's own choice".
     prefer: Option<BuildTool>,
@@ -1076,9 +1138,10 @@ struct Installer {
     reinstall: bool,
     /// Where releases come from.
     releases: Releases,
-    /// Each distribution, or local directory, and what it was built for. One that was tested still has
-    /// to be installed if something needs it, and the other way around.
-    started: Mutex<HashSet<(String, Goal)>>,
+    /// Each distribution, or local directory, what it was built for, and where that is.
+    /// One that was tested still has to be installed if something needs it, and the other
+    /// way around.
+    started: Mutex<HashSet<(String, Goal, Place)>>,
     /// The distributions that are being built right now: one, what needs it, and so on.
     building: Mutex<HashSet<String>>,
     /// The distribution that is being handled right now, and is not to be installed.
@@ -1158,6 +1221,8 @@ struct Subject {
     /// The release that it is, if that is known. Without metadata, a local directory
     /// has only a label, since what the directory is called says nothing for sure.
     release: Option<Resolved>,
+    /// Where to install it, or its prerequisites if it is not to be installed.
+    place: Place,
 }
 
 /// What is special about a distribution in a local directory.
@@ -1426,7 +1491,7 @@ impl Installer {
             // What this run has itself installed was reported already.
             if self.goal == Goal::Install
                 && !self.reinstall
-                && !self.is_started(&resolved.distribution, Goal::Install)
+                && !self.is_started(&resolved.distribution, Goal::Install, Place::Permanent)
                 && let Some(why) = self.current(client, &spec, kind, &resolved).await
             {
                 println!(
@@ -1438,7 +1503,9 @@ impl Installer {
             if self.goal != Goal::Install {
                 *self.target.lock().unwrap() = Some(resolved.distribution.clone());
             }
-            let result = self.build_resolved(client, resolved, self.goal).await;
+            let result = self
+                .build_resolved(client, resolved, self.goal, Place::Permanent)
+                .await;
             *self.target.lock().unwrap() = None;
             result
         })
@@ -1452,7 +1519,7 @@ impl Installer {
             .with_context(|| format!("local directory {}", dir.display()))?
             .display()
             .to_string();
-        if !self.mark_started(&key, self.goal) {
+        if !self.mark_started(&key, self.goal, Place::Permanent) {
             return Ok(());
         }
         let cpanfile = dir.join("cpanfile");
@@ -1467,7 +1534,7 @@ impl Installer {
                     .await;
             }
         }
-        let dist = self.open_distribution(dir)?;
+        let dist = self.open_distribution(dir, Place::Permanent)?;
         let release = dist.distribution_meta.as_ref().map(local_release);
         let label = match &release {
             Some(release) => release.label(),
@@ -1485,6 +1552,7 @@ impl Installer {
             label,
             name,
             release,
+            place: Place::Permanent,
         };
         let result = self
             .run_steps(client, subject, dist, self.goal, Some(local))
@@ -1503,7 +1571,7 @@ impl Installer {
     ) -> Result<()> {
         let real =
             fs::canonicalize(path).with_context(|| format!("cpanfile {}", path.display()))?;
-        if !self.mark_started(&real.display().to_string(), self.goal) {
+        if !self.mark_started(&real.display().to_string(), self.goal, Place::Permanent) {
             return Ok(());
         }
         let release = meta.map(local_release);
@@ -1521,12 +1589,15 @@ impl Installer {
             None,
             self.mode,
         )?;
-        let found = self.load_cpanfile(&logs, path)?;
+        // There is nothing to configure.
+        let found = self.load_cpanfile(&logs, path, false)?;
         let mut tree = found.prereqs;
         if let Some(meta) = meta {
             cpanfile::merge(&mut tree, &Dependencies::from_meta(meta));
         }
+        self.leave_out_unused(&mut tree, self.goal, false);
         self.check_perl(&label, &found.perl_version, &tree, self.no_test)?;
+        let place = Place::Permanent;
         let missing = self.missing(
             &self.perl,
             self.resolved_requires(&tree, self.no_test).into_iter(),
@@ -1534,27 +1605,36 @@ impl Installer {
         self.report(&label, "cpanfile", true, 0, &missing);
         *self.target.lock().unwrap() = release.map(|release| release.distribution);
         let result = self
-            .install_tree(client, &label, "cpanfile", &tree, missing, self.no_test)
+            .install_tree(client, &label, "cpanfile", place, &tree, self.no_test)
             .await;
         *self.target.lock().unwrap() = None;
         result?;
-        self.check_installed(&label, self.resolved_requires(&tree, self.no_test))?;
-        self.check_conflicts(&label, applicable_conflicts(&tree, self.no_test))
+        self.check_installed(
+            &label,
+            &self.perl,
+            self.resolved_requires(&tree, self.no_test),
+        )?;
+        self.check_conflicts(
+            &label,
+            &self.perl,
+            applicable_conflicts(&tree, self.no_test),
+        )
     }
 
     /// Fail if a version that is installed is one of the `conflicts`.
     fn check_conflicts<'a>(
         &self,
         label: &str,
+        perl: &Perl,
         conflicts: impl IntoIterator<Item = &'a Dependency>,
     ) -> Result<()> {
         let mut found = BTreeSet::new();
         for dep in conflicts {
             // That is not a module: see `check_perl`.
-            if dep.module == "perl" || !satisfied(&self.perl, dep) {
+            if dep.module == "perl" || !satisfied(perl, dep) {
                 continue;
             }
-            let version = self.perl.module(&dep.module).and_then(|m| m.version);
+            let version = perl.module(&dep.module).and_then(|m| m.version);
             found.insert(format!(
                 "{} is installed as {}",
                 format_missing(std::slice::from_ref(dep)),
@@ -1572,8 +1652,8 @@ impl Installer {
     }
 
     /// Run the `cpanfile` at `path`, as a step of the distribution or project that the
-    /// `logs` are for.
-    fn load_cpanfile(&self, logs: &step::Logs, path: &Path) -> Result<Cpanfile> {
+    /// `logs` are for. That `configures` if there is a script to do that with.
+    fn load_cpanfile(&self, logs: &step::Logs, path: &Path, configures: bool) -> Result<Cpanfile> {
         let records = self.run_dir.join(format!("{}.cpanfile.records", logs.name));
         let records = std::path::absolute(&records)
             .with_context(|| format!("the path of {}", records.display()))?;
@@ -1626,7 +1706,9 @@ impl Installer {
             });
             each.collect::<Vec<_>>().join(", ")
         };
-        let unsupported = self.resolved_requires(&found.elsewhere, self.no_test);
+        let mut elsewhere = found.elsewhere.clone();
+        self.leave_out_unused(&mut elsewhere, self.goal, configures);
+        let unsupported = self.resolved_requires(&elsewhere, self.no_test);
         if !unsupported.is_empty() {
             let line = format!(
                 "{} says where to get these from, which is not supported: {}",
@@ -1636,7 +1718,7 @@ impl Installer {
             logs.note(&line)?;
             bail!(line);
         }
-        let skipped = self.resolved_optional(&found.elsewhere, self.no_test);
+        let skipped = self.resolved_optional(&elsewhere, self.no_test);
         if !skipped.is_empty() {
             eprintln!(
                 "warning: {} says where to get these from, which is not supported, so they are \
@@ -1679,9 +1761,10 @@ impl Installer {
     fn check_installed<'a>(
         &self,
         label: &str,
+        perl: &Perl,
         deps: impl IntoIterator<Item = &'a Dependency>,
     ) -> Result<()> {
-        let missing = self.missing(&self.perl, deps.into_iter());
+        let missing = self.missing(perl, deps.into_iter());
         if missing.is_empty() {
             return Ok(());
         }
@@ -1689,7 +1772,7 @@ impl Installer {
             .iter()
             .map(|dep| {
                 let wanted = format_missing(std::slice::from_ref(dep));
-                match self.perl.module(&dep.module) {
+                match perl.module(&dep.module) {
                     None => format!("{wanted} is not installed"),
                     Some(found) => format!(
                         "{wanted} is installed as {}",
@@ -1704,35 +1787,74 @@ impl Installer {
         )
     }
 
-    /// Install what is `missing` of the prerequisites in `tree`, which were found in
-    /// the `step`, and then try the optional ones. Returns the modules that were left out
+    /// Fail if what is needed to build something, `deps` without `conflicts`, is only there
+    /// for a build that finds the `hidden` distributions, and not in its `view`.
+    fn check_hidden<'a>(
+        &self,
+        label: &str,
+        hidden: &BTreeSet<String>,
+        view: &Perl,
+        deps: impl IntoIterator<Item = &'a Dependency>,
+        conflicts: impl IntoIterator<Item = &'a Dependency>,
+    ) -> Result<()> {
+        if hidden.is_empty() {
+            return Ok(());
+        }
+        let all = self.perl_in(Place::Ephemeral);
+        let mut problems = BTreeSet::new();
+        for dep in self.missing(view, deps.into_iter()) {
+            if satisfied(&all, &dep) {
+                let dep = format_missing(std::slice::from_ref(&dep));
+                problems.insert(format!("{dep} would be missing"));
+            }
+        }
+        for dep in conflicts {
+            if dep.module != "perl" && satisfied(view, dep) && !satisfied(&all, dep) {
+                let dep = format_missing(std::slice::from_ref(dep));
+                problems.insert(format!("it would conflict with {dep}"));
+            }
+        }
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let hidden: Vec<&str> = hidden.iter().map(String::as_str).collect();
+        let problems: Vec<String> = problems.into_iter().collect();
+        bail!(
+            "{label} cannot be built: what it needs at runtime rules out the versions that were \
+             installed temporarily of {}, but without these, {}",
+            hidden.join(", "),
+            problems.join(", ")
+        )
+    }
+
+    /// Install the prerequisites in `tree`, which were found in the `step`, and are to be
+    /// in `place`, and then try the optional ones. Returns the modules that were left out
     /// because of a cycle: see [`install_dep`](Self::install_dep).
     async fn install_tree(
         &self,
         client: &Client,
         label: &str,
         step: &str,
+        place: Place,
         tree: &Dependencies,
-        missing: Vec<Dependency>,
         no_test: bool,
     ) -> Result<HashSet<String>> {
+        let perl = self.perl_in(place);
+        let missing = self.missing(&perl, self.resolved_requires(tree, no_test).into_iter());
         let mut left_out = HashSet::new();
         for dep in missing {
             let module = dep.module.clone();
-            if self.install_dep(client, dep).await? == Installed::LeftOut {
+            if self.install_dep(client, dep, place).await? == Installed::LeftOut {
                 left_out.insert(module);
             }
         }
 
         // `--try-recommended` / `--try-suggested`: attempt these, but a build
         // failure for one is logged and stepped over, not fatal.
-        let optional = self.missing(
-            &self.perl,
-            self.resolved_optional(tree, no_test).into_iter(),
-        );
+        let optional = self.missing(&perl, self.resolved_optional(tree, no_test).into_iter());
         for dep in optional {
             let module = dep.module.clone();
-            if let Err(err) = self.install_dep(client, dep).await {
+            if let Err(err) = self.install_dep(client, dep, place).await {
                 eprintln!("{label}  {step}  skipped optional {module}: {err:#}");
             }
         }
@@ -1767,11 +1889,24 @@ impl Installer {
         &'a self,
         client: &'a Client,
         dep: Dependency,
+        place: Place,
     ) -> Pin<Box<dyn Future<Output = Result<Installed>> + 'a>> {
         Box::pin(async move {
-            if dep.module == "perl" || satisfied(&self.perl, &dep) {
+            if dep.module == "perl" || satisfied(&self.perl_in(place), &dep) {
                 return Ok(Installed::Done);
             }
+            self.install_latest(client, dep, place).await
+        })
+    }
+
+    /// The part of that for what is not satisfied, or is to be replaced anyway.
+    fn install_latest<'a>(
+        &'a self,
+        client: &'a Client,
+        dep: Dependency,
+        place: Place,
+    ) -> Pin<Box<dyn Future<Output = Result<Installed>> + 'a>> {
+        Box::pin(async move {
             let resolved = self
                 .releases
                 .resolve_module(client, &dep.module)
@@ -1797,20 +1932,101 @@ impl Installer {
             {
                 return Ok(Installed::LeftOut);
             }
-            self.build_resolved(client, resolved, Goal::Install).await?;
+            self.build_resolved(client, resolved, Goal::Install, place)
+                .await?;
             Ok(Installed::Done)
         })
     }
 
+    /// Have something that is built to be installed in `place` find the same as it will at
+    /// runtime, for what it needs then: the `runtime` phase of `tree`. That may be satisfied
+    /// by what is installed for good, but another version among what is temporary is found
+    /// first, and removed later.
+    ///
+    /// So that version is installed for good, too, unless `tree` does not allow it, or
+    /// something else in the same distribution. Returns
+    /// the distributions to hide from the build instead.
+    async fn settle(
+        &self,
+        client: &Client,
+        label: &str,
+        place: Place,
+        tree: &Dependencies,
+    ) -> Result<BTreeSet<String>> {
+        let mut hidden = BTreeSet::new();
+        let Some(ephemeral) = &self.ephemeral else {
+            return Ok(hidden);
+        };
+        if place == Place::Ephemeral {
+            return Ok(hidden);
+        }
+        let mut runtime = Dependencies::default();
+        runtime.runtime = tree.runtime.clone();
+        let required = self.resolved_requires(&runtime, true);
+        // One that could not be installed does not matter here.
+        let optional = self.resolved_optional(&runtime, true).into_iter();
+        let optional = optional.filter(|dep| satisfied(&self.perl, dep));
+        let needed: Vec<(&Dependency, bool)> = (required.into_iter().map(|dep| (dep, true)))
+            .chain(optional.map(|dep| (dep, false)))
+            .filter(|(dep, _)| dep.module != "perl")
+            .collect();
+        let mut tried = HashSet::new();
+        // Each one that is installed can bring others that are temporary.
+        loop {
+            let perl = ephemeral.perl(place);
+            let conflicts = runtime.runtime.conflicts.iter();
+            let conflicts: HashSet<String> = conflicts
+                .filter(|dep| dep.module != "perl" && satisfied(&perl, dep))
+                .filter_map(|dep| ephemeral.provider(&dep.module))
+                .collect();
+            let mut found = Vec::new();
+            for (dep, is_required) in &needed {
+                let Some(distribution) = ephemeral.provider(&dep.module) else {
+                    continue;
+                };
+                if !satisfied(&perl, dep) || conflicts.contains(&distribution) {
+                    hidden.insert(distribution);
+                } else {
+                    found.push((distribution, *dep, *is_required));
+                }
+            }
+            let next = found
+                .into_iter()
+                .find(|(name, ..)| !hidden.contains(name) && tried.insert(name.clone()));
+            let Some((distribution, dep, is_required)) = next else {
+                return Ok(hidden);
+            };
+            match self.install_latest(client, dep.clone(), place).await {
+                Ok(_) => {}
+                Err(err) if is_required => return Err(err),
+                Err(err) => {
+                    eprintln!(
+                        "{label}  configure  skipped optional {}: {err:#}",
+                        dep.module
+                    );
+                    hidden.insert(distribution);
+                }
+            }
+        }
+    }
+
     /// Download, unpack, and run the pipeline for an already-resolved release.
-    async fn build_resolved(&self, client: &Client, resolved: Resolved, goal: Goal) -> Result<()> {
+    async fn build_resolved(
+        &self,
+        client: &Client,
+        resolved: Resolved,
+        goal: Goal,
+        place: Place,
+    ) -> Result<()> {
         let label = resolved.label();
-        if !self.mark_started(&resolved.distribution, goal) {
+        if !self.mark_started(&resolved.distribution, goal, place) {
             return Ok(());
         }
         let distribution = resolved.distribution.clone();
         self.building.lock().unwrap().insert(distribution.clone());
-        let result = self.build_started(client, label, resolved, goal).await;
+        let result = self
+            .build_started(client, label, resolved, goal, place)
+            .await;
         // Also if it failed: it can be an optional one.
         self.building.lock().unwrap().remove(&distribution);
         result
@@ -1823,6 +2039,7 @@ impl Installer {
         label: String,
         resolved: Resolved,
         goal: Goal,
+        place: Place,
     ) -> Result<()> {
         let (name, target) = self
             .releases
@@ -1830,11 +2047,12 @@ impl Installer {
             .await?;
         println!("{label}  fetch  ok");
 
-        let dist = self.open_distribution(&target)?;
+        let dist = self.open_distribution(&target, place)?;
         let subject = Subject {
             label,
             name,
             release: Some(resolved),
+            place,
         };
         self.run_steps(client, subject, dist, goal, None).await
     }
@@ -1854,10 +2072,20 @@ impl Installer {
             label,
             name,
             mut release,
+            place,
         } = subject;
+        // It was built before, but only for a while. It is built again, since what is built
+        // can depend on where it is installed. Whether that is worth testing is up to the user.
+        let is_tested = !self.no_test
+            && !self.retest
+            && goal == Goal::Install
+            && local.is_none()
+            && self.tested.lock().unwrap().contains(&label);
         // `--no-test` is not about what is there to be tested.
-        let no_test = self.no_test && goal != Goal::Test;
-        let logs = step::Logs::create(
+        let no_test = is_tested || (self.no_test && goal != Goal::Test);
+        // For what only the steps need.
+        let build_place = self.build_place(place);
+        let mut logs = step::Logs::create(
             &label,
             &name,
             &self.run_dir,
@@ -1868,10 +2096,11 @@ impl Installer {
 
         let cpanfile = match local.as_ref().and_then(|local| local.cpanfile.as_ref()) {
             Some(path) => {
-                let found = self.load_cpanfile(&logs, path)?;
+                let found = self.load_cpanfile(&logs, path, true)?;
                 // Before anything is installed or run.
                 let mut tree = dist.dependencies();
                 cpanfile::merge(&mut tree, &found.prereqs);
+                self.leave_out_unused(&mut tree, goal, true);
                 self.check_perl(&label, &found.perl_version, &tree, self.no_test)?;
                 // What is missing is reported along with the rest.
                 self.report(&label, "cpanfile", true, 0, &[]);
@@ -1883,7 +2112,7 @@ impl Installer {
         let cpanfile = cpanfile.as_ref().map(|found| &found.prereqs);
 
         // The metadata in a local directory can be older than the rest.
-        let native = if local.is_some() || self.no_static_install {
+        let mut native = if local.is_some() || self.no_static_install {
             None
         } else {
             static_install::choose(&dist).unwrap_or_else(|why| {
@@ -1895,11 +2124,22 @@ impl Installer {
             })
         };
 
+        // Configuring is all for the sake of the prerequisites if there is nothing to build,
+        // so it is not done if the metadata has them and says they do not change. In a
+        // local directory, that can be older than the rest.
+        let meta = dist.distribution_meta.as_ref();
+        let is_static = goal == Goal::InstallDeps
+            && local.is_none()
+            && meta.is_some_and(|meta| !meta.dynamic_config);
+        // They would only be there to be removed again.
+        let is_unused = is_static && self.ephemeral.is_some();
+
         // --- pre-configure: compute configure prerequisites, install missing.
-        let pre = match native {
+        let pre = if native.is_some() || is_unused {
             // They are only for the script.
-            Some(_) => Vec::new(),
-            None => dist.execute_pre_configure(),
+            Vec::new()
+        } else {
+            dist.execute_pre_configure()
         };
         self.write_step_json(
             &name,
@@ -1912,91 +2152,166 @@ impl Installer {
             ),
         )?;
         let more = cpanfile.map_or(&[][..], |tree| &tree.configure.requires);
-        let missing = self.missing(&dist.perl, pre.iter().chain(more));
+        let missing = self.missing(&self.perl_in(build_place), pre.iter().chain(more));
         self.report(&label, "pre-configure", true, 0, &missing);
-        for dep in missing {
-            self.install_dep(client, dep).await?;
+        // What is needed at runtime as well, as far as that is known.
+        let mut both = Dependencies::default();
+        if build_place != place {
+            // What is needed at runtime as well is installed for good right away, even if it is
+            // there: this can write down where it is. The metadata in a local directory can be
+            // older than the rest.
+            let meta = match &local {
+                Some(_) => Dependencies::default(),
+                None => dist.dependencies(),
+            };
+            let configure: HashSet<&str> = pre
+                .iter()
+                .chain(more)
+                .map(|dep| dep.module.as_str())
+                .collect();
+            both.runtime = meta.runtime;
+            if let Some(cpanfile) = cpanfile {
+                let mut runtime = Dependencies::default();
+                runtime.runtime = cpanfile.runtime.clone();
+                cpanfile::merge(&mut both, &runtime);
+            }
+            let is_both = |dep: &Dependency| configure.contains(dep.module.as_str());
+            both.runtime.requires.retain(is_both);
+            both.runtime.recommends.clear();
+            both.runtime.suggests.clear();
+            for dep in self.missing(&self.perl_in(place), both.runtime.requires.iter()) {
+                self.install_dep(client, dep, place).await?;
+            }
         }
+        for dep in missing {
+            self.install_dep(client, dep, build_place).await?;
+        }
+        let mut hidden = self.settle(client, &label, place, &both).await?;
+        let mut view = self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
+        self.check_hidden(&label, &hidden, &view, pre.iter().chain(more), [])?;
         if let Some(cpanfile) = cpanfile {
             // Before anything is run with the wrong version. What configuring leaves need
             // not have the conflicts that are in the metadata now.
-            self.check_installed(&label, pre.iter().chain(more))?;
+            self.check_installed(&label, &view, pre.iter().chain(more))?;
             let meta = dist.dependencies();
             let conflicts = meta.configure.conflicts.iter();
-            self.check_conflicts(&label, conflicts.chain(&cpanfile.configure.conflicts))?;
+            let conflicts = conflicts.chain(&cpanfile.configure.conflicts);
+            self.check_conflicts(&label, &view, conflicts)?;
         }
 
+        // What is installed has to be what the prerequisites ask for, if there is no script
+        // that would look at these, or if they are in a cpanfile.
+        let is_native = native.is_some();
+        let validate = |perl: &Perl, tree: &Dependencies, left_out: &HashSet<String>| {
+            if is_native {
+                let needed = self.resolved_requires(tree, no_test).into_iter();
+                let needed = needed.filter(|dep| !left_out.contains(&dep.module));
+                self.check_installed(&label, perl, needed)?;
+                self.check_conflicts(&label, perl, applicable_conflicts(tree, no_test))?;
+            }
+            if cpanfile.is_some() {
+                let needed = self.resolved_requires(tree, self.no_test);
+                self.check_installed(&label, perl, needed)?;
+                let conflicts = applicable_conflicts(tree, self.no_test);
+                self.check_conflicts(&label, perl, conflicts)?;
+            }
+            anyhow::Ok(())
+        };
+
         // --- configure.
-        // That is all for the sake of the prerequisites if there is nothing to build,
-        // so it is not done if the metadata has them and says they do not change. In a
-        // local directory, that can be older than the rest.
-        let meta = dist.distribution_meta.as_ref();
-        let is_static = goal == Goal::InstallDeps
-            && local.is_none()
-            && meta.is_some_and(|meta| !meta.dynamic_config);
-        let mut tree = if let Some(native) = &native {
-            let mut tree = dist.dependencies();
-            tree.configure = Default::default();
-            // Otherwise the script would do that.
-            self.check_perl(&label, native.perl_version(), &tree, no_test)?;
-            if goal != Goal::InstallDeps {
-                let outcome = logs.run_static(native, "configure")?;
-                step::prerequisites(&mut dist)?;
+        // It can have found something, and know where that was, that is then installed for good
+        // and will only be there, or is hidden from it. So that is done again, and can have
+        // other prerequisites then. Only a new one of those can make it go on.
+        for again in 0.. {
+            if again == MAX_CONFIGURE {
+                bail!(
+                    "{label} still finds new runtime prerequisites after it was configured {again} \
+                 times"
+                );
+            }
+            let kept = self.kept();
+            let mut tree = if let Some(native) = &native {
+                let mut tree = dist.dependencies();
+                tree.configure = Default::default();
+                // Otherwise the script would do that.
+                self.check_perl(&label, native.perl_version(), &tree, no_test)?;
+                if goal != Goal::InstallDeps {
+                    let outcome = logs.run_static(native, "configure")?;
+                    step::prerequisites(&mut dist)?;
+                    let prereqs = crate::dist::resolved_prereqs_json(&tree);
+                    self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+                }
+                tree
+            } else if is_static {
+                dist.dependencies()
+            } else {
+                let outcome = logs.run(&dist, "configure")?;
+                let tree = step::prerequisites(&mut dist)?;
                 let prereqs = crate::dist::resolved_prereqs_json(&tree);
                 self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+                tree
+            };
+            // Without metadata, this is the first to say what is in a local directory. It is
+            // still logged by the name it started with.
+            if release.is_none()
+                && let Some(mymeta) = &dist.distribution_mymeta
+            {
+                let found = local_release(mymeta);
+                *self.target.lock().unwrap() = Some(found.distribution.clone());
+                release = Some(found);
             }
-            tree
-        } else if is_static {
-            dist.dependencies()
-        } else {
-            let outcome = logs.run(&dist, "configure")?;
-            let tree = step::prerequisites(&mut dist)?;
-            let prereqs = crate::dist::resolved_prereqs_json(&tree);
-            self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
-            tree
-        };
-        // Without metadata, this is the first to say what is in a local directory. It is
-        // still logged by the name it started with.
-        if release.is_none()
-            && let Some(mymeta) = &dist.distribution_mymeta
-        {
-            let found = local_release(mymeta);
-            *self.target.lock().unwrap() = Some(found.distribution.clone());
-            release = Some(found);
-        }
-        if let Some(cpanfile) = cpanfile {
-            cpanfile::merge(&mut tree, cpanfile);
-        }
-        let missing = self.missing(
-            &dist.perl,
-            self.resolved_requires(&tree, no_test).into_iter(),
-        );
-        if is_static {
-            println!("{label}  configure  skipped (static prerequisites)");
-            report_missing(&label, "configure", &missing);
-        } else if native.is_some() {
-            println!("{label}  configure  ok (static install)");
-            report_missing(&label, "configure", &missing);
-        } else {
-            self.report(&label, "configure", true, 0, &missing);
-        }
-        if let Some(version) = perl_version {
-            // Configuring may have added one.
-            self.check_perl(&label, version, &tree, self.no_test)?;
-        }
-        let left_out = self
-            .install_tree(client, &label, "configure", &tree, missing, no_test)
-            .await?;
-        if native.is_some() {
-            // There is no script that would look at these.
-            let needed = self.resolved_requires(&tree, no_test).into_iter();
-            let needed = needed.filter(|dep| !left_out.contains(&dep.module));
-            self.check_installed(&label, needed)?;
-            self.check_conflicts(&label, applicable_conflicts(&tree, no_test))?;
-        }
-        if cpanfile.is_some() {
-            self.check_installed(&label, self.resolved_requires(&tree, self.no_test))?;
-            self.check_conflicts(&label, applicable_conflicts(&tree, self.no_test))?;
+            if let Some(cpanfile) = cpanfile {
+                cpanfile::merge(&mut tree, cpanfile);
+            }
+            self.leave_out_unused(&mut tree, goal, !is_static);
+            let parts = self.by_place(&tree, place);
+            let missing = self.missing_in(&parts, no_test);
+            if is_static {
+                println!("{label}  configure  skipped (static prerequisites)");
+                report_missing(&label, "configure", &missing);
+            } else if native.is_some() {
+                println!("{label}  configure  ok (static install)");
+                report_missing(&label, "configure", &missing);
+            } else if again > 0 {
+                println!("{label}  configure  ok (again)");
+                report_missing(&label, "configure", &missing);
+            } else {
+                self.report(&label, "configure", true, 0, &missing);
+            }
+            if let Some(version) = perl_version {
+                // Configuring may have added one.
+                self.check_perl(&label, version, &tree, self.no_test)?;
+            }
+            let mut left_out = HashSet::new();
+            for (place, tree) in &parts {
+                let more = self
+                    .install_tree(client, &label, "configure", *place, tree, no_test)
+                    .await?;
+                left_out.extend(more);
+            }
+            // Before more is installed for good, for something that cannot be built.
+            let (first, runtime) = &parts[0];
+            validate(&self.perl_in(*first), runtime, &left_out)?;
+
+            // Nothing is run if it is static.
+            let hides = match is_static {
+                true => BTreeSet::new(),
+                false => self.settle(client, &label, place, &tree).await?,
+            };
+            let is_same = self.kept() == kept && hides == hidden;
+            hidden = hides;
+            view = self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
+            // What was installed for good since then can be what this does not allow.
+            validate(&self.perl_in(*first), runtime, &left_out)?;
+            for (_, tree) in &parts[1..] {
+                let needed = self.resolved_requires(tree, no_test);
+                let conflicts = applicable_conflicts(tree, no_test);
+                self.check_hidden(&label, &hidden, &view, needed, conflicts)?;
+                validate(&view, tree, &left_out)?;
+            }
+            if is_same || is_static || native.is_some() {
+                break;
+            }
         }
 
         // --- build / test / install.
@@ -2012,7 +2327,13 @@ impl Installer {
                 None => logs.run(&dist, step)?,
             };
             self.finish_step(&logs, step, &outcome, None)?;
-            self.report(&label, step, true, 0, &[]);
+            match (*step, place) {
+                ("install", Place::Ephemeral) => println!("{label}  install  ok (ephemeral)"),
+                _ => self.report(&label, step, true, 0, &[]),
+            }
+            if *step == "build" && is_tested {
+                println!("{label}  test  skipped (passed before)");
+            }
         }
 
         if goal != Goal::Install {
@@ -2022,13 +2343,24 @@ impl Installer {
         // The release is installed either way; without the record, the next run
         // just installs it again.
         let recorded = match &release {
-            Some(release) => installed::record(&self.perl, release, &dist.root, local.is_some()),
+            Some(release) => {
+                installed::record(&self.perl_in(place), release, &dist.root, local.is_some())
+            }
             None => Err(anyhow!(
                 "there is no metadata that says which distribution and version it is"
             )),
         };
         if let Err(err) = recorded {
             eprintln!("warning: could not record that {label} is installed: {err:#}");
+        }
+        if let (Some(ephemeral), Some(release)) = (&self.ephemeral, &release) {
+            match place {
+                Place::Permanent => ephemeral.keep(&release.distribution)?,
+                Place::Ephemeral => ephemeral.add(&release.distribution)?,
+            }
+        }
+        if place == Place::Ephemeral && !no_test {
+            self.tested.lock().unwrap().insert(label);
         }
 
         Ok(())
@@ -2064,19 +2396,111 @@ impl Installer {
 
     /// Record that `distribution` is being built for `goal` this run. Returns
     /// `false` when it was already recorded, so the caller should skip it.
-    fn mark_started(&self, distribution: &str, goal: Goal) -> bool {
+    fn mark_started(&self, distribution: &str, goal: Goal, place: Place) -> bool {
+        // What was installed for good is found by all, but not the other way around.
+        if place == Place::Ephemeral && self.is_started(distribution, goal, Place::Permanent) {
+            return false;
+        }
         self.started
             .lock()
             .unwrap()
-            .insert((distribution.to_string(), goal))
+            .insert((distribution.to_string(), goal, place))
     }
 
     /// Whether [`mark_started`](Self::mark_started) has recorded this.
-    fn is_started(&self, distribution: &str, goal: Goal) -> bool {
+    fn is_started(&self, distribution: &str, goal: Goal, place: Place) -> bool {
         self.started
             .lock()
             .unwrap()
-            .contains(&(distribution.to_string(), goal))
+            .contains(&(distribution.to_string(), goal, place))
+    }
+
+    /// The perl that has what counts as installed for something in `place`.
+    fn perl_in(&self, place: Place) -> Cow<'_, Perl> {
+        match (&self.ephemeral, place) {
+            (Some(ephemeral), Place::Ephemeral) => Cow::Owned(ephemeral.perl(place)),
+            _ => Cow::Borrowed(&self.perl),
+        }
+    }
+
+    /// Have the steps of `dist`, which is to be installed in `place`, find what is there
+    /// now, after its prerequisites were installed, but not the `hidden` distributions.
+    /// Returns the perl that finds the same.
+    fn refresh(
+        &self,
+        place: Place,
+        hidden: &BTreeSet<String>,
+        dist: &mut Distribution,
+        native: &mut Option<static_install::StaticInstall>,
+        logs: &mut step::Logs,
+    ) -> Result<Perl> {
+        let Some(ephemeral) = &self.ephemeral else {
+            return Ok(self.perl.clone());
+        };
+        let (perl, bin) = ephemeral.view(place, hidden)?;
+        dist.perl = perl.clone().with_current_dir(&dist.root);
+        if let Some(native) = native {
+            native.perl = dist.perl.clone();
+        }
+        logs.bin = Some(bin);
+        Ok(perl)
+    }
+
+    /// How often what was temporary was installed for good.
+    fn kept(&self) -> usize {
+        self.ephemeral.as_ref().map_or(0, Ephemeral::number)
+    }
+
+    /// Where to install what is only needed to configure, build and test something that is
+    /// installed in `place`.
+    fn build_place(&self, place: Place) -> Place {
+        match self.ephemeral {
+            Some(_) => Place::Ephemeral,
+            None => place,
+        }
+    }
+
+    /// The prerequisites in the `tree` of something in `place`, by where to install them.
+    fn by_place(&self, tree: &Dependencies, place: Place) -> Vec<(Place, Dependencies)> {
+        let other = self.build_place(place);
+        if other == place {
+            return vec![(place, tree.clone())];
+        }
+        let mut runtime = Dependencies::default();
+        runtime.runtime = tree.runtime.clone();
+        let mut rest = tree.clone();
+        rest.runtime = Default::default();
+        // This order, so that what is in both is only installed once.
+        vec![(place, runtime), (other, rest)]
+    }
+
+    /// Leave out of a `tree` what would be installed only to be removed again: nothing is
+    /// built or tested for the target of `installdeps` before that, and it need not be
+    /// configured either.
+    fn leave_out_unused(&self, tree: &mut Dependencies, goal: Goal, configures: bool) {
+        if self.ephemeral.is_some() && goal == Goal::InstallDeps {
+            if !configures {
+                tree.configure = Default::default();
+            }
+            tree.build = Default::default();
+            tree.test = Default::default();
+        }
+    }
+
+    /// What is missing of the prerequisites in each of the `parts`, without those that are
+    /// in several of them.
+    fn missing_in(&self, parts: &[(Place, Dependencies)], no_test: bool) -> Vec<Dependency> {
+        let mut out: Vec<Dependency> = Vec::new();
+        for (place, tree) in parts {
+            let needed = self.resolved_requires(tree, no_test).into_iter();
+            for dep in self.missing(&self.perl_in(*place), needed) {
+                let same = |d: &Dependency| d.module == dep.module && d.version == dep.version;
+                if !out.iter().any(same) {
+                    out.push(dep);
+                }
+            }
+        }
+        out
     }
 
     /// The prerequisites from a resolved dependency tree that `upt cpan` must
@@ -2129,10 +2553,13 @@ impl Installer {
         out
     }
 
-    /// Open the unpacked distribution in `dir`, honouring `dist.prefer` and
+    /// Open the unpacked distribution in `dir`, to be installed in `place`, honouring `dist.prefer` and
     /// `--pure-perl`.
-    fn open_distribution(&self, dir: &Path) -> Result<Distribution> {
-        let perl = self.perl.clone();
+    fn open_distribution(&self, dir: &Path, place: Place) -> Result<Distribution> {
+        let perl = match &self.ephemeral {
+            Some(ephemeral) => ephemeral.perl(place),
+            None => self.perl.clone(),
+        };
         let opened = match self.prefer {
             None => Distribution::new(dir, perl),
             Some(tool) => Distribution::with_preference(dir, perl, tool),
@@ -2860,7 +3287,7 @@ mod tests {
     }
 
     #[test]
-    fn the_others_accept_what_install_does_except_reinstall() {
+    fn the_others_accept_what_install_does_with_few_exceptions() {
         let cli = command();
         let options = |name: &str| -> Vec<String> {
             cli.find_subcommand(name)
@@ -2873,8 +3300,13 @@ mod tests {
         let count = install.len();
         install.retain(|arg| !arg.contains("\"reinstall\""));
         assert_eq!(install.len(), count - 1);
-        assert_eq!(install, options("test"));
         assert_eq!(install, options("installdeps"));
+        // This leaves nothing behind that would not need all of it.
+        for option in ["\"ephemeral_build_deps\"", "\"retest_on_promotion\""] {
+            install.retain(|arg| !arg.contains(&format!("id: {option}")));
+        }
+        assert_eq!(install.len(), count - 3);
+        assert_eq!(install, options("test"));
     }
 
     #[test]

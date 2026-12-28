@@ -86,6 +86,8 @@ pub(super) struct Logs {
     /// The one for the whole run.
     run: PathBuf,
     pub mode: Mode,
+    /// A directory with more commands for the steps.
+    pub bin: Option<PathBuf>,
 }
 
 impl Logs {
@@ -109,6 +111,7 @@ impl Logs {
             copied: Cell::new(copy_dir.is_some()),
             run: run.to_path_buf(),
             mode,
+            bin: None,
         };
         logs.publish();
         Ok(logs)
@@ -158,6 +161,12 @@ impl Logs {
             .and_then(|command| match command {
                 Some(mut command) => {
                     self.mode.apply(&mut command);
+                    if let Some(bin) = &self.bin {
+                        let path = std::env::var_os("PATH").unwrap_or_default();
+                        let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
+                        let path = std::env::join_paths(dirs).context("adding to the PATH")?;
+                        command.env("PATH", path);
+                    }
                     execute(command, &mut tee)
                 }
                 None => Ok((ExitStatus::default(), Vec::new())),

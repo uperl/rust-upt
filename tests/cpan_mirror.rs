@@ -21,6 +21,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpan_packagedetails::{Entry, PackageDetails};
@@ -4522,7 +4523,10 @@ impl TestMirror {
 
     /// Run `upt cpantesters submit` with `config`.
     fn submit(&self, config: &str, paths: &[&Path]) -> Ran {
-        let file = self.tmp.path().join("submit.toml");
+        // One for each, as some run at the same time.
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let file = self.tmp.path().join(format!("submit-{n}.toml"));
         std::fs::write(&file, config).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
         cmd.arg("--config")

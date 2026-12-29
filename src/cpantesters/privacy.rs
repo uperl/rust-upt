@@ -132,19 +132,22 @@ static BEARER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap());
 
 /// What a value that is secret is called, in code, JSON, a URL and so on.
-const KEY: &str = r#"(?i)\b([a-z0-9_-]*(?:password|passwd|passphrase|passcode|secret|token|cookie|session[_-]?(?:id|key)|sessid|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credentials?|signature)["']?"#;
+const KEY: &str = r#"(?im)\b([a-z0-9_-]*(?:password|passwd|passphrase|passcode|secret|token|cookie|session[_-]?(?:id|key)|sessid|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credentials?|signature)["']?"#;
+
+/// A value in quotes, up to the one that is not escaped, or else the end of the line.
+const QUOTED: &str = r#""(?:[^"\\\n]|\\.)*(?:"|\\?$)|'(?:[^'\\\n]|\\.)*(?:'|\\?$)"#;
 
 /// Such a name with a value.
 static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"{KEY}\s*(?:=>|=|:\s)\s*)("[^"\n]*"|'[^'\n]*'|[^\s"'&;,<>=:~][^\s"'&;,<>]*)"#
+        r#"{KEY}\s*(?:=>|=|:\s)\s*)({QUOTED}|[^\s"'&;,<>=:~][^\s"'&;,<>]*)"#
     ))
     .unwrap()
 });
 
 /// The same in JSON without spaces. Without a quote, it could be the name of a module.
 static ASSIGNED_JSON: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r#"{KEY}:)("[^"\n]*"|'[^'\n]*')"#)).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r#"{KEY}:)({QUOTED})"#)).unwrap());
 
 /// Hides what is secret in text.
 pub struct Filter {
@@ -249,6 +252,52 @@ mod tests {
             ("Foo::Token is up to date.", "Foo::Token is up to date."),
         ] {
             assert_eq!(filter.text(text), expected);
+        }
+    }
+
+    #[test]
+    fn quoted_values_are_hidden_to_their_end() {
+        let filter = Filter::new(&environment(&[]));
+        for (text, hidden) in [
+            // JSON, compact and spaced.
+            (
+                r#"{"password":"abc\"tail","n":1}"#,
+                r#"{"password":***,"n":1}"#,
+            ),
+            (
+                r#"{"password": "abc\"tail", "n": 1}"#,
+                r#"{"password": ***, "n": 1}"#,
+            ),
+            (r#"{"password" : "a\"b\"tail"}"#, r#"{"password" : ***}"#),
+            // The backslash is what is escaped, so the value ends there.
+            (
+                r#"{"token":"abc\\","n":"kept"}"#,
+                r#"{"token":***,"n":"kept"}"#,
+            ),
+            (
+                r#"{"token": "abc\\", "n": "kept"}"#,
+                r#"{"token": ***, "n": "kept"}"#,
+            ),
+            (r#"{"token":"abc\\\"tail","n":1}"#, r#"{"token":***,"n":1}"#),
+            (r#"{"token":"","n":"kept"}"#, r#"{"token":***,"n":"kept"}"#),
+            // Perl, a shell and the like.
+            (
+                r"'secret' => 'abc\'tail', n => 1",
+                "'secret' => ***, n => 1",
+            ),
+            (r#"secret => "abc\"tail", n => 1"#, "secret => ***, n => 1"),
+            (r"{'secret':'abc\'tail','n':1}", "{'secret':***,'n':1}"),
+            (r#"API_KEY="abc\"tail" make"#, "API_KEY=*** make"),
+            // The other kind of quote does not end it.
+            (r#"password="it's tail" x"#, "password=*** x"),
+            // Nor does the end of the line leave any of it.
+            ("password=\"abc tail\nnext", "password=***\nnext"),
+            (
+                "{\"password\":\"abc\\\"tail\\\nnext",
+                "{\"password\":***\nnext",
+            ),
+        ] {
+            assert_eq!(filter.text(text), hidden, "{text}");
         }
     }
 

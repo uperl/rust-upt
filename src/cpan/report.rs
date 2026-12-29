@@ -102,15 +102,13 @@ impl Installer {
     pub(super) fn begin_report(&self, release: Option<&Resolved>) -> Option<Testing> {
         self.reports.as_ref()?;
         let resolved = release?;
-        let release = Release::from_url(&resolved.url);
-        if release.is_none() {
-            eprintln!(
-                "warning: no report about {}: it is not from where a release on CPAN would be",
-                resolved.label()
-            );
-        }
+        let release = Release::from_url(&resolved.url)
+            .inspect_err(|why| {
+                eprintln!("warning: no report about {}: {why}", resolved.label());
+            })
+            .ok()?;
         Some(Testing {
-            release: release?,
+            release,
             output: Output::default(),
         })
     }

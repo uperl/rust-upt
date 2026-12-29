@@ -334,8 +334,10 @@ and those with `PERL` in their name, but not the settings of other CPAN clients,
 the like. That cannot find everything, and **paths are left as they are, which can have
 your user name in them**. Use `--save-report` to look first.
 
-Only the name and place of the archive tell that a release is from CPAN. If your mirror
-also has your own distributions, `--report` would tell the world about them.
+Only the name and place of the archive tell that a release is from CPAN. There are no
+reports about those under the author ID `LOCAL`, where `rust-cpan-overlay` puts what it
+adds or changes. If your mirror has distributions of your own under another ID, `--report`
+would tell the world about them.
 
 A report that cannot be saved or sent is a warning, and does not change how the command
 ends.

@@ -5006,3 +5006,48 @@ fn a_release_is_only_reported_once_for_the_same_grade() {
         ran.show()
     );
 }
+
+#[test]
+fn what_an_overlay_added_is_not_reported() {
+    let Some(mirror) = TestMirror::new("report-local", &reported_dists()) else {
+        return;
+    };
+    // The prerequisite is the only one that is.
+    let dir = mirror.tmp.path().join("mirror");
+    let local = "L/LO/LOCAL/Acme-UPT-Dep-1.00.tar.gz";
+    let goal = "A/AC/ACME/Acme-UPT-Goal-1.00.tar.gz";
+    std::fs::create_dir_all(dir.join("authors/id/L/LO/LOCAL")).unwrap();
+    std::fs::rename(
+        dir.join("authors/id/A/AC/ACME/Acme-UPT-Dep-1.00.tar.gz"),
+        dir.join("authors/id").join(local),
+    )
+    .unwrap();
+    let mut index = PackageDetails::new();
+    for (module, path) in [("Acme::UPT::Dep", local), ("Acme::UPT::Goal", goal)] {
+        let version = Some("1.00".to_string());
+        index
+            .add_entry(Entry::new(module.to_string(), version, path.to_string()))
+            .unwrap();
+    }
+    let index = index.to_gz_bytes().unwrap();
+    std::fs::write(dir.join("modules/02packages.details.txt.gz"), index).unwrap();
+
+    let testers = Testers::new();
+    for option in ["--report", "--save-report"] {
+        let args = ["install", option, "Acme::UPT::Goal"];
+        let ran = mirror.run_with(&format!("l{option}"), &testers.config(""), &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(ran.steps("Dep").contains(&"test"), "{}", ran.show());
+        assert_eq!(saved_grades(&ran), ["Goal pass"], "{}", ran.show());
+        let message = "no report about Acme-UPT-Dep-1.00: it was added to the mirror as LOCAL";
+        assert!(ran.stderr.contains(message), "{}", ran.show());
+        // Nor is one that says so sent later.
+        let (path, _) = saved_reports(&ran).pop().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let path = path.with_file_name("changed.json");
+        std::fs::write(&path, text.replace("\"ACME\"", "\"LOCAL\"")).unwrap();
+        let sent = mirror.submit(&testers.config(""), &[&path]);
+        assert_eq!(sent.code, Some(1), "{}", sent.show());
+    }
+    assert_eq!(testers.grades(), ["Goal pass"]);
+}

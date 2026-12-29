@@ -173,9 +173,14 @@ pub enum Submitted {
     Before(Option<String>),
 }
 
+/// Where `rust-cpan-overlay` puts what is not from CPAN, or was changed since, in a mirror.
+/// Nobody has this as their PAUSE ID.
+const NOT_FROM_CPAN: &str = "LOCAL";
+
 impl Release {
     /// The one that is at `url`, if that is that of a release on CPAN, or a mirror of it.
-    pub fn from_url(url: &str) -> Option<Self> {
+    /// The error is why it is not.
+    pub fn from_url(url: &str) -> Result<Self, &'static str> {
         static PATH: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
                 r"(?x) /authors/id/ [A-Z]/ [A-Z][A-Z0-9-]/ (?<author>[A-Z][A-Z0-9-]+)/ (?:[^?\#]*/)?
@@ -186,8 +191,13 @@ impl Release {
             .unwrap()
         });
         let url = url.replace("%2B", "+");
-        let found = PATH.captures(&url)?;
-        Some(Self {
+        let found = PATH
+            .captures(&url)
+            .ok_or("it is not from where a release on CPAN would be")?;
+        if &found["author"] == NOT_FROM_CPAN {
+            return Err("it was added to the mirror as LOCAL, and is not from CPAN");
+        }
+        Ok(Self {
             distribution: found["dist"].to_string(),
             version: found["version"].to_string(),
             author: found["author"].to_string(),
@@ -251,6 +261,10 @@ impl Saved {
         ensure!(
             distribution.name == release.distribution && distribution.version == release.version,
             "the distribution is not that of the release"
+        );
+        ensure!(
+            release.author != NOT_FROM_CPAN,
+            "the release is not from CPAN, but {NOT_FROM_CPAN}"
         );
         ensure!(CREATED.is_match(created), "`created` is not a time");
         let language = &environment.language;
@@ -620,6 +634,7 @@ mod tests {
     fn a_release_is_what_its_archive_is_called() {
         let at = |path: &str| {
             Release::from_url(&format!("https://cpan.example/authors/id/{path}"))
+                .ok()
                 .map(|r| (r.distribution, r.version, r.author))
         };
         let is = |d: &str, v: &str, a: &str| Some((d.to_string(), v.to_string(), a.to_string()));
@@ -644,14 +659,14 @@ mod tests {
             ("A/AB/ABC/Foo.tar.gz", None),
             ("A/AB/ABC/Foo-1.0.pm", None),
             ("Foo-1.0.tar.gz", None),
+            ("L/LO/LOCAL/Foo-1.0.tar.gz", None),
+            ("L/LO/LOCAL/sub/Foo-1.0.tar.gz", None),
+            ("L/LO/LOCALE/Foo-1.0.tar.gz", is("Foo", "1.0", "LOCALE")),
         ] {
             assert_eq!(at(path), expected, "{path}");
         }
-        assert_eq!(
-            Release::from_url("https://example.com/Foo-1.0.tar.gz"),
-            None
-        );
-        assert_eq!(Release::from_url(""), None);
+        assert!(Release::from_url("https://example.com/Foo-1.0.tar.gz").is_err());
+        assert!(Release::from_url("").is_err());
     }
 
     #[test]

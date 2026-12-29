@@ -83,6 +83,14 @@ pub static BUILTINS: &[Builtin] = &[
         command: crate::cpan::command,
     },
     Builtin {
+        name: "cpantesters",
+        summary: "Send saved test reports to CPAN Testers",
+        legacy_name: None,
+        help: None,
+        run: crate::cpantesters::run,
+        command: crate::cpantesters::command,
+    },
+    Builtin {
         name: "minicpan",
         summary: "Create or update a minimal local CPAN mirror",
         legacy_name: None,

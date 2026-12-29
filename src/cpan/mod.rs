@@ -130,19 +130,21 @@ use sha2::{Digest, Sha256};
 
 use self::cpanfile::Cpanfile;
 use self::ephemeral::{Ephemeral, Place};
-use crate::config::CpanSource;
+use self::report::Reports;
+use crate::config::{CpanSource, ReportMode};
 
 mod cpanfile;
 mod ephemeral;
 mod installed;
 mod metadata;
 mod pause;
+mod report;
 mod shell;
 mod static_install;
 mod step;
 
 /// `User-Agent` sent with every MetaCPAN request and tarball download.
-const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
 /// Where `upt cpan upload` POSTs releases, same as `cpan-upload`'s default —
 /// and, like it, overridable through `CPAN_UPLOADER_UPLOAD_URI`.
@@ -175,11 +177,24 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
             Goal::Install,
             args.reinstall,
             args.ephemeral,
+            args.report.mode(cx.cpantesters.report),
         ),
-        Command::Test(args) => build(cx, args, Goal::Test, false, EphemeralArgs::default()),
-        Command::Installdeps(args) => {
-            build(cx, args.build, Goal::InstallDeps, false, args.ephemeral)
-        }
+        Command::Test(args) => build(
+            cx,
+            args.build,
+            Goal::Test,
+            false,
+            EphemeralArgs::default(),
+            args.report.mode(cx.cpantesters.report),
+        ),
+        Command::Installdeps(args) => build(
+            cx,
+            args.build,
+            Goal::InstallDeps,
+            false,
+            args.ephemeral,
+            ReportMode::Off,
+        ),
         Command::Upload(args) => upload(cx, args),
         Command::Download(args) => download(cx, args),
         Command::Look(args) => look(cx, args),
@@ -295,7 +310,7 @@ enum Command {
     /// Build and test each SPEC like `install` does, but do not install it. Its
     /// prerequisites, including those of its tests, are installed. It is tested
     /// even if it is already installed.
-    Test(BuildArgs),
+    Test(TestArgs),
 
     /// Upload one or more distribution tarballs to PAUSE, using credentials
     /// from `~/.pause`, the same way `cpan-upload` does for a local file
@@ -313,10 +328,58 @@ struct InstallArgs {
     #[command(flatten)]
     ephemeral: EphemeralArgs,
 
+    #[command(flatten)]
+    report: ReportArgs,
+
     /// Install each SPEC even when it is already current.
     /// Prerequisites that are already satisfied are still left alone.
     #[arg(long)]
     reinstall: bool,
+}
+
+/// Arguments for `upt cpan test`.
+#[derive(Debug, Args)]
+struct TestArgs {
+    #[command(flatten)]
+    build: BuildArgs,
+
+    #[command(flatten)]
+    report: ReportArgs,
+}
+
+/// What to do about CPAN Testers, overriding `cpantesters.report`.
+#[derive(Debug, Args)]
+#[group(multiple = false)]
+struct ReportArgs {
+    /// Send a report to CPAN Testers about each release from CPAN that is tested,
+    /// including prerequisites. It is public, and has the name and email address in the
+    /// [cpantesters] section of the config. There is none for what `--no-test` is about.
+    #[arg(long)]
+    report: bool,
+
+    /// Only save these reports in the run directory, to look at them, and to send them
+    /// with `upt cpantesters submit`.
+    #[arg(long)]
+    save_report: bool,
+
+    /// Make no reports.
+    #[arg(long)]
+    no_report: bool,
+}
+
+impl ReportArgs {
+    /// What to do, if the config says `configured`.
+    fn mode(&self, configured: ReportMode) -> ReportMode {
+        if self.report {
+            ReportMode::Submit
+        } else if self.save_report {
+            ReportMode::Save
+        } else if self.no_report {
+            ReportMode::Off
+        } else {
+            configured
+        }
+    }
 }
 
 /// Arguments for `upt cpan installdeps`.
@@ -497,6 +560,7 @@ fn build(
     goal: Goal,
     reinstall: bool,
     ephemeral: EphemeralArgs,
+    report: ReportMode,
 ) -> Result<i32> {
     let resolved = args.common.resolve(cx);
     // Before anything is done for one of them.
@@ -540,6 +604,7 @@ fn build(
             ephemeral,
             tested: Mutex::new(HashSet::new()),
             retest,
+            reports: Reports::new(report, &cx.cpantesters),
             prefer,
             mode: args.mode(cx.cpan.interactive),
             no_test: args.no_test,
@@ -1109,6 +1174,8 @@ struct Installer {
     tested: Mutex<HashSet<String>>,
     /// Test these again when they are installed for good (`--retest-on-promotion`).
     retest: bool,
+    /// What there is to be a report about (`--report`, `--save-report`), if anything.
+    reports: Option<Reports>,
     /// Build-tool preference for a dual-config distribution (`dist.prefer`);
     /// `None` means "the build library's own choice".
     prefer: Option<BuildTool>,
@@ -2083,6 +2150,12 @@ impl Installer {
             && self.tested.lock().unwrap().contains(&label);
         // `--no-test` is not about what is there to be tested.
         let no_test = is_tested || (self.no_test && goal != Goal::Test);
+        // Only for one that is as it is on CPAN.
+        let mut testing = match goal {
+            Goal::Install if no_test => None,
+            Goal::Install | Goal::Test if local.is_none() => self.begin_report(release.as_ref()),
+            _ => None,
+        };
         // For what only the steps need.
         let build_place = self.build_place(place);
         let mut logs = step::Logs::create(
@@ -2234,12 +2307,21 @@ impl Installer {
                 let mut tree = dist.dependencies();
                 tree.configure = Default::default();
                 // Otherwise the script would do that.
-                self.check_perl(&label, native.perl_version(), &tree, no_test)?;
+                let checked = self.check_perl(&label, native.perl_version(), &tree, no_test);
+                if let Err(err) = &checked {
+                    let why = format!("{err:#}");
+                    self.report_wrong_perl(&mut testing, &dist, &logs, &why)
+                        .await;
+                }
+                checked?;
                 if goal != Goal::InstallDeps {
                     let outcome = logs.run_static(native, "configure")?;
                     step::prerequisites(&mut dist)?;
                     let prereqs = crate::dist::resolved_prereqs_json(&tree);
-                    self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+                    let finished = self.finish_step(&logs, "configure", &outcome, Some(prereqs));
+                    self.report_step(&mut testing, &dist, &logs, true, "configure", &outcome)
+                        .await;
+                    finished?;
                 }
                 tree
             } else if is_static {
@@ -2248,7 +2330,10 @@ impl Installer {
                 let outcome = logs.run(&dist, "configure")?;
                 let tree = step::prerequisites(&mut dist)?;
                 let prereqs = crate::dist::resolved_prereqs_json(&tree);
-                self.finish_step(&logs, "configure", &outcome, Some(prereqs))?;
+                let finished = self.finish_step(&logs, "configure", &outcome, Some(prereqs));
+                self.report_step(&mut testing, &dist, &logs, false, "configure", &outcome)
+                    .await;
+                finished?;
                 tree
             };
             // Without metadata, this is the first to say what is in a local directory. It is
@@ -2326,11 +2411,15 @@ impl Installer {
                 Some(native) => logs.run_static(native, step)?,
                 None => logs.run(&dist, step)?,
             };
-            self.finish_step(&logs, step, &outcome, None)?;
+            let finished = self.finish_step(&logs, step, &outcome, None);
             match (*step, place) {
+                _ if finished.is_err() => {}
                 ("install", Place::Ephemeral) => println!("{label}  install  ok (ephemeral)"),
                 _ => self.report(&label, step, true, 0, &[]),
             }
+            self.report_step(&mut testing, &dist, &logs, native.is_some(), step, &outcome)
+                .await;
+            finished?;
             if *step == "build" && is_tested {
                 println!("{label}  test  skipped (passed before)");
             }
@@ -2758,6 +2847,21 @@ fn utc_timestamp() -> String {
         .unwrap_or_default()
         .as_secs();
     format_utc(secs as i64)
+}
+
+/// The current time in ISO 8601 format, as `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn iso_timestamp() -> String {
+    let stamp = utc_timestamp();
+    let part = |from: usize, to: usize| &stamp[from..to];
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        part(0, 4),
+        part(4, 6),
+        part(6, 8),
+        part(9, 11),
+        part(11, 13),
+        part(13, 15)
+    )
 }
 
 /// Format a Unix timestamp (seconds) as `YYYYMMDDTHHMMSSZ`.
@@ -3287,6 +3391,40 @@ mod tests {
     }
 
     #[test]
+    fn the_command_line_decides_about_reports_before_the_config() {
+        use ReportMode::{Off, Save, Submit};
+        for command in ["install", "test"] {
+            for (option, expected) in [
+                (None, None),
+                (Some("--report"), Some(Submit)),
+                (Some("--save-report"), Some(Save)),
+                (Some("--no-report"), Some(Off)),
+            ] {
+                let argv: Vec<&str> = [command].into_iter().chain(option).chain(["Moo"]).collect();
+                let args = match parse(&argv).command {
+                    Command::Install(args) => args.report,
+                    Command::Test(args) => args.report,
+                    other => panic!("{other:?}"),
+                };
+                for configured in [Off, Submit, Save] {
+                    assert_eq!(args.mode(configured), expected.unwrap_or(configured));
+                }
+            }
+            for both in [
+                ["--report", "--save-report"],
+                ["--report", "--no-report"],
+                ["--save-report", "--no-report"],
+            ] {
+                let argv = ["upt cpan", command, both[0], both[1], "Moo"];
+                let err = Cli::try_parse_from(argv).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            }
+        }
+        let err = Cli::try_parse_from(["upt cpan", "installdeps", "--report", "Moo"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
     fn the_others_accept_what_install_does_with_few_exceptions() {
         let cli = command();
         let options = |name: &str| -> Vec<String> {
@@ -3300,13 +3438,24 @@ mod tests {
         let count = install.len();
         install.retain(|arg| !arg.contains("\"reinstall\""));
         assert_eq!(install.len(), count - 1);
-        assert_eq!(install, options("installdeps"));
+        // Nobody asked for the target of `installdeps` to be tested.
+        let is_report = |arg: &String| {
+            let all = ["report", "save_report", "no_report"];
+            all.iter().any(|id| arg.contains(&format!("id: \"{id}\"")))
+        };
+        let without = |all: &[String]| -> Vec<String> {
+            all.iter().filter(|arg| !is_report(arg)).cloned().collect()
+        };
+        assert_eq!(without(&install).len(), count - 4);
+        assert_eq!(without(&install), options("installdeps"));
         // This leaves nothing behind that would not need all of it.
         for option in ["\"ephemeral_build_deps\"", "\"retest_on_promotion\""] {
             install.retain(|arg| !arg.contains(&format!("id: {option}")));
         }
         assert_eq!(install.len(), count - 3);
-        assert_eq!(install, options("test"));
+        // They are in another order in there.
+        assert_eq!(without(&install), without(&options("test")));
+        assert_eq!(options("test").len(), install.len());
     }
 
     #[test]

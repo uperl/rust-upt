@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 mod commands;
 mod config;
 mod cpan;
+mod cpantesters;
 mod db;
 mod dist;
 mod external;
@@ -25,7 +26,7 @@ mod perl;
 mod perlbuild;
 mod style;
 
-use config::{ColorChoice, Config, Cpan, DistPrefer, PatchPerlMode, PerlSection};
+use config::{ColorChoice, Config, Cpan, CpanTesters, DistPrefer, PatchPerlMode, PerlSection};
 use style::Style;
 
 /// Prefix for external subcommand executables: `upt foo` -> `upt-foo`.
@@ -53,6 +54,8 @@ pub struct Cx {
     /// The `[cpan]` config section: where `upt cpan install` fetches releases
     /// from and the mirror / MetaCPAN base URLs it uses.
     pub cpan: Cpan,
+    /// The `[cpantesters]` config section: what to report to CPAN Testers, and as whom.
+    pub cpantesters: CpanTesters,
     /// The `[perl]` config section: named `perl-wrapper` configurations and the
     /// default one, used by `upt perl exec`.
     pub perl: PerlSection,
@@ -186,6 +189,7 @@ fn build_cx(config_override: Option<PathBuf>, color_override: Option<ColorChoice
         patch_perl: config.perlbuild.patch_perl,
         dist_prefer: config.dist.prefer,
         cpan: config.cpan,
+        cpantesters: config.cpantesters,
         perl: config.perl,
     })
 }

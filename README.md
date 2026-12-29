@@ -248,6 +248,9 @@ after an error.
 * The rest of the run directory is kept as always. In an image, remove `<cache>/upt` too.
 * If `upt` is interrupted, the temporary directory is left there.
 
+`--report` and `--save-report` make [reports for CPAN
+Testers](#reports-for-cpan-testers) about what is tested.
+
 stdout stays terse — one line per step per distribution, plus the missing
 prerequisites listed at `pre-configure` and `configure`. Everything else goes
 under a per-run cache directory `<cache>/upt/cpan/<run-id>/` (`<run-id>` is a
@@ -263,6 +266,8 @@ newest where symlinks are supported):
   directory by that name is left alone, and then this is the only log.
 * `<dist>-<version>.<step>.json` — written as each step completes, with the same
   JSON body `upt dist <step> --json` produces.
+* `<dist>-<version>.report.json` — the [report](#reports-for-cpan-testers) about it, if
+  there is one.
 
 ### `upt cpan test <SPEC>...`
 
@@ -285,6 +290,56 @@ that, and the build goes on without it.
 If one `SPEC` is a prerequisite of another, it is installed for that as well. It is
 then built twice, and the files of the second build are named
 `<dist>-<version>.attempt-2`.
+
+### Reports for CPAN Testers
+
+`upt cpan install` and `upt cpan test` can report how the tests of releases from CPAN
+went to [CPAN Testers](https://www.cpantesters.org/). That is off by default. **Reports
+are public, and cannot be taken back.**
+
+* `--report` sends each report as soon as it is made.
+* `--save-report` only saves them, to look at them and send them later with
+  [`upt cpantesters submit`](#upt-cpantesters-submit-report). CPAN Testers is not
+  contacted.
+* `--no-report` does neither, even if `report` in the
+  [`[cpantesters]`](#configuration) section of the config is `"submit"` or `"save"`.
+
+Set `email` in that section, and maybe `name`, to send reports. Both are public along with
+them. There is nothing to register, and no password. Without `email`, `--report` only
+saves them, with a warning. No Perl modules are needed for any of this.
+
+There is a report about each `SPEC` and each prerequisite that is tested, and none about
+what is not: with `-n`, only `upt cpan test` makes one, about each `SPEC`. The same goes
+for what is already installed, for what `--ephemeral-build-deps` does not test again, for
+local directories, and for the prerequisites that `installdeps` installs.
+
+| Grade     | When |
+|-----------|------|
+| `PASS`    | The tests passed. |
+| `FAIL`    | The tests failed. |
+| `NA`      | It needs another version of perl, or says `OS unsupported`. |
+| `UNKNOWN` | It could not be configured or built, or has no tests. |
+
+These are the conventions of `CPAN::Reporter`. Like that, `upt` makes no report if a
+prerequisite is missing, if a step was interrupted, or if configuring leaves no `Makefile`
+or `Build` without saying why. One about the same release with the same grade is only made
+once in a run.
+
+Each report is saved in the run directory as `<dist>-<version>.report.json`, whether or not
+it is sent. It has the output of the steps, `perl -V`, the versions of the prerequisites
+and of common tools, and the environment variables from a fixed list that matter to a
+build, such as `PATH`, `PERL5LIB` and `AUTOMATED_TESTING`. What looks like a password,
+token, cookie or session ID is replaced with `***`: the values of environment variables
+that are called like one, those in URLs and HTTP headers, and the like. That cannot find everything, and **paths are left as they are, which can have
+your user name in them**. Use `--save-report` to look first.
+
+Only the name and place of the archive tell that a release is from CPAN. There are no
+reports about those under the author ID `LOCAL`, where `rust-cpan-overlay` puts what it
+adds or changes. If your mirror has distributions of your own under another ID, `--report`
+would tell the world about them.
+
+A report that cannot be saved or sent is a warning, and does not change how the command
+ends.
 
 ### `upt cpan installdeps <SPEC>...`
 
@@ -389,6 +444,28 @@ Windows, `%COMSPEC%` and then `cmd.exe` are tried after `$SHELL`, which Git Bash
 for one. A relative path or a name in these is looked up from where you run the command,
 and never in the release. When the shell exits, so does the command, with the same
 status, and you are back where you were. The directory is kept.
+
+### `upt cpantesters submit <REPORT>...`
+
+Send reports to CPAN Testers that [`upt cpan`](#reports-for-cpan-testers) saved. Each
+`REPORT` is a file, or a run directory for all reports in it:
+
+```
+upt cpan test --save-report Foo::Bar
+upt cpantesters submit ~/.cache/upt/cpan/latest
+```
+
+* What is sent is what is in the file, from when it was tested, along with the `name` and
+  `email` in the config. You can edit the file before that, such as to remove something.
+  It is checked first, and left as it is.
+* What became of it is in `<dist>-<version>.report.submission.json` next to it, with the ID
+  that CPAN Testers gave it. One that was submitted is skipped from then on.
+* A report is locked while it is sent. Another `upt` that is to send the same one waits, and
+  then skips it.
+* CPAN Testers does not notice duplicates. If there was no answer, the report may have
+  arrived or not. It is not taken for submitted then, and there is a warning when it is
+  sent again.
+* If one fails, the others are still sent. The exit status is 1 if any did.
 
 ### `upt minicpan`
 
@@ -662,6 +739,17 @@ metacpan-base-url = "https://fastapi.metacpan.org/v1/"  # used when source = "me
 # Whether what `upt cpan install`, `test` and `installdeps` build can ask for input;
 # `--interactive` and `--non-interactive` override it
 interactive = false
+
+[cpantesters]
+# What `upt cpan install` and `upt cpan test` do about the results of tests:
+#   "off"    - nothing
+#   "submit" - send a report to CPAN Testers, where it is public
+#   "save"   - only save the report, for `upt cpantesters submit`
+# `--report`, `--save-report` and `--no-report` override it
+report = "off"
+name = "Your Name"                 # optional, and public
+email = "you@example.com"          # needed to send reports, and public
+api-base-url = "https://api.cpantesters.org/"
 
 # Named perl-wrapper configurations for `upt perl`. Each [perl.<name>] table
 # builds one perl-wrapper object.

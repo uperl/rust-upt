@@ -2010,6 +2010,7 @@ dependencies = [
  "perl-build",
  "perl-wrapper",
  "rcgen",
+ "regex",
  "reqwest",
  "rusqlite",
  "rustls",

@@ -1,5 +1,5 @@
 //! The user config file: `config.toml` with `[global]`, `[perlbuild]`,
-//! `[dist]`, `[cpan]` and `[perl.<name>]` sections.
+//! `[dist]`, `[cpan]`, `[cpantesters]` and `[perl.<name>]` sections.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -55,6 +55,21 @@ metacpan-base-url = "https://fastapi.metacpan.org/v1/"
 # for input. `--interactive` and `--non-interactive` override this.
 interactive = false
 
+# The [cpantesters] section configures reports to CPAN Testers.
+[cpantesters]
+# What `upt cpan install` and `upt cpan test` do about the results of tests:
+#   "off"    - nothing
+#   "submit" - send a report to CPAN Testers, where it is public
+#   "save"   - only write the report to a file, for `upt cpantesters submit`
+# `--report`, `--save-report` and `--no-report` override this.
+report = "off"
+# Who the reports are from. They cannot be sent without an email address, which is
+# public too. There is no need to register it.
+#name = "Your Name"
+#email = "you@example.com"
+# Base URL of the CPAN Testers API.
+api-base-url = "https://api.cpantesters.org/"
+
 # The [perl] section defines named perl-wrapper configurations for
 # `upt perl exec`. Each [perl.<name>] table builds one perl-wrapper object:
 #
@@ -86,6 +101,8 @@ pub struct Config {
     pub dist: Dist,
     #[serde(default)]
     pub cpan: Cpan,
+    #[serde(default)]
+    pub cpantesters: CpanTesters,
     #[serde(default)]
     pub perl: PerlSection,
 }
@@ -184,6 +201,53 @@ pub enum CpanSource {
     Metacpan,
     /// Fetch from a configured CPAN mirror.
     Mirror,
+}
+
+/// Default value of `cpantesters.api-base-url`.
+pub const DEFAULT_CPANTESTERS_BASE_URL: &str = "https://api.cpantesters.org/";
+
+/// The `[cpantesters]` section: reports about what `upt cpan` tests.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpanTesters {
+    /// What to do with them.
+    #[serde(default)]
+    pub report: ReportMode,
+    /// The name of who they are from.
+    pub name: Option<String>,
+    /// Their email address, which the API does not take a report without.
+    pub email: Option<String>,
+    /// Base URL of the API, without the `v3/`.
+    #[serde(default = "default_cpantesters_base_url", rename = "api-base-url")]
+    pub api_base_url: String,
+}
+
+impl Default for CpanTesters {
+    fn default() -> Self {
+        CpanTesters {
+            report: ReportMode::default(),
+            name: None,
+            email: None,
+            api_base_url: default_cpantesters_base_url(),
+        }
+    }
+}
+
+fn default_cpantesters_base_url() -> String {
+    DEFAULT_CPANTESTERS_BASE_URL.to_string()
+}
+
+/// Value of `cpantesters.report`: what to do about the results of tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportMode {
+    /// Make no reports.
+    #[default]
+    Off,
+    /// Save each report, and send it right away.
+    Submit,
+    /// Only save each report.
+    Save,
 }
 
 /// The `[perl]` section: named `perl-wrapper` configurations for `upt perl
@@ -290,6 +354,28 @@ mod tests {
         assert_eq!(cfg.cpan.mirror_base_url, DEFAULT_MIRROR_BASE_URL);
         assert_eq!(cfg.cpan.metacpan_base_url, DEFAULT_METACPAN_BASE_URL);
         assert!(!cfg.cpan.interactive);
+        assert_eq!(cfg.cpantesters.report, ReportMode::Off);
+        assert_eq!(cfg.cpantesters.email, None);
+        assert_eq!(cfg.cpantesters.api_base_url, DEFAULT_CPANTESTERS_BASE_URL);
+    }
+
+    #[test]
+    fn reads_cpantesters() {
+        let read = |text: &str| toml::from_str::<Config>(text).map(|c| c.cpantesters);
+        assert_eq!(read("").unwrap().report, ReportMode::Off);
+        for (value, mode) in [
+            ("off", ReportMode::Off),
+            ("submit", ReportMode::Submit),
+            ("save", ReportMode::Save),
+        ] {
+            let text = format!("[cpantesters]\nreport = \"{value}\"\nemail = \"me@example.com\"\n");
+            let found = read(&text).unwrap();
+            assert_eq!(found.report, mode);
+            assert_eq!(found.email.as_deref(), Some("me@example.com"));
+            assert_eq!(found.api_base_url, DEFAULT_CPANTESTERS_BASE_URL);
+        }
+        assert!(read("[cpantesters]\nreport = true\n").is_err());
+        assert!(read("[cpantesters]\npassword = \"x\"\n").is_err());
     }
 
     #[test]

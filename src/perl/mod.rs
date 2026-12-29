@@ -629,6 +629,7 @@ mod tests {
             patch_perl: crate::config::PatchPerlMode::Auto,
             dist_prefer: crate::config::DistPrefer::Auto,
             cpan: crate::config::Cpan::default(),
+            cpantesters: crate::config::CpanTesters::default(),
             perl,
         }
     }

@@ -1,4 +1,5 @@
-//! Integration tests for `upt cpan install` and `test` with `--source mirror`.
+//! Integration tests for `upt cpan install` and `test` with `--source mirror`, and for
+//! `upt cpantesters`.
 //!
 //! A CPAN mirror is stood up two ways — a throwaway in-process HTTP server, and
 //! a plain directory reached with a `file://` URL — each serving a
@@ -20,9 +21,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cpan_packagedetails::{Entry, PackageDetails};
+use serde_json::Value;
 
 /// A self-deleting scratch directory under the system temp dir.
 struct TempDir(PathBuf);
@@ -4417,4 +4419,590 @@ fn prerequisites_are_checked_without_what_is_hidden() {
             });
         }
     });
+}
+
+/// What the mock CPAN Testers does with a report.
+#[derive(Clone, Copy)]
+enum Answer {
+    Accept,
+    Status(&'static str, &'static str),
+    /// It takes the report, but there is no answer.
+    HangUp,
+}
+
+/// A mock CPAN Testers.
+struct Testers {
+    port: u16,
+    /// The reports that it got.
+    got: Arc<Mutex<Vec<Value>>>,
+    /// What it does with the next ones. After that, it accepts them.
+    answers: Arc<Mutex<Vec<Answer>>>,
+}
+
+impl Testers {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let testers = Testers {
+            port: listener.local_addr().unwrap().port(),
+            got: Arc::default(),
+            answers: Arc::default(),
+        };
+        let (got, answers) = (testers.got.clone(), testers.answers.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (mut head, mut body) = (String::new(), Vec::new());
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                while reader.read_line(&mut head).unwrap() > 2 {
+                    let line = head.lines().last().unwrap().to_lowercase();
+                    if let Some(n) = line.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                assert!(head.starts_with("POST /v3/report HTTP/1.1"), "{head}");
+                body.resize(length, 0);
+                reader.read_exact(&mut body).unwrap();
+                let mut got = got.lock().unwrap();
+                got.push(serde_json::from_slice(&body).unwrap());
+                let mut answers = answers.lock().unwrap();
+                let answer = match answers.is_empty() {
+                    true => Answer::Accept,
+                    false => answers.remove(0),
+                };
+                let id = format!("{{\"id\":\"id-{}\"}}", got.len());
+                let json = "application/json";
+                match answer {
+                    Answer::Accept => respond(&mut stream, "201 Created", json, id.as_bytes()),
+                    Answer::Status(status, body) => {
+                        respond(&mut stream, status, json, body.as_bytes());
+                    }
+                    Answer::HangUp => {}
+                }
+            }
+        });
+        testers
+    }
+
+    /// `<leaf> <grade>` of each report that it got.
+    fn grades(&self) -> Vec<String> {
+        self.got.lock().unwrap().iter().map(grade).collect()
+    }
+
+    /// A config to use it with.
+    fn config(&self, more: &str) -> String {
+        let url = format!("http://127.0.0.1:{}/", self.port);
+        format!("[cpantesters]\nemail = \"me@example.com\"\napi-base-url = \"{url}\"\n{more}\n")
+    }
+}
+
+fn grade(report: &Value) -> String {
+    let name = report["distribution"]["name"].as_str().unwrap();
+    let leaf = name.rsplit('-').next().unwrap();
+    format!("{leaf} {}", report["result"]["grade"].as_str().unwrap())
+}
+
+impl TestMirror {
+    /// Like [`run`](Self::run), with `config` in the config.
+    fn run_with(&self, tag: &str, config: &str, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        let (mut cmd, install_base) = self.command(self.tmp.path(), tag, args, env);
+        let path = self.tmp.path().join(format!("config-{tag}.toml"));
+        let before = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{before}\n{config}")).unwrap();
+        Ran::new(cmd.output().expect("run upt cpan"), install_base)
+    }
+
+    /// Run `upt cpantesters submit` with `config`.
+    fn submit(&self, config: &str, paths: &[&Path]) -> Ran {
+        let file = self.tmp.path().join("submit.toml");
+        std::fs::write(&file, config).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        cmd.arg("--config")
+            .arg(&file)
+            .args(["cpantesters", "submit"]);
+        cmd.args(paths)
+            .env("XDG_CACHE_HOME", self.tmp.path().join("cache-submit"))
+            .env("HOME", self.tmp.path())
+            .env("PERL5LIB", "/somewhere/else")
+            // It does not take a perl.
+            .env("PATH", "/nonexistent");
+        Ran::new(cmd.output().expect("run upt cpantesters"), PathBuf::new())
+    }
+}
+
+/// The reports in a run directory, by the name of their file.
+fn saved_reports(ran: &Ran) -> Vec<(PathBuf, Value)> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&ran.run_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_str().unwrap().ends_with(".report.json"))
+        .collect();
+    paths.sort();
+    let read = |path: PathBuf| {
+        let value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        (path, value)
+    };
+    paths.into_iter().map(read).collect()
+}
+
+fn saved_grades(ran: &Ran) -> Vec<String> {
+    let all = saved_reports(ran);
+    all.iter()
+        .map(|(_, saved)| grade(&saved["report"]))
+        .collect()
+}
+
+/// One that needs another, and those that end in each other way.
+fn reported_dists() -> Vec<MockDist> {
+    const NEEDS_DEP: &str = r#"{"runtime":{"requires":{"Acme::UPT::Dep":"0.5"}}}"#;
+    const FAILS: &[(&str, &str)] = &[("no.t", "print qq(1..1\\nnot ok 1\\n);\n")];
+    let plain = |name| MockDist::new(name, "", ONLY_EUMM, PASSING);
+    let static_dist = |name, prereqs| MockDist::new(name, DIES, prereqs, PASSING).declares("1");
+    vec![
+        MockDist::new("Acme-UPT-Goal", "", NEEDS_DEP, PASSING),
+        plain("Acme-UPT-Dep"),
+        MockDist::new("Acme-UPT-Fails", "", ONLY_EUMM, FAILS),
+        MockDist::new("Acme-UPT-Untested", "", ONLY_EUMM, &[]),
+        MockDist::new("Acme-UPT-Dies", "  die('Oops'),", ONLY_EUMM, PASSING),
+        MockDist::new(
+            "Acme-UPT-Platform",
+            "  do { print qq(OS unsupported\\n); exit 0 },",
+            ONLY_EUMM,
+            PASSING,
+        ),
+        MockDist::new("Acme-UPT-Quits", "  exit(0),", ONLY_EUMM, PASSING),
+        MockDist::new(
+            "Acme-UPT-Newer",
+            "  do { eval 'use 5.999; 1' or die $@; () },",
+            ONLY_EUMM,
+            PASSING,
+        ),
+        MockDist::new("Acme-UPT-Unbuilt", "", ONLY_EUMM, PASSING).with_files(&[(
+            "Makefile.PL",
+            "open my $f, '>', 'Makefile'; print $f qq(all:\\n\\t\\@echo cc: error; exit 1\\n);\n",
+        )]),
+        static_dist("Acme-UPT-Native", "{}"),
+        static_dist(
+            "Acme-UPT-NativeNewer",
+            r#"{"runtime":{"requires":{"perl":"5.999"}}}"#,
+        ),
+        MockDist::new(
+            "Acme-UPT-NeedsFails",
+            "",
+            r#"{"runtime":{"requires":{"Acme::UPT::Fails":"0"}}}"#,
+            PASSING,
+        ),
+    ]
+}
+
+#[test]
+fn only_what_was_to_be_tested_is_reported() {
+    let Some(mirror) = TestMirror::new("report-matrix", &reported_dists()) else {
+        return;
+    };
+    let both = &["Dep pass", "Goal pass"][..];
+    std::thread::scope(|scope| {
+        for (n, (args, expected)) in [
+            (&["install"][..], both),
+            (&["install", "-n"], &[]),
+            (&["test"], both),
+            (&["test", "-n"], &["Goal pass"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mirror = &mirror;
+            scope.spawn(move || {
+                for (option, sent) in [("--report", true), ("--save-report", false)] {
+                    let testers = Testers::new();
+                    let tag = format!("matrix-{n}{option}");
+                    let args = [args, &[option, "Acme::UPT::Goal"]].concat();
+                    let ran = mirror.run_with(&tag, &testers.config(""), &args, &[]);
+                    assert_eq!(ran.code, Some(0), "{}", ran.show());
+                    assert_eq!(saved_grades(&ran), expected, "{}", ran.show());
+                    let sent = if sent { expected } else { &[] };
+                    assert_eq!(testers.grades(), sent, "{}", ran.show());
+
+                    // What is there already is not tested, unless that is what this is for.
+                    let ran = mirror.run_with(&tag, &testers.config(""), &args, &[]);
+                    assert_eq!(ran.code, Some(0), "{}", ran.show());
+                    let again = match args[0] {
+                        "test" => &["Goal pass"][..],
+                        _ => &[],
+                    };
+                    assert_eq!(saved_grades(&ran), again, "{}", ran.show());
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn the_config_can_enable_reports() {
+    let Some(mirror) = TestMirror::new("report-config", &reported_dists()) else {
+        return;
+    };
+    for (n, (config, option, saved, sent)) in [
+        ("", "-v", 0, 0),
+        ("report = \"off\"", "--save-report", 1, 0),
+        ("report = \"save\"", "-v", 1, 0),
+        ("report = \"save\"", "--report", 1, 1),
+        ("report = \"save\"", "--no-report", 0, 0),
+        ("report = \"submit\"", "-v", 1, 1),
+        ("report = \"submit\"", "--save-report", 1, 0),
+        ("report = \"submit\"", "--no-report", 0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let testers = Testers::new();
+        let args = ["test", option, "Acme::UPT::Dep"];
+        let ran = mirror.run_with(&format!("c{n}"), &testers.config(config), &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert_eq!(saved_reports(&ran).len(), saved, "{}", ran.show());
+        assert_eq!(testers.grades().len(), sent, "{}", ran.show());
+    }
+    // It is not for `installdeps`, and local directories are not from CPAN.
+    let testers = Testers::new();
+    let config = testers.config("report = \"submit\"");
+    let args = ["installdeps", "Acme::UPT::Goal"];
+    let ran = mirror.run_with("deps", &config, &args, &[]);
+    assert_eq!(ran.steps("Dep").last(), Some(&"install"), "{}", ran.show());
+    let dir = local_dist(mirror.tmp.path(), &reported_dists()[1]);
+    let dir = format!("{}/", dir.display());
+    let ran = mirror.run_with("local", &config, &["test", &dir], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(testers.grades().is_empty(), "{}", ran.show());
+}
+
+#[test]
+fn reports_have_the_grade_of_how_it_ended() {
+    let Some(mirror) = TestMirror::new("report-grades", &reported_dists()) else {
+        return;
+    };
+    for (leaf, code, expected, output) in [
+        ("Fails", 1, &["Fails fail"][..], "test"),
+        ("Untested", 0, &["Untested unknown"], "test"),
+        ("Dies", 1, &["Dies unknown"], "configure"),
+        ("Platform", 1, &["Platform na"], "configure"),
+        ("Quits", 1, &[], ""),
+        ("Newer", 1, &["Newer na"], "configure"),
+        ("Unbuilt", 1, &["Unbuilt unknown"], "build"),
+        ("Native", 0, &["Native pass"], "test"),
+        ("NativeNewer", 1, &["NativeNewer na"], "configure"),
+        // It did not get to be tested, and that says nothing about it.
+        ("NeedsFails", 1, &["Fails fail"], "test"),
+    ] {
+        let spec = format!("Acme::UPT::{leaf}");
+        let ran = mirror.run(leaf, &["install", "--save-report", &spec], &[]);
+        assert_eq!(ran.code, Some(code), "{leaf}: {}", ran.show());
+        assert_eq!(saved_grades(&ran), expected, "{leaf}: {}", ran.show());
+        for (_, saved) in saved_reports(&ran) {
+            let found = saved["report"]["result"]["output"].as_object().unwrap();
+            // It is the last one.
+            assert_eq!(
+                found.keys().next_back().unwrap(),
+                output,
+                "{leaf}: {found:?}"
+            );
+        }
+        // It ends like it would without a report.
+        let without = mirror.run(&format!("{leaf}-not"), &["install", &spec], &[]);
+        assert_eq!(without.code, ran.code, "{leaf}: {}", without.show());
+        assert_eq!(ran.installed(leaf), without.installed(leaf), "{leaf}");
+    }
+}
+
+#[test]
+fn a_report_has_what_it_takes_and_no_secrets() {
+    const TALKS: &[(&str, &str)] = &[(
+        "talks.t",
+        "print qq(1..1\\nok 1\\n);\n\
+         print STDERR qq(# $ENV{UPT_IT_TOKEN} at http://me:hunter22\\@example.com/\\n);\n",
+    )];
+    const NEEDS: &str = r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
+        "test":{"requires":{"Acme::UPT::Dep":"0.5"}},
+        "runtime":{"requires":{"strict":"0","perl":"5.006"}}}"#;
+    let dists = [
+        MockDist::new("Acme-UPT-Talks", "", NEEDS, TALKS),
+        MockDist::new("Acme-UPT-Dep", "", ONLY_EUMM, PASSING),
+    ];
+    let Some(mirror) = TestMirror::new("report-content", &dists) else {
+        return;
+    };
+    // It must not take any of these, which a new perl does not have.
+    let (_, install_base) = mirror.command(mirror.tmp.path(), "content", &["test", "x"], &[]);
+    for module in [
+        "CPAN/Reporter.pm",
+        "CPAN/Testers/Report.pm",
+        "Metabase/Fact.pm",
+        "Test/Reporter.pm",
+        "App/cpanminus/reporter.pm",
+        "JSON.pm",
+        "LWP/UserAgent.pm",
+    ] {
+        let path = install_base.join("lib/perl5").join(module);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "die 'not to be used';\n").unwrap();
+    }
+    let testers = Testers::new();
+    let env = [
+        ("UPT_IT_TOKEN", "s3cr3t-value"),
+        (
+            "PERL_UPT_IT",
+            "https://you:pa55w0rd@example.com/ s3cr3t-value",
+        ),
+        ("UPT_IT_UNRELATED", "unrelated-value"),
+        ("PERL_CPANM_OPT", "--mirror https://private.example/"),
+        ("AUTOMATED_TESTING", "1"),
+    ];
+    let config = testers.config("name = \"Me\"");
+    let args = ["test", "--report", "Acme::UPT::Talks"];
+    let ran = mirror.run_with("content", &config, &args, &env);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert_eq!(testers.grades(), ["Dep pass", "Talks pass"]);
+    assert!(
+        ran.stdout
+            .contains("Acme-UPT-Talks-1.00  report  PASS submitted (id-2)\n")
+    );
+
+    let sent = testers.got.lock().unwrap()[1].clone();
+    let (path, saved) = saved_reports(&ran).pop().unwrap();
+    let mut expected = saved["report"].clone();
+    expected["reporter"] = serde_json::json!({"name": "Me", "email": "me@example.com"});
+    assert_eq!(sent, expected);
+    // Who it is from is not for the file.
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("me@example.com"), "{text}");
+    for secret in [
+        "s3cr3t",
+        "hunter22",
+        "pa55w0rd",
+        "unrelated",
+        "private.example",
+    ] {
+        assert!(!text.contains(secret), "{secret}: {text}");
+        // The logs are only here.
+        let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+        assert_eq!(
+            log.contains(secret),
+            ["s3cr3t", "hunter22"].contains(&secret)
+        );
+    }
+    assert_eq!(saved["release"]["author"], "ACME");
+    assert_eq!(saved["release"]["archive"], "Acme-UPT-Talks-1.00.tar.gz");
+    let environment = &sent["environment"];
+    let perl = |code: &str| {
+        let out = Command::new("perl")
+            .args(["-MConfig", "-e", code])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let language = &environment["language"];
+    assert_eq!(language["version"], perl("printf '%vd', $^V"));
+    assert_eq!(language["archname"], perl("print $Config{archname}"));
+    assert_eq!(environment["system"]["osname"], perl("print $^O"));
+    let build = language["build"].as_str().unwrap();
+    assert!(build.contains("Summary of my perl5"), "{build}");
+    assert!(environment["toolchain"]["ExtUtils::MakeMaker"].is_string());
+    let variables = &environment["system"]["variables"];
+    assert_eq!(variables["AUTOMATED_TESTING"], "1");
+    assert_eq!(variables["PERL_UPT_IT"], "https://***@example.com/ ***");
+    assert_eq!(variables["NONINTERACTIVE_TESTING"], "1");
+    let prerequisites = sent["distribution"]["prerequisites"].as_array().unwrap();
+    let dep = prerequisites
+        .iter()
+        .find(|p| p["name"] == "Acme::UPT::Dep")
+        .unwrap();
+    assert_eq!(dep["phase"], "test_requires");
+    assert_eq!(
+        (&dep["need"], &dep["have"]),
+        (&"0.5".into(), &"1.00".into())
+    );
+    let result = &sent["result"];
+    assert_eq!(result["tests"], 1);
+    assert!(result["duration"].as_f64().unwrap() > 0.0);
+    let output = result["output"]["test"].as_str().unwrap();
+    assert!(
+        output.contains("# *** at http://***@example.com/"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_problem_with_reports_does_not_change_how_it_ends() {
+    let Some(mirror) = TestMirror::new("report-problems", &reported_dists()) else {
+        return;
+    };
+    let refused = "{\"errors\":[{\"message\":\"Bad\",\"path\":\"/report\"}]}";
+    for (n, (answer, message)) in [
+        (
+            Answer::Status("400 Bad Request", refused),
+            "HTTP 400: Bad (/report)",
+        ),
+        (Answer::Status("503 Unavailable", "<html>"), "HTTP 503"),
+        (Answer::HangUp, "it may have arrived or not"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let testers = Testers::new();
+        *testers.answers.lock().unwrap() = vec![answer; 2];
+        let args = ["install", "--report", "Acme::UPT::Goal"];
+        let ran = mirror.run_with(&format!("p{n}"), &testers.config(""), &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(ran.installed("Goal") && ran.installed("Dep"));
+        assert!(ran.stderr.contains(message), "{}", ran.show());
+        assert!(!ran.stdout.contains("submitted"), "{}", ran.show());
+        // They are still there, for another time.
+        assert_eq!(saved_grades(&ran), ["Dep pass", "Goal pass"]);
+        let again = mirror.submit(&testers.config(""), &[&ran.run_dir]);
+        assert_eq!(again.code, Some(0), "{}", again.show());
+        assert_eq!(again.stdout.matches(": submitted (id-").count(), 2);
+        // Only then can it be there already.
+        let twice = again.stderr.contains("may be there twice");
+        assert_eq!(twice, n > 0, "{}", again.show());
+    }
+    // Nobody is there, or it is not known who this is.
+    let nobody =
+        "[cpantesters]\nemail = \"me@example.com\"\napi-base-url = \"http://127.0.0.1:1/\"";
+    for (tag, config, message) in [
+        ("nobody", nobody, "was not submitted"),
+        (
+            "unknown",
+            "",
+            "only saved, and not submitted: `email` is not set",
+        ),
+    ] {
+        let args = ["test", "--report", "Acme::UPT::Dep"];
+        let ran = mirror.run_with(tag, config, &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(ran.stderr.contains(message), "{}", ran.show());
+        assert_eq!(saved_grades(&ran), ["Dep pass"], "{}", ran.show());
+        // It was not sent, so there is nothing to warn about.
+        let receipts = names_in(&ran.run_dir);
+        assert!(!receipts.iter().any(|name| name.contains("submission")));
+    }
+}
+
+#[test]
+fn saved_reports_can_be_submitted_later() {
+    let Some(mirror) = TestMirror::new("report-later", &reported_dists()) else {
+        return;
+    };
+    let testers = Testers::new();
+    let config = testers.config("");
+    let args = ["test", "--save-report", "Acme::UPT::Goal"];
+    let ran = mirror.run_with("later", &config, &args, &[("PERL_UPT_IT", "then")]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(testers.grades().is_empty());
+    let saved = saved_reports(&ran);
+    let texts: Vec<Vec<u8>> = saved
+        .iter()
+        .map(|(p, _)| std::fs::read(p).unwrap())
+        .collect();
+    let (dep, goal) = (&saved[0].0, &saved[1].0);
+    let line = format!(
+        "Acme-UPT-Dep-1.00  report  PASS saved in {}\n",
+        dep.display()
+    );
+    assert!(ran.stdout.contains(&line), "{}", ran.show());
+
+    // What is wrong with others does not matter for these.
+    let broken = mirror.tmp.path().join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    let mut bad = Vec::new();
+    for (name, change) in [
+        ("grade", ("\"pass\"", "\"great\"")),
+        ("version", ("\"version\": 1,", "\"version\": 2,")),
+        ("format", ("upt-cpantesters-report", "other")),
+        ("extra", ("\"created\"", "\"token\": \"x\",\n\"created\"")),
+        (
+            "release",
+            (
+                "\"distribution\": \"Acme-UPT-Dep\"",
+                "\"distribution\": \"Moose\"",
+            ),
+        ),
+        ("json", ("{", "[")),
+    ] {
+        let text = String::from_utf8(texts[0].clone()).unwrap();
+        assert!(text.contains(change.0), "{name}");
+        let path = broken.join(format!("{name}.json"));
+        std::fs::write(&path, text.replacen(change.0, change.1, 1)).unwrap();
+        bad.push(path);
+    }
+    bad.push(broken.join("missing.json"));
+    bad.push(broken);
+    let refused = Answer::Status("400 Bad Request", "{}");
+    *testers.answers.lock().unwrap() = vec![Answer::Accept, refused];
+    let mut paths: Vec<&Path> = bad.iter().map(PathBuf::as_path).collect();
+    paths.insert(1, dep);
+    paths.push(&ran.run_dir);
+    let sent = mirror.submit(&config, &paths);
+    assert_eq!(sent.code, Some(1), "{}", sent.show());
+    for path in &bad {
+        let line = format!("{}: ", path.display());
+        assert!(sent.stderr.contains(&line), "{}", sent.show());
+    }
+    let line = format!("{}: submitted (id-1)\n", dep.display());
+    assert!(sent.stdout.contains(&line), "{}", sent.show());
+    // It is in the directory, too.
+    let line = format!("{}: skipped, was submitted before (id-1)\n", dep.display());
+    assert!(sent.stdout.contains(&line), "{}", sent.show());
+    let line = format!("{}: not submitted: ", goal.display());
+    assert!(sent.stderr.contains(&line), "{}", sent.show());
+    assert_eq!(testers.grades(), ["Dep pass", "Goal pass"]);
+
+    // Only the other one is left, and then none are.
+    for _ in 0..2 {
+        let sent = mirror.submit(&config, &[&ran.run_dir]);
+        assert_eq!(sent.code, Some(0), "{}", sent.show());
+        assert_eq!(testers.grades(), ["Dep pass", "Goal pass", "Goal pass"]);
+    }
+    // They are what they were, and not from here and now.
+    for ((path, saved), text) in saved.iter().zip(&texts) {
+        assert_eq!(&std::fs::read(path).unwrap(), text);
+        let got = testers.got.lock().unwrap();
+        let mut last = got
+            .iter()
+            .rfind(|r| grade(r) == grade(&saved["report"]))
+            .unwrap()
+            .clone();
+        last.as_object_mut().unwrap().remove("reporter");
+        assert_eq!(last, saved["report"]);
+        assert_eq!(
+            last["environment"]["system"]["variables"]["PERL_UPT_IT"],
+            "then"
+        );
+    }
+
+    let sent = mirror.submit("", &[&ran.run_dir]);
+    assert_eq!(sent.code, Some(1), "{}", sent.show());
+    assert!(
+        sent.stderr.contains("`email` is not set"),
+        "{}",
+        sent.show()
+    );
+}
+
+#[test]
+fn a_release_is_only_reported_once_for_the_same_grade() {
+    let Some(mirror) = TestMirror::new("report-once", &reported_dists()) else {
+        return;
+    };
+    // It is tested for its own sake, and to be installed for the other.
+    let testers = Testers::new();
+    let args = ["test", "--report", "Acme::UPT::Dep", "Acme::UPT::Goal"];
+    let ran = mirror.run_with("once", &testers.config(""), &args, &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let tested = ran.stdout.matches("Acme-UPT-Dep-1.00  test  ok\n").count();
+    assert_eq!(tested, 2, "{}", ran.show());
+    assert_eq!(
+        testers.grades(),
+        ["Dep pass", "Goal pass"],
+        "{}",
+        ran.show()
+    );
 }

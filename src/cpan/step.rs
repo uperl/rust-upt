@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use cpan_distribution_build::{BuildTool, Dependencies, Distribution};
@@ -67,6 +68,8 @@ pub(super) struct Outcome {
     pub output: String,
     /// What to add to the message if it failed.
     pub hint: &'static str,
+    /// How long it took.
+    pub seconds: f64,
 }
 
 /// The logs that a distribution's steps are written to, and maybe the console.
@@ -155,18 +158,13 @@ impl Logs {
         let mut tee = Tee::new([&self.own, &self.run], self.publish(), self.mode.verbose)?;
         tee.write(format!("===== {}  {step} =====\n", self.name).as_bytes());
         let mut before = String::new();
+        let started = Instant::now();
         let command = prepare(&mut before);
         tee.write(before.as_bytes());
         let ran = command
             .and_then(|command| match command {
                 Some(mut command) => {
-                    self.mode.apply(&mut command);
-                    if let Some(bin) = &self.bin {
-                        let path = std::env::var_os("PATH").unwrap_or_default();
-                        let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
-                        let path = std::env::join_paths(dirs).context("adding to the PATH")?;
-                        command.env("PATH", path);
-                    }
+                    self.prepare_environment(&mut command)?;
                     execute(command, &mut tee)
                 }
                 None => Ok((ExitStatus::default(), Vec::new())),
@@ -186,7 +184,20 @@ impl Logs {
             status,
             output: before + &String::from_utf8_lossy(&output),
             hint,
+            seconds: started.elapsed().as_secs_f64(),
         })
+    }
+
+    /// Have `command` run with the environment that the steps have.
+    pub fn prepare_environment(&self, command: &mut Command) -> Result<()> {
+        self.mode.apply(command);
+        if let Some(bin) = &self.bin {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
+            let path = std::env::join_paths(dirs).context("adding to the PATH")?;
+            command.env("PATH", path);
+        }
+        Ok(())
     }
 
     /// Add a `line` that is not from the output of a step to the logs.

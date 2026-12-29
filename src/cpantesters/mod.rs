@@ -10,8 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs;
-use std::io::{ErrorKind, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -216,9 +216,10 @@ impl Saved {
         }
     }
 
-    /// Read the one in the file at `path`, and check it.
-    fn load(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path).context("reading it")?;
+    /// Read the one in `file`, and check it.
+    fn load(file: &mut File) -> Result<Self> {
+        let mut text = String::new();
+        file.read_to_string(&mut text).context("reading it")?;
         let value: Value = serde_json::from_str(&text).context("it is not valid JSON")?;
         ensure!(
             value.get("format").and_then(Value::as_str) == Some(FORMAT),
@@ -475,12 +476,32 @@ fn write_receipt(path: &Path, status: Status, id: Option<String>) -> Result<()> 
     fs::rename(&new, path).with_context(|| format!("writing {}", path.display()))
 }
 
+/// Open the report at `path`, and lock it for as long as the file is open. Another process
+/// that submits it has to be done before that.
+fn open_locked(path: &Path) -> Result<File> {
+    let file = File::open(path).context("opening it")?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(err)) => return Err(err).context("locking it"),
+    }
+    eprintln!(
+        "{}: waiting for another process that submits it",
+        path.display()
+    );
+    file.lock().context("locking it")?;
+    Ok(file)
+}
+
 /// Send the report in the file at `path`, unless that was done before. The file is left
 /// as it is.
 pub async fn submit(reporter: &Reporter, path: &Path) -> Result<Submitted> {
-    let saved = Saved::load(path)?;
     // The one for the file itself, whatever leads to it.
     let real = fs::canonicalize(path).context("finding it")?;
+    // From before it looks for the receipt until that says what became of it, so that only
+    // one process at a time does this.
+    let mut file = open_locked(&real)?;
+    let saved = Saved::load(&mut file)?;
     let receipt = receipt_path(&real);
     let before = read_receipt(&receipt)?;
     if let Some(Receipt {
@@ -501,7 +522,7 @@ pub async fn submit(reporter: &Reporter, path: &Path) -> Result<Submitted> {
     // Before it is sent, so that nothing that happens then can lead to a second one
     // without a warning.
     write_receipt(&receipt, Status::Unconfirmed, None)?;
-    match reporter.send(&payload).await {
+    let result = match reporter.send(&payload).await {
         Ok(id) => {
             write_receipt(&receipt, Status::Submitted, id.clone())
                 .context("it was submitted, but that could not be recorded")?;
@@ -517,7 +538,10 @@ pub async fn submit(reporter: &Reporter, path: &Path) -> Result<Submitted> {
             }
             Err(error)
         }
-    }
+    };
+    // This ends the lock.
+    drop(file);
+    result
 }
 
 /// The `cpantesters` command line as a clap [`clap::Command`], for `upt completions`.

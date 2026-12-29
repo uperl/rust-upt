@@ -460,6 +460,8 @@ upt cpantesters submit ~/.cache/upt/cpan/latest
   It is checked first, and left as it is.
 * What became of it is in `<dist>-<version>.report.submission.json` next to it, with the ID
   that CPAN Testers gave it. One that was submitted is skipped from then on.
+* A report is locked while it is sent. Another `upt` that is to send the same one waits, and
+  then skips it.
 * CPAN Testers does not notice duplicates. If there was no answer, the report may have
   arrived or not. It is not taken for submitted then, and there is a warning when it is
   sent again.

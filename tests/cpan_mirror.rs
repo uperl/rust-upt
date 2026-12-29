@@ -4428,6 +4428,9 @@ enum Answer {
     Status(&'static str, &'static str),
     /// It takes the report, but there is no answer.
     HangUp,
+    /// The same as these, but only after a while.
+    AcceptLate,
+    HangUpLate,
 }
 
 /// A mock CPAN Testers.
@@ -4470,14 +4473,19 @@ impl Testers {
                     true => Answer::Accept,
                     false => answers.remove(0),
                 };
+                if matches!(answer, Answer::AcceptLate | Answer::HangUpLate) {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                }
                 let id = format!("{{\"id\":\"id-{}\"}}", got.len());
                 let json = "application/json";
                 match answer {
-                    Answer::Accept => respond(&mut stream, "201 Created", json, id.as_bytes()),
+                    Answer::Accept | Answer::AcceptLate => {
+                        respond(&mut stream, "201 Created", json, id.as_bytes())
+                    }
                     Answer::Status(status, body) => {
                         respond(&mut stream, status, json, body.as_bytes());
                     }
-                    Answer::HangUp => {}
+                    Answer::HangUp | Answer::HangUpLate => {}
                 }
             }
         });
@@ -5057,4 +5065,45 @@ fn what_an_overlay_added_is_not_reported() {
         assert_eq!(sent.code, Some(1), "{}", sent.show());
     }
     assert_eq!(testers.grades(), ["Goal pass"]);
+}
+
+#[test]
+fn only_one_process_at_a_time_submits_a_report() {
+    let Some(mirror) = TestMirror::new("report-lock", &reported_dists()) else {
+        return;
+    };
+    for (n, (first, sent)) in [(Answer::AcceptLate, 1), (Answer::HangUpLate, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let testers = Testers::new();
+        *testers.answers.lock().unwrap() = vec![first];
+        let config = testers.config("");
+        let args = ["test", "--save-report", "Acme::UPT::Dep"];
+        let ran = mirror.run_with(&format!("lock{n}"), &config, &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        let report = saved_reports(&ran).pop().unwrap().0;
+        // By another name, and all in the directory: it is the same one.
+        let paths = [report.as_path(), &ran.run_dir, &report, &ran.run_dir];
+        let all: Vec<Ran> = std::thread::scope(|scope| {
+            let (mirror, config) = (&mirror, &config);
+            let all = paths.map(|path| scope.spawn(move || mirror.submit(config, &[path])));
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        let show = || all.iter().map(Ran::show).collect::<String>();
+        assert_eq!(testers.grades().len(), sent, "{}", show());
+        let count = |text: &str| all.iter().filter(|ran| ran.stdout.contains(text)).count();
+        assert_eq!(count(": submitted (id-"), 1, "{}", show());
+        assert_eq!(
+            count(": skipped, was submitted before"),
+            4 - sent,
+            "{}",
+            show()
+        );
+        // The next one tries again after there was no answer, like it would later.
+        let has = |text: &str| all.iter().filter(|ran| ran.stderr.contains(text)).count();
+        assert_eq!(has("it may have arrived or not"), sent - 1, "{}", show());
+        assert_eq!(has("may be there twice now"), sent - 1, "{}", show());
+        assert!(has("waiting for another process") > 0, "{}", show());
+    }
 }

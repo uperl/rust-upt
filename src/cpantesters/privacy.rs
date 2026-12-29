@@ -3,51 +3,148 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use regex::Regex;
 
 const HIDDEN: &str = "***";
 
-/// The environment variables in a report, which are those in one of `CPAN::Reporter`.
-static WANTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        "HARNESS|LC_|PERL|_TEST|^(?:CCFLAGS|COMSPEC|INCLUDE|INSTALL_BASE|LANG|LANGUAGE|\
-         LD_LIBRARY_PATH|LDFLAGS|LIB|NON_INTERACTIVE|NUMBER_OF_PROCESSORS|PATH|PREFIX|\
-         PROCESSOR_IDENTIFIER|SHELL|TERM|TEMP|TMPDIR)$",
-    )
-    .unwrap()
-});
+/// The environment variables in a report: those that can make a difference to perl, or to
+/// how something is configured, built or tested. Any other can be about anything, whatever
+/// it is called.
+const WANTED: &[&str] = &[
+    // For perl.
+    "PERL",
+    "PERL5LIB",
+    "PERL5OPT",
+    "PERL5SHELL",
+    "PERLIO",
+    "PERLLIB",
+    "PERL_BADLANG",
+    "PERL_DESTRUCT_LEVEL",
+    "PERL_DL_NONLAZY",
+    "PERL_HASH_SEED",
+    "PERL_PERTURB_KEYS",
+    "PERL_RAND_SEED",
+    "PERL_SIGNALS",
+    "PERL_SKIP_LOCALE_INIT",
+    "PERL_UNICODE",
+    "PERL_USE_UNSAFE_INC",
+    // For what builds with it, and where that goes.
+    "INSTALL_BASE",
+    "PERL_AUTOINSTALL",
+    "PERL_EXTUTILS_AUTOINSTALL",
+    "PERL_LOCAL_LIB_ROOT",
+    "PERL_MB_OPT",
+    "PERL_MM_OPT",
+    "PERL_MM_SHEBANG",
+    "PERL_MM_USE_DEFAULT",
+    "PERLBREW_PERL",
+    "PERLBREW_ROOT",
+    "PERLBREW_VERSION",
+    "PLENV_ROOT",
+    "PLENV_VERSION",
+    "PREFIX",
+    "PUREPERL_ONLY",
+    // For tests.
+    "AUTHOR_TESTING",
+    "AUTOMATED_TESTING",
+    "EXTENDED_TESTING",
+    "NO_NETWORK_TESTING",
+    "NONINTERACTIVE_TESTING",
+    "NON_INTERACTIVE",
+    "RELEASE_TESTING",
+    "SMOKE_TESTING",
+    "HARNESS_ACTIVE",
+    "HARNESS_IGNORE_EXIT",
+    "HARNESS_NOTTY",
+    "HARNESS_OPTIONS",
+    "HARNESS_PERL",
+    "HARNESS_PERL_SWITCHES",
+    "HARNESS_SUBCLASS",
+    "HARNESS_TIMER",
+    "HARNESS_VERBOSE",
+    "HARNESS_VERSION",
+    "TEST_FILES",
+    "TEST_JOBS",
+    "TEST_VERBOSE",
+    // For compilers and `make`.
+    "CC",
+    "CCFLAGS",
+    "CFLAGS",
+    "CPPFLAGS",
+    "CXX",
+    "CXXFLAGS",
+    "INCLUDE",
+    "LD",
+    "LDFLAGS",
+    "LD_LIBRARY_PATH",
+    "LIB",
+    "MAKE",
+    "MAKEFLAGS",
+    // For everything.
+    "COMSPEC",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "NUMBER_OF_PROCESSORS",
+    "PATH",
+    "PROCESSOR_IDENTIFIER",
+    "SHELL",
+    "TEMP",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+];
 
-/// The names of environment variables that have something secret.
+/// The names of environment variables that have something secret, wherever that shows up.
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        "(?i)TOKEN|SECRET|PASSW|PASSPHRASE|CREDENTIAL|API_?KEY|(?:^|_)(?:KEY|PASS|AUTH|PAT)(?:_|$)",
+        "(?i)TOKEN|SECRET|PASSW|PASSPHRASE|PASSCODE|CREDENTIAL|COOKIE|SESSION_?(?:ID|KEY)|SESSID|\
+         AUTHORIZATION|BEARER|API_?KEY|(?:^|_)(?:KEY|PASS|AUTH|PAT|JWT|CREDS)(?:_|$)|_PWD$",
     )
     .unwrap()
 });
 
-/// The settings of CPAN clients. They make no difference to a build, but can have the
-/// address of a mirror that is not public.
-static CLIENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new("^PERL_(?:CPANM|CPANPLUS|CPAN|CARTON|CPM|CPANFILE)_").unwrap());
-
-/// Whether the environment variable `name` is not for a report, even if it has `PERL` in its
-/// name. `perl -V` would show those.
-pub fn is_private(name: &str) -> bool {
-    SECRET.is_match(name) || CLIENT.is_match(name)
+/// Whether the environment variable `name` is for a report.
+pub fn is_wanted(name: &str) -> bool {
+    // They are not case-sensitive there.
+    let upper = cfg!(windows).then(|| name.to_uppercase());
+    WANTED.contains(&upper.as_deref().unwrap_or(name))
 }
 
 static USERINFO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#'"<>]*@"#).unwrap());
 
-static HEADER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?im)\b((?:proxy-)?authorization\s*[:=]\s*)\S.*$").unwrap());
-
-static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
+/// The rest of the line of a header, as a trace of HTTP requests has them.
+static HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b([a-z0-9_-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|signature)["']?\s*=\s*)("[^"\n]*"|'[^'\n]*'|[^\s"'&;,<>]+)"#,
+        r"(?im)\b((?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-[a-z-]*(?:key|token|auth|secret|session))\s*[:=]\s*)[^\s:].*$",
     )
     .unwrap()
 });
+
+static BEARER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap());
+
+/// What a value that is secret is called, in code, JSON, a URL and so on.
+const KEY: &str = r#"(?i)\b([a-z0-9_-]*(?:password|passwd|passphrase|passcode|secret|token|cookie|session[_-]?(?:id|key)|sessid|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credentials?|signature)["']?"#;
+
+/// Such a name with a value.
+static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"{KEY}\s*(?:=>|=|:\s)\s*)("[^"\n]*"|'[^'\n]*'|[^\s"'&;,<>=:~][^\s"'&;,<>]*)"#
+    ))
+    .unwrap()
+});
+
+/// The same in JSON without spaces. Without a quote, it could be the name of a module.
+static ASSIGNED_JSON: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r#"{KEY}:)("[^"\n]*"|'[^'\n]*')"#)).unwrap());
 
 /// Hides what is secret in text.
 pub struct Filter {
@@ -73,20 +170,23 @@ impl Filter {
         for value in &self.values {
             text = text.replace(value, HIDDEN);
         }
-        let text = USERINFO.replace_all(&text, format!("${{1}}{HIDDEN}@"));
-        let text = HEADER.replace_all(&text, format!("${{1}}{HIDDEN}"));
-        let text = ASSIGNED.replace_all(&text, |found: &Captures| {
-            // `token = shift` is code, and not a value, but nobody misses that.
-            format!("{}{HIDDEN}", &found[1])
-        });
-        text.into_owned()
+        for regex in [&USERINFO, &HEADER, &BEARER, &ASSIGNED, &ASSIGNED_JSON] {
+            let end = if std::ptr::eq(regex, &USERINFO) {
+                "@"
+            } else {
+                ""
+            };
+            let hidden = regex.replace_all(&text, format!("${{1}}{HIDDEN}{end}"));
+            text = hidden.into_owned();
+        }
+        text
     }
 
     /// The part of the `environment` that belongs into a report.
     pub fn environment(&self, environment: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         environment
             .iter()
-            .filter(|(name, _)| WANTED.is_match(name) && !is_private(name))
+            .filter(|(name, _)| is_wanted(name))
             .map(|(name, value)| (name.clone(), self.text(value)))
             .collect()
     }
@@ -125,6 +225,27 @@ mod tests {
             ),
             ("?X-Amz-Signature=ff&x=1", "?X-Amz-Signature=***&x=1"),
             ("password='open sesame' x", "password=*** x"),
+            ("cookie=ab12; Path=/", "cookie=***"),
+            ("Authorization:Basic Zm9v", "Authorization:***"),
+            ("authorization=Basic Zm9v", "authorization=***"),
+            ("HTTP::Cookie::Jar is there", "HTTP::Cookie::Jar is there"),
+            ("> Cookie: a=b; c=d\n> Host: x", "> Cookie: ***\n> Host: x"),
+            ("Set-Cookie: a=b; HttpOnly", "Set-Cookie: ***"),
+            ("X-Auth-Token: ab12 cd", "X-Auth-Token: ***"),
+            ("with Bearer abcdef.123456", "with Bearer ***"),
+            ("PERL_SESSION_ID=ab12", "PERL_SESSION_ID=***"),
+            (
+                "{\"session_id\":\"ab12\",\"n\":1}",
+                "{\"session_id\":***,\"n\":1}",
+            ),
+            ("'api_key' => 'ab12',", "'api_key' => ***,"),
+            ("credentials: ab12", "credentials: ***"),
+            // These are about something else.
+            ("t/cookie.t .. ok", "t/cookie.t .. ok"),
+            ("ok 1 - token == 3", "ok 1 - token == 3"),
+            ("HTTP::Cookies 6.10", "HTTP::Cookies 6.10"),
+            ("cp lib/My/Secret.pm blib", "cp lib/My/Secret.pm blib"),
+            ("Foo::Token::Bar", "Foo::Token::Bar"),
             ("Foo::Token is up to date.", "Foo::Token is up to date."),
         ] {
             assert_eq!(filter.text(text), expected);
@@ -132,27 +253,65 @@ mod tests {
     }
 
     #[test]
+    fn what_is_called_like_a_secret_is_one() {
+        let hides = |name: &str| {
+            let filter = Filter::new(&environment(&[(name, "ab12cd34")]));
+            filter.text("x ab12cd34 y") == "x *** y"
+        };
+        for name in [
+            "PERL_API_COOKIE",
+            "PERL_SESSION_ID",
+            "PHPSESSID",
+            "INTEGRATION_TEST_COOKIE",
+            "HTTP_AUTHORIZATION",
+            "DB_PWD",
+            "MY_CREDS",
+            "github_token",
+        ] {
+            assert!(hides(name), "{name}");
+        }
+        for name in [
+            "PWD",
+            "OLDPWD",
+            "GIT_AUTHOR_NAME",
+            "XDG_SESSION_TYPE",
+            "DESKTOP_SESSION",
+            "KEYBOARD",
+        ] {
+            assert!(!hides(name), "{name}");
+        }
+    }
+
+    #[test]
     fn only_what_matters_of_the_environment_is_kept() {
-        let all = environment(&[
-            ("PERL5LIB", "/lib"),
-            ("PERL_CPANM_OPT", "--mirror https://private.example/"),
-            ("PERL_CARTON_MIRROR", "https://private.example/"),
-            ("PERL_MM_OPT", "X=https://me:pw@host/"),
-            ("PERL_API_TOKEN", "abc123xyz"),
-            ("AUTOMATED_TESTING", "1"),
-            ("PATH", "/bin:/abc123xyz"),
-            ("LC_ALL", "C"),
-            ("AWS_PROFILE", "work"),
-            ("HOME", "/home/me"),
-        ]);
-        let kept = Filter::new(&all).environment(&all);
-        let expected = environment(&[
+        let kept = [
             ("PERL5LIB", "/lib"),
             ("PERL_MM_OPT", "X=https://***@host/"),
             ("AUTOMATED_TESTING", "1"),
+            ("HARNESS_OPTIONS", "j4"),
             ("PATH", "/bin:/***"),
             ("LC_ALL", "C"),
-        ]);
-        assert_eq!(kept, expected);
+        ];
+        let mut all = environment(&kept);
+        all.extend(environment(&[
+            ("PERL_MM_OPT", "X=https://me:pw@host/"),
+            ("PATH", "/bin:/abc123xyz"),
+            ("PERL_API_TOKEN", "abc123xyz"),
+            ("PERL_API_COOKIE", "a"),
+            ("PERL_SESSION_ID", "b"),
+            ("PERL_CPANM_OPT", "--mirror https://private.example/"),
+            ("PERL_WHATEVER", "c"),
+            ("MY_HARNESS", "d"),
+            ("INTEGRATION_TEST_COOKIE", "e"),
+            ("INTEGRATION_TEST_HOST", "private.example"),
+            ("LC_PRIVATE", "f"),
+            ("AWS_PROFILE", "work"),
+            ("HOME", "/home/me"),
+        ]));
+        assert_eq!(Filter::new(&all).environment(&all), environment(&kept));
+        // None of these would be there if it is.
+        for name in WANTED {
+            assert!(!SECRET.is_match(name), "{name}");
+        }
     }
 }

@@ -4718,7 +4718,8 @@ fn a_report_has_what_it_takes_and_no_secrets() {
     const TALKS: &[(&str, &str)] = &[(
         "talks.t",
         "print qq(1..1\\nok 1\\n);\n\
-         print STDERR qq(# $ENV{UPT_IT_TOKEN} at http://me:hunter22\\@example.com/\\n);\n",
+         print STDERR qq(# $ENV{UPT_IT_TOKEN} at http://me:hunter22\\@example.com/\\n);\n\
+         print STDERR qq(# $ENV{PERL_SESSION_ID}, Cookie: id=ch0c0late\\n);\n",
     )];
     const NEEDS: &str = r#"{"configure":{"requires":{"ExtUtils::MakeMaker":"0"}},
         "test":{"requires":{"Acme::UPT::Dep":"0.5"}},
@@ -4749,9 +4750,13 @@ fn a_report_has_what_it_takes_and_no_secrets() {
     let env = [
         ("UPT_IT_TOKEN", "s3cr3t-value"),
         (
-            "PERL_UPT_IT",
+            "PERL_MM_SHEBANG",
             "https://you:pa55w0rd@example.com/ s3cr3t-value",
         ),
+        ("PERL_API_COOKIE", "c00kie-value"),
+        ("PERL_SESSION_ID", "sess10n-value"),
+        ("INTEGRATION_TEST_COOKIE", "t3st-value"),
+        ("PERL_UPT_IT", "arbitrary-value"),
         ("UPT_IT_UNRELATED", "unrelated-value"),
         ("PERL_CPANM_OPT", "--mirror https://private.example/"),
         ("AUTOMATED_TESTING", "1"),
@@ -4774,20 +4779,22 @@ fn a_report_has_what_it_takes_and_no_secrets() {
     // Who it is from is not for the file.
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("me@example.com"), "{text}");
-    for secret in [
-        "s3cr3t",
-        "hunter22",
-        "pa55w0rd",
-        "unrelated",
-        "private.example",
+    let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+    for (secret, is_logged) in [
+        ("s3cr3t", true),
+        ("hunter22", true),
+        ("sess10n", true),
+        ("ch0c0late", true),
+        ("pa55w0rd", false),
+        ("c00kie", false),
+        ("t3st-value", false),
+        ("arbitrary", false),
+        ("unrelated", false),
+        ("private.example", false),
     ] {
         assert!(!text.contains(secret), "{secret}: {text}");
         // The logs are only here.
-        let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
-        assert_eq!(
-            log.contains(secret),
-            ["s3cr3t", "hunter22"].contains(&secret)
-        );
+        assert_eq!(log.contains(secret), is_logged, "{secret}");
     }
     assert_eq!(saved["release"]["author"], "ACME");
     assert_eq!(saved["release"]["archive"], "Acme-UPT-Talks-1.00.tar.gz");
@@ -4808,7 +4815,7 @@ fn a_report_has_what_it_takes_and_no_secrets() {
     assert!(environment["toolchain"]["ExtUtils::MakeMaker"].is_string());
     let variables = &environment["system"]["variables"];
     assert_eq!(variables["AUTOMATED_TESTING"], "1");
-    assert_eq!(variables["PERL_UPT_IT"], "https://***@example.com/ ***");
+    assert_eq!(variables["PERL_MM_SHEBANG"], "https://***@example.com/ ***");
     assert_eq!(variables["NONINTERACTIVE_TESTING"], "1");
     let prerequisites = sent["distribution"]["prerequisites"].as_array().unwrap();
     let dep = prerequisites
@@ -4894,7 +4901,7 @@ fn saved_reports_can_be_submitted_later() {
     let testers = Testers::new();
     let config = testers.config("");
     let args = ["test", "--save-report", "Acme::UPT::Goal"];
-    let ran = mirror.run_with("later", &config, &args, &[("PERL_UPT_IT", "then")]);
+    let ran = mirror.run_with("later", &config, &args, &[("SMOKE_TESTING", "then")]);
     assert_eq!(ran.code, Some(0), "{}", ran.show());
     assert!(testers.grades().is_empty());
     let saved = saved_reports(&ran);
@@ -4973,7 +4980,7 @@ fn saved_reports_can_be_submitted_later() {
         last.as_object_mut().unwrap().remove("reporter");
         assert_eq!(last, saved["report"]);
         assert_eq!(
-            last["environment"]["system"]["variables"]["PERL_UPT_IT"],
+            last["environment"]["system"]["variables"]["SMOKE_TESTING"],
             "then"
         );
     }

@@ -327,11 +327,10 @@ once in a run.
 
 Each report is saved in the run directory as `<dist>-<version>.report.json`, whether or not
 it is sent. It has the output of the steps, `perl -V`, the versions of the prerequisites
-and of common tools, and the environment variables that matter to a build, such as `PATH`
-and those with `PERL` in their name, but not the settings of other CPAN clients, such as
-`PERL_CPANM_OPT`. What looks like a password or token is replaced with
-`***`: the values of environment variables that are called like one, those in URLs, and
-the like. That cannot find everything, and **paths are left as they are, which can have
+and of common tools, and the environment variables from a fixed list that matter to a
+build, such as `PATH`, `PERL5LIB` and `AUTOMATED_TESTING`. What looks like a password,
+token, cookie or session ID is replaced with `***`: the values of environment variables
+that are called like one, those in URLs and HTTP headers, and the like. That cannot find everything, and **paths are left as they are, which can have
 your user name in them**. Use `--save-report` to look first.
 
 Only the name and place of the archive tell that a release is from CPAN. There are no

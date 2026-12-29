@@ -17,7 +17,7 @@ use regex::Regex;
 use super::{Installer, Resolved, step};
 use crate::config::{CpanTesters, ReportMode};
 use crate::cpantesters::grade::{Step, Verdict, verdict};
-use crate::cpantesters::privacy::{Filter, is_private};
+use crate::cpantesters::privacy::{Filter, is_wanted};
 use crate::cpantesters::{
     self, Environment, Grade, Language, Output, Prerequisite, Release, Report, Reporter, Saved,
     Submitted, System, TestResult,
@@ -352,9 +352,10 @@ fn perl_info(dist: &Distribution, logs: &step::Logs) -> Result<PerlInfo> {
     let ask = |args: &[&str]| -> Result<String> {
         let mut command = dist.perl.perl_command();
         logs.prepare_environment(&mut command)?;
-        // It shows those that are about perl.
+        // It shows all that are called that.
         for (name, _) in std::env::vars_os() {
-            if is_private(&name.to_string_lossy()) {
+            let text = name.to_string_lossy();
+            if text.to_uppercase().starts_with("PERL") && !is_wanted(&text) {
                 command.env_remove(name);
             }
         }

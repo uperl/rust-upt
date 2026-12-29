@@ -5107,3 +5107,57 @@ fn only_one_process_at_a_time_submits_a_report() {
         assert!(has("waiting for another process") > 0, "{}", show());
     }
 }
+
+#[test]
+fn only_tests_that_are_run_count_for_the_grade() {
+    const ANOTHER: &str = "use ExtUtils::MakeMaker;\nWriteMakefile(NAME => 'Another');\n";
+    let dist = |name, files| MockDist::new(name, "", ONLY_EUMM, &[]).with_files(files);
+    let dists = [
+        dist("Acme-UPT-Example", &[("examples/Makefile.PL", ANOTHER)]),
+        // It is not even looked at that deep.
+        dist("Acme-UPT-Deep", &[("examples/one/Makefile.PL", ANOTHER)]),
+        dist(
+            "Acme-UPT-Part",
+            &[
+                ("Part/Makefile.PL", ANOTHER),
+                ("Part/t/ok.t", "print qq(1..1\\nok 1\\n);\n"),
+            ],
+        ),
+        dist(
+            "Acme-UPT-PartFails",
+            &[
+                ("Part/Makefile.PL", ANOTHER),
+                ("Part/t/no.t", "print qq(1..1\\nnot ok 1\\n);\n"),
+            ],
+        ),
+        dist(
+            "Acme-UPT-PartScript",
+            &[
+                ("Part/Makefile.PL", ANOTHER),
+                ("Part/test.pl", "print qq(fine\\n);\n"),
+            ],
+        ),
+        dist("Acme-UPT-Script", &[("test.pl", "print qq(fine\\n);\n")]),
+    ];
+    let Some(mirror) = TestMirror::new("report-nested", &dists) else {
+        return;
+    };
+    for (leaf, grade) in [
+        ("Example", "unknown"),
+        ("Deep", "unknown"),
+        ("Part", "pass"),
+        ("PartFails", "fail"),
+        ("PartScript", "pass"),
+        ("Script", "pass"),
+    ] {
+        let spec = format!("Acme::UPT::{leaf}");
+        let ran = mirror.run(leaf, &["test", "--save-report", &spec], &[]);
+        assert_eq!(
+            saved_grades(&ran),
+            [format!("{leaf} {grade}")],
+            "{}",
+            ran.show()
+        );
+        assert_eq!(ran.code, Some(i32::from(grade == "fail")), "{}", ran.show());
+    }
+}

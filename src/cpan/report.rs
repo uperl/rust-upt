@@ -6,7 +6,6 @@
 //! a warning.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 
@@ -146,7 +145,9 @@ impl Installer {
                 is_configured: is_native || is_configured(dist),
                 needs_other_perl,
                 is_incomplete,
-                only_status: !is_native && has_several_tests(dist),
+                has_test_script: !is_native
+                    && dist.build_tool == BuildTool::Eumm
+                    && dist.root.join("test.pl").is_file(),
             });
             (info, verdict)
         });
@@ -412,24 +413,6 @@ fn is_configured(dist: &Distribution) -> bool {
         BuildTool::ModuleBuild => "Build",
     };
     dist.root.join(script).is_file()
-}
-
-/// Whether `make test` can run several sets of tests, or one without a test harness.
-fn has_several_tests(dist: &Distribution) -> bool {
-    fn has_another(dir: &Path, is_top: bool) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return false;
-        };
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => name != "t" && has_another(&entry.path(), false),
-                _ => !is_top && name == "Makefile.PL",
-            }
-        })
-    }
-    dist.build_tool == BuildTool::Eumm
-        && (dist.root.join("test.pl").is_file() || has_another(&dist.root, true))
 }
 
 /// Whether the step was ended by a signal.

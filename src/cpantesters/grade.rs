@@ -45,8 +45,8 @@ pub struct Step<'a> {
     pub needs_other_perl: bool,
     /// Something that it needs for this is not there.
     pub is_incomplete: bool,
-    /// Only the exit status tells about the tests, as there can be several sets of them.
-    pub only_status: bool,
+    /// There is a `test.pl`, which runs without a test harness.
+    pub has_test_script: bool,
 }
 
 /// What to make of a step.
@@ -78,6 +78,8 @@ regex!(
     NO_TARGET,
     r"(?i)No rule to make target .?test\b|don't know how to make test\b"
 );
+// How `make` runs one, which can also be that of a distribution in a subdirectory.
+regex!(TEST_SCRIPT, r"(?m)blib\b.*\btest\.pl\s*$");
 regex!(
     SUMMARY,
     r"(?m)^(?:Result:\s+(?<result>[A-Z]+)|(?<pass>All tests successful)|(?<none>.?No tests defined|FAILED--no tests were run|FAILED--.*--no output)|(?<fail>Failed \d+/\d+ test|.*FAILED--Further testing stopped|.*Bailout called\.\s+Further testing stopped))"
@@ -91,26 +93,35 @@ fn is_wrong_perl(output: &str) -> bool {
         .any(|found| !output[..found.start()].ends_with("skipped: "))
 }
 
-/// The grade that the last summary of a test harness in `output` stands for.
+/// The grade that the summaries of test harnesses in `output` stand for: that of the last one
+/// that had tests. There can be several, since `make` also tests the distributions in
+/// subdirectories, and only some of these may have any.
 fn summary(output: &str) -> Option<Grade> {
-    let found = SUMMARY.captures_iter(output).last()?;
-    if let Some(result) = found.name("result") {
-        return match result.as_str() {
-            "PASS" => Some(Grade::Pass),
-            "NOTESTS" => Some(Grade::Unknown),
-            _ => Some(Grade::Fail),
-        };
-    }
-    Some(match (found.name("pass"), found.name("none")) {
-        (Some(_), _) => Grade::Pass,
-        (_, Some(_)) => Grade::Unknown,
-        _ => Grade::Fail,
+    let grades = SUMMARY.captures_iter(output).map(|found| {
+        if let Some(result) = found.name("result") {
+            return match result.as_str() {
+                "PASS" => Grade::Pass,
+                "NOTESTS" => Grade::Unknown,
+                _ => Grade::Fail,
+            };
+        }
+        match (found.name("pass"), found.name("none")) {
+            (Some(_), _) => Grade::Pass,
+            (_, Some(_)) => Grade::Unknown,
+            _ => Grade::Fail,
+        }
+    });
+    grades.reduce(|last, grade| match grade {
+        Grade::Unknown => last,
+        _ => grade,
     })
 }
 
 /// What `step` means for a report. A grade other than `UNKNOWN` or `NA` takes tests.
 pub fn verdict(step: &Step) -> Verdict {
     let is_test = step.step == "test";
+    // Only the exit status tells about that.
+    let has_script = step.has_test_script || TEST_SCRIPT.is_match(step.output);
     if step.success {
         if !is_test {
             // The way to say so is to stop without an error, and without a `Makefile`.
@@ -122,7 +133,7 @@ pub fn verdict(step: &Step) -> Verdict {
             }
             return Verdict::Continue;
         }
-        if step.only_status {
+        if has_script {
             return Verdict::Report(Grade::Pass);
         }
         match summary(step.output) {
@@ -145,7 +156,7 @@ pub fn verdict(step: &Step) -> Verdict {
         Verdict::Report(Grade::Unknown)
     } else if step.is_incomplete {
         Verdict::Discard("prerequisites are missing")
-    } else if is_test && summary(step.output) != Some(Grade::Unknown) {
+    } else if is_test && (has_script || summary(step.output) != Some(Grade::Unknown)) {
         Verdict::Report(Grade::Fail)
     } else {
         Verdict::Report(Grade::Unknown)
@@ -264,11 +275,37 @@ mod tests {
     }
 
     #[test]
-    fn only_the_status_counts_for_several_sets_of_tests() {
-        let several = Step {
-            only_status: true,
-            ..step("test", true, "No tests defined for Foo extension.\n")
-        };
-        assert_eq!(verdict(&several), Verdict::Report(Grade::Pass));
+    fn having_no_tests_only_counts_if_there_are_none_at_all() {
+        use Grade::{Fail, Pass, Unknown};
+        const NONE: &str = "No tests defined for Foo extension.\n";
+        const OK: &str = "All tests successful.\nResult: PASS\n";
+        const NOT_OK: &str = "Result: FAIL\nFailed 1/1 test programs. 1/1 subtests failed.\n";
+        const SCRIPT: &str =
+            "PERL_DL_NONLAZY=1 \"/usr/bin/perl\" \"-Iblib/lib\" \"-Iblib/arch\" test.pl\n";
+        for (success, output, grade) in [
+            (true, [NONE, NONE], Unknown),
+            (true, [NONE, OK], Pass),
+            (true, [OK, NONE], Pass),
+            (true, [NONE, SCRIPT], Pass),
+            (true, [SCRIPT, NONE], Pass),
+            (false, [NONE, NONE], Unknown),
+            (false, [NOT_OK, NONE], Fail),
+            (false, [OK, NOT_OK], Fail),
+            (false, [SCRIPT, NONE], Fail),
+            // It is only mentioned.
+            (true, ["cp test.pl blib\n", NONE], Unknown),
+        ] {
+            let output = output.concat();
+            let found = verdict(&step("test", success, &output));
+            assert_eq!(found, Verdict::Report(grade), "{success} {output}");
+        }
+        // Even if `make` does not show that it runs it.
+        for (success, grade) in [(true, Pass), (false, Fail)] {
+            let script = Step {
+                has_test_script: true,
+                ..step("test", success, NONE)
+            };
+            assert_eq!(verdict(&script), Verdict::Report(grade));
+        }
     }
 }

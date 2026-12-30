@@ -20,9 +20,21 @@
 //!
 //! What was not there before is put in place at once, as that does not affect what the
 //! old index refers to, and the next run need not download it again. `CHECKSUMS` that
-//! replace others wait for the index: they need not have what the old one refers to.
+//! replace others wait for the index: they need not have what the old one refers to. So
+//! does an archive that is not the one that was accepted by that name before. It is only
+//! accepted together with `CHECKSUMS` that have it, and a run gets each of these only once,
+//! so these are the ones it was compared with.
 //! These files are not replaced atomically: see [`publish`] for what that means for who
 //! reads the mirror meanwhile.
+//!
+//! # Verifying
+//!
+//! A file whose size and modification time are as they were is normally not read again.
+//! `--verify` has all that the new index takes read, and compared with the checksum in the
+//! state. That tells whether a file is still the one that was accepted before, and not
+//! whether that was the right one. All of them count as [unverified](Known::UNVERIFIED) in
+//! the state until that is done, so if a run does not get to its end, or a damaged file
+//! cannot be replaced, the next one does not take them for good, even without `--verify`.
 //!
 //! # State
 //!
@@ -32,13 +44,14 @@
 //! added to the list before it is downloaded and leaves it after it is removed, so that
 //! one is not forgotten if a run does not get to its end.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -48,6 +61,7 @@ use cpan_packagedetails::PackageDetails;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 
 use crate::config::DEFAULT_MIRROR_BASE_URL;
@@ -109,6 +123,12 @@ struct Cli {
     /// the path of a local mirror.
     #[arg(long, value_name = "URL")]
     mirror_base_url: Option<String>,
+
+    /// Read all archives and CHECKSUMS that the new index takes, and not only those that
+    /// look changed, and replace the ones that are damaged. This compares them with what
+    /// was there before, and not with the CHECKSUMS.
+    #[arg(long, conflicts_with = "only")]
+    verify: bool,
 
     #[command(flatten)]
     pruning: Pruning,
@@ -193,7 +213,7 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
         .enable_all()
         .build()
         .context("starting the async runtime")?
-        .block_on(update(http, &upstream, &directory, cli.pruning))?;
+        .block_on(update(http, &upstream, &directory, cli.verify, cli.pruning))?;
     Ok(0)
 }
 
@@ -304,7 +324,8 @@ fn printable(url: &str) -> String {
 struct Known {
     size: u64,
     /// The file's modification time, in nanoseconds since the epoch. As long as
-    /// that and the size are the same, the file is not read to check it.
+    /// that and the size are the same, the file is not read to check it. It is
+    /// [`Self::UNVERIFIED`] if the file has to be.
     modified: u64,
     sha256: String,
 }
@@ -369,6 +390,23 @@ struct Update {
     archives: PathBuf,
     /// Where files are until they are complete.
     staging: PathBuf,
+    /// Tell which files are damaged (`--verify`).
+    verify: bool,
+    /// How many of them were, and were replaced.
+    repaired: AtomicUsize,
+    /// The upstream's `CHECKSUMS` that this run got, by their path. They can change there
+    /// meanwhile, but what one is used for has to go together.
+    snapshots: Mutex<HashMap<String, Arc<OnceCell<Vec<u8>>>>>,
+}
+
+/// A file that is to replace another one once everything is there.
+struct Replacement {
+    /// Under `authors/id/`.
+    path: String,
+    /// What is known of the new one.
+    known: Known,
+    /// Where it is until then.
+    staged: PathBuf,
 }
 
 /// Keep other runs away from the mirror in `directory`, until the result is dropped.
@@ -439,6 +477,7 @@ async fn update(
     http: reqwest::Client,
     upstream: &str,
     directory: &Path,
+    verify: bool,
     pruning: Pruning,
 ) -> Result<()> {
     let _lock = lock(directory, true)?;
@@ -472,6 +511,9 @@ async fn update(
         upstream: upstream.to_string(),
         archives: directory.join(ARCHIVES),
         staging,
+        verify,
+        repaired: AtomicUsize::new(0),
+        snapshots: Mutex::default(),
     });
     // Before any of them is touched, so that none is forgotten if this does not get to
     // its end. That includes those that somebody else put there.
@@ -481,21 +523,48 @@ async fn update(
     for path in &wanted.checksums {
         state.checksums.entry(path.clone()).or_default();
     }
+    if verify {
+        for (files, wanted) in [
+            (&mut state.archives, &wanted.archives),
+            (&mut state.checksums, &wanted.checksums),
+        ] {
+            let files = files.iter_mut().filter(|(path, _)| wanted.contains(*path));
+            for known in files.filter_map(|(_, known)| known.as_mut()) {
+                known.modified = Known::UNVERIFIED;
+            }
+        }
+    }
     state.save(&state_path)?;
     let got = get_archives(&update, &wanted.archives, &mut state).await;
     state.save(&state_path)?;
-    let archives = got?;
+    let (archives, new_archives) = got?;
 
     // --- 3. their checksums.
-    let got = get_checksums(&update, &wanted, &mut state).await;
+    let got = get_checksums(&update, &wanted, &new_archives, &mut state).await;
     state.save(&state_path)?;
-    let (checksums, mut files) = got?;
+    let (checksums, new_checksums) = got?;
 
-    // --- 4. put the index in place, and the checksums that have to wait for it.
+    // --- 4. put the index in place, and what has to wait for it.
+    let mut files: Vec<(String, PathBuf)> = (new_archives.iter().chain(&new_checksums))
+        .map(|new| (format!("{ARCHIVES}/{}", new.path), new.staged.clone()))
+        .collect();
     if fs::read(directory.join(INDEX)).ok().as_ref() != Some(&index) {
         files.push((INDEX.to_string(), new_index));
     }
     publish::publish(directory, &files)?;
+    // Not before that, or the state would be about files that may never get there.
+    for new in new_archives {
+        eprintln!(
+            "warning: {} was replaced with another file than it was before, which is what the \
+             upstream has now",
+            new.path
+        );
+        state.archives.insert(new.path, Some(new.known));
+    }
+    for new in new_checksums {
+        state.checksums.insert(new.path, Some(new.known));
+    }
+    state.save(&state_path)?;
 
     // --- 5. remove what it does not refer to.
     let pruned = prune(directory, &wanted, &mut state, pruning);
@@ -513,6 +582,10 @@ async fn update(
             got.done - got.downloaded,
             pruning.done()
         );
+    }
+    if verify {
+        let repaired = update.repaired.load(Ordering::Relaxed);
+        println!("verified: {repaired} damaged files were replaced");
     }
     pruned.finish(pruning)
 }
@@ -627,7 +700,7 @@ where
     }
     if failed > 0 {
         bail!(
-            "{} of {total} {what} are missing, so the index was not updated; \
+            "{} of {total} {what} are missing or damaged, so the index was not updated; \
              another run will go on from here",
             total - got.done,
         );
@@ -635,12 +708,14 @@ where
     Ok(got)
 }
 
-/// Make sure all that is `wanted` is there, and say so in `state`.
+/// Make sure all that is `wanted` is there, and say so in `state`. Also returns those that
+/// are not what was accepted before. They are not in place yet, and `state` is about the old
+/// ones until they are [published](publish::publish).
 async fn get_archives(
     update: &Arc<Update>,
     wanted: &BTreeSet<String>,
     state: &mut State,
-) -> Result<Got> {
+) -> Result<(Got, Vec<Replacement>)> {
     let known = |path: &String| state.archives.get(path).cloned().flatten();
     let items = wanted.iter().map(|path| (path.clone(), known(path)));
     let items = items.collect();
@@ -648,22 +723,39 @@ async fn get_archives(
         let update = Arc::clone(update);
         async move { update.archive(&path, known).await }
     };
-    get_all("archives", items, get, |path, known| {
-        state.archives.insert(path, Some(known));
+    let mut replace = Vec::new();
+    let got = get_all("archives", items, get, |path, (known, staged)| {
+        if let Some(staged) = staged {
+            replace.push(Replacement {
+                path,
+                known,
+                staged,
+            });
+        } else {
+            state.archives.insert(path, Some(known));
+        }
     })
-    .await
+    .await?;
+    Ok((got, replace))
 }
 
 /// Make sure that there are `CHECKSUMS` for all archives that are `wanted`, which are
-/// there already. Also returns the ones to replace, for [`publish::publish`].
+/// there already, or are among the `new_archives`. Also returns the ones to replace. Until
+/// they are [published](publish::publish), the `state` is about the old ones.
 async fn get_checksums(
     update: &Arc<Update>,
     wanted: &Wanted,
+    new_archives: &[Replacement],
     state: &mut State,
-) -> Result<(Got, Vec<(String, PathBuf)>)> {
+) -> Result<(Got, Vec<Replacement>)> {
+    let new_archives: HashMap<&String, &Known> = new_archives
+        .iter()
+        .map(|new| (&new.path, &new.known))
+        .collect();
     let mut archives: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for path in &wanted.archives {
-        if let Some(Some(known)) = state.archives.get(path) {
+        let old = state.archives.get(path).and_then(Option::as_ref);
+        if let Some(known) = new_archives.get(path).copied().or(old) {
             let name = path.rsplit('/').next().unwrap_or(path);
             let archive = (name.to_string(), known.sha256.clone());
             let checksums = checksums::path_for(path);
@@ -684,9 +776,14 @@ async fn get_checksums(
     let got = get_all("checksums", items, get, |path, new: Checksums| {
         unlisted.extend(new.unlisted.iter().map(|name| (path.clone(), name.clone())));
         if let Some(staged) = new.staged {
-            replace.push((format!("{ARCHIVES}/{path}"), staged));
+            replace.push(Replacement {
+                path,
+                known: new.known,
+                staged,
+            });
+        } else {
+            state.checksums.insert(path, Some(new.known));
         }
-        state.checksums.insert(path, Some(new.known));
     })
     .await?;
     unlisted.sort();
@@ -711,18 +808,62 @@ struct Checksums {
 
 impl Update {
     /// Make sure an archive is there. Returns what is now known of it, and its size if
-    /// it had to be downloaded.
-    async fn archive(&self, path: &str, known: Option<Known>) -> Result<(Known, Option<u64>)> {
+    /// it had to be downloaded. If it is not what was accepted before, it is left where it
+    /// was downloaded to, which is returned too.
+    async fn archive(
+        &self,
+        path: &str,
+        known: Option<Known>,
+    ) -> Result<((Known, Option<PathBuf>), Option<u64>)> {
         let file = self.archives.join(path);
-        if let Some(known) = intact(&file, known, check_archive) {
-            return Ok((known, None));
+        if let Some(known) = intact(&file, known.clone(), check_archive) {
+            return Ok(((known, None), None));
         }
+        let is_damaged = self.is_damaged(path, &file);
         let bytes = self.download(path, check_archive).await?;
+        let is_other = known.is_some_and(|k| k.sha256 != hex::encode(Sha256::digest(&bytes)));
+        if is_other {
+            self.corroborate(path, &bytes).await?;
+        }
         let (staged, known) = self.stage(path, &bytes)?;
+        if is_damaged {
+            self.repaired.fetch_add(1, Ordering::Relaxed);
+        }
+        let size = Some(known.size);
+        if is_other {
+            return Ok(((known, Some(staged)), size));
+        }
         create_dir_all(file.parent().unwrap())?;
         rename(&staged, &file)?;
-        let size = known.size;
-        Ok((known, Some(size)))
+        Ok(((known, None), size))
+    }
+
+    /// Fail unless the upstream's `CHECKSUMS` have the checksum of `bytes`, which it has for
+    /// the archive at `path`, but which are not what was accepted as that before. One of the
+    /// two could be damaged there. This is not about who made them.
+    async fn corroborate(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        let checksums = self
+            .snapshot(&checksums::path_for(path))
+            .await
+            .context("this is another file than before, and its checksum is not known")?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if checksums::digests(&checksums).get(name) != Some(&hex::encode(Sha256::digest(bytes))) {
+            bail!(
+                "this is another file than before, and does not have the checksum that the \
+                 upstream has for it"
+            );
+        }
+        Ok(())
+    }
+
+    /// The upstream's `CHECKSUMS` at `path`, which are the same for all of this run.
+    async fn snapshot(&self, path: &str) -> Result<Vec<u8>> {
+        let cell = {
+            let mut all = self.snapshots.lock().unwrap();
+            Arc::clone(all.entry(path.to_string()).or_default())
+        };
+        let get = || self.download(path, checksums::check);
+        cell.get_or_try_init(get).await.cloned()
     }
 
     /// Make sure that there is a `CHECKSUMS` file for these `archives`, by name and
@@ -744,6 +885,7 @@ impl Update {
         };
         let file = self.archives.join(path);
         let known = intact(&file, known, checksums::check);
+        let is_damaged = known.is_none() && self.is_damaged(path, &file);
         let present = known.and_then(|known| Some((known, fs::read(&file).ok()?)));
         if let Some((known, bytes)) = &present
             && unlisted(bytes).is_empty()
@@ -756,7 +898,7 @@ impl Update {
             return Ok((checksums, None));
         }
 
-        let bytes = self.download(path, checksums::check).await?;
+        let bytes = self.snapshot(path).await?;
         let size = Some(bytes.len() as u64);
         let unlisted = unlisted(&bytes);
         let (known, staged) = match present {
@@ -773,12 +915,24 @@ impl Update {
                 }
             }
         };
+        if is_damaged {
+            self.repaired.fetch_add(1, Ordering::Relaxed);
+        }
         let checksums = Checksums {
             known,
             staged,
             unlisted,
         };
         Ok((checksums, size))
+    }
+
+    /// With `--verify`, whether there is a `file`, which is not intact, and tell so.
+    fn is_damaged(&self, path: &str, file: &Path) -> bool {
+        let is_damaged = self.verify && fs::symlink_metadata(file).is_ok();
+        if is_damaged {
+            eprintln!("damaged: {path}");
+        }
+        is_damaged
     }
 
     /// Write what is to be at `path` to where it can be moved from.
@@ -810,6 +964,9 @@ impl Update {
 }
 
 impl Known {
+    /// Whatever time a file has, it is not taken for this.
+    const UNVERIFIED: u64 = u64::MAX;
+
     fn new(meta: &fs::Metadata, bytes: &[u8]) -> Self {
         Known {
             size: bytes.len() as u64,
@@ -835,7 +992,7 @@ fn intact(file: &Path, known: Option<Known>, check: fn(&[u8]) -> Result<()>) -> 
         if known.size != meta.len() {
             return None;
         }
-        if known.modified == modified(&meta) {
+        if known.modified != Known::UNVERIFIED && known.modified == modified(&meta) {
             return Some(known.clone());
         }
     }

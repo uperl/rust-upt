@@ -145,6 +145,7 @@ const OPTIONS: &[&str] = &[
     "dist",
     "directory",
     "prune-only",
+    "verify",
     "prune-dry-run",
     "prune-untracked",
     "tarball-dir",

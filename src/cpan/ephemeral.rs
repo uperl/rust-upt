@@ -119,14 +119,34 @@ impl Ephemeral {
         Ok((perl, dir.join("bin")))
     }
 
-    /// The distribution that `module` is found in, if that is one in here.
-    pub fn provider(&self, module: &str) -> Option<String> {
+    /// The modules in here, which are found before any other, and the distribution that each
+    /// is from.
+    pub fn providers(&self) -> HashMap<String, String> {
         let current = self.current.lock().unwrap();
-        let found = current.perl.module(module)?.path;
-        let file = found.strip_prefix(&current.dir).ok()?;
-        let mut all = current.installed.iter();
-        all.find(|(_, files)| files.iter().any(|f| f == file))
-            .map(|(name, _)| name.clone())
+        let lib = Path::new("lib/perl5");
+        let arch = current.perl.archname().map(|arch| lib.join(arch));
+        let module = |file: &Path| {
+            let arch = arch.as_ref().and_then(|arch| file.strip_prefix(arch).ok());
+            let file = arch.or_else(|| file.strip_prefix(lib).ok())?;
+            if file.extension()? != "pm" {
+                return None;
+            }
+            let file = file.with_extension("");
+            let parts: Option<Vec<&str>> = file.iter().map(|part| part.to_str()).collect();
+            Some(parts?.join("::"))
+        };
+        let mut found = HashMap::new();
+        for (name, files) in &current.installed {
+            for module in files.iter().filter_map(|file| module(file)) {
+                found.insert(module, name.clone());
+            }
+        }
+        found
+    }
+
+    /// Whether nothing was installed in here, or nothing that is still only here.
+    pub fn is_empty(&self) -> bool {
+        self.current.lock().unwrap().installed.is_empty()
     }
 
     /// How often something that was found in here was [installed for good](Self::keep).
@@ -278,9 +298,12 @@ mod tests {
         install("Foo/Two.pm");
         ephemeral.add("Foo-Two").unwrap();
         let before = is_found("Foo::One").unwrap();
-        assert_eq!(ephemeral.provider("Foo::One").as_deref(), Some("Foo-One"));
-        // This one is not in here.
-        assert_eq!(ephemeral.provider("strict"), None);
+        let providers = |modules: &[(&str, &str)]| -> HashMap<String, String> {
+            let all = modules.iter();
+            all.map(|(m, d)| (m.to_string(), d.to_string())).collect()
+        };
+        let both = providers(&[("Foo::One", "Foo-One"), ("Foo::Two", "Foo-Two")]);
+        assert_eq!(ephemeral.providers(), both);
 
         let hidden = BTreeSet::from(["Foo-One".to_string()]);
         let (view, _) = ephemeral.view(Place::Permanent, &hidden).unwrap();
@@ -295,6 +318,7 @@ mod tests {
         assert_eq!(ephemeral.number(), 1);
         assert_eq!(is_found("Foo::One"), None);
         assert!(is_found("Foo::Two").is_some());
+        assert_eq!(ephemeral.providers(), providers(&[("Foo::Two", "Foo-Two")]));
         assert!(before.is_file());
 
         // It goes on from there.

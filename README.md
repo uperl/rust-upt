@@ -264,6 +264,14 @@ after an error.
   temporarily, that version is installed to be kept too, so that nothing is built with one
   that is then removed. If the distribution that needs it does not allow that version, it
   is built without finding it instead, and it is an error if it needs it for that.
+* The same goes for what a runtime prerequisite needs at runtime in turn, and so on. If
+  something newer than what is installed was installed temporarily there, the build does not
+  find that. Only if the build itself takes the newer version, or what is installed is not
+  enough, is it installed to be kept. Nothing is replaced if something that is installed
+  does not allow the new version; if the build needs that anyway, it is an error.
+* What is installed needs what its `MYMETA.json` says, which `upt` and `cpanm` keep in
+  `.meta/` next to the modules. `upt` does not know what others need, such as those from the
+  packages of an operating system, and only looks at `requires` and `conflicts` there.
 * This goes by what each distribution declares. One that needs, say, the shared library
   of an `Alien` at runtime has to have that as a `runtime` prerequisite, and does not
   work afterwards if it does not.

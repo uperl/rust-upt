@@ -139,6 +139,7 @@ use sha2::{Digest, Sha256};
 use self::cpanfile::Cpanfile;
 use self::ephemeral::{Ephemeral, Place};
 use self::report::Reports;
+use self::shadows::{Decision, Shadows, Wanted};
 use crate::config::{CpanSource, ReportMode};
 
 mod cpanfile;
@@ -147,6 +148,7 @@ mod installed;
 mod metadata;
 mod pause;
 mod report;
+mod shadows;
 mod shell;
 mod static_install;
 mod step;
@@ -2211,7 +2213,8 @@ impl Installer {
         )
     }
 
-    /// Fail if what is needed to build something, `deps` without `conflicts`, is only there
+    /// Fail if what is needed to build something, `deps` without `conflicts`, and what these
+    /// need in turn, is only there
     /// for a build that finds the `hidden` distributions, and not in its `view`.
     fn check_hidden<'a>(
         &self,
@@ -2221,11 +2224,23 @@ impl Installer {
         deps: impl IntoIterator<Item = &'a Dependency>,
         conflicts: impl IntoIterator<Item = &'a Dependency>,
     ) -> Result<()> {
-        if hidden.is_empty() {
+        let Some(ephemeral) = self.ephemeral.as_ref().filter(|_| !hidden.is_empty()) else {
             return Ok(());
-        }
+        };
         let all = self.perl_in(Place::Ephemeral);
         let mut problems = BTreeSet::new();
+        let deps: Vec<&Dependency> = deps.into_iter().collect();
+        let shadows = Shadows::new(ephemeral, &self.perl);
+        let (transitive, _) = shadows.closure(deps.iter().copied(), Some(hidden));
+        for needed in transitive {
+            if !satisfied(view, &needed.dep) && satisfied(&all, &needed.dep) {
+                let dep = format_missing(std::slice::from_ref(&needed.dep));
+                problems.insert(format!(
+                    "{dep}, which {} needs, would be missing",
+                    needed.by
+                ));
+            }
+        }
         for dep in self.missing(view, deps.into_iter()) {
             if satisfied(&all, &dep) {
                 let dep = format_missing(std::slice::from_ref(&dep));
@@ -2244,8 +2259,8 @@ impl Installer {
         let hidden: Vec<&str> = hidden.iter().map(String::as_str).collect();
         let problems: Vec<String> = problems.into_iter().collect();
         bail!(
-            "{label} cannot be built: what it needs at runtime rules out the versions that were \
-             installed temporarily of {}, but without these, {}",
+            "{label} cannot be built: what is needed at runtime, by it or by what is installed, \
+             rules out the versions that were installed temporarily of {}, but without these, {}",
             hidden.join(", "),
             problems.join(", ")
         )
@@ -2365,17 +2380,18 @@ impl Installer {
     /// Have something that is built to be installed in `place` find the same as it will at
     /// runtime, for what it needs then: the `runtime` phase of `tree`. That may be satisfied
     /// by what is installed for good, but another version among what is temporary is found
-    /// first, and removed later.
+    /// first, and removed later. The same goes for what that needs in turn: see [`shadows`].
     ///
-    /// So that version is installed for good, too, unless `tree` does not allow it, or
-    /// something else in the same distribution. Returns
-    /// the distributions to hide from the build instead.
+    /// So a version that `tree` asks for is installed for good, too, unless something does
+    /// not allow it. Others are only if the build takes them, for which it needs the
+    /// prerequisites `build`. Returns the distributions to hide from the build instead.
     async fn settle(
         &self,
         client: &Client,
         label: &str,
         place: Place,
         tree: &Dependencies,
+        build: &[&Dependency],
     ) -> Result<BTreeSet<String>> {
         let mut hidden = BTreeSet::new();
         let Some(ephemeral) = &self.ephemeral else {
@@ -2394,40 +2410,35 @@ impl Installer {
             .chain(optional.map(|dep| (dep, false)))
             .filter(|(dep, _)| dep.module != "perl")
             .collect();
+        let wanted = Wanted {
+            runtime: &needed,
+            conflicts: &runtime.runtime.conflicts,
+            build,
+        };
         let mut tried = HashSet::new();
-        // Each one that is installed can bring others that are temporary.
+        // Each one that is installed can bring others that are temporary, and can need others
+        // than the one before.
         loop {
-            let perl = ephemeral.perl(place);
-            let conflicts = runtime.runtime.conflicts.iter();
-            let conflicts: HashSet<String> = conflicts
-                .filter(|dep| dep.module != "perl" && satisfied(&perl, dep))
-                .filter_map(|dep| ephemeral.provider(&dep.module))
-                .collect();
-            let mut found = Vec::new();
-            for (dep, is_required) in &needed {
-                let Some(distribution) = ephemeral.provider(&dep.module) else {
-                    continue;
-                };
-                if !satisfied(&perl, dep) || conflicts.contains(&distribution) {
-                    hidden.insert(distribution);
-                } else {
-                    found.push((distribution, *dep, *is_required));
-                }
-            }
-            let next = found
-                .into_iter()
-                .find(|(name, ..)| !hidden.contains(name) && tried.insert(name.clone()));
-            let Some((distribution, dep, is_required)) = next else {
+            if ephemeral.is_empty() {
                 return Ok(hidden);
-            };
-            match self.install_latest(client, dep.clone(), place).await {
+            }
+            let shadows = Shadows::new(ephemeral, &self.perl);
+            let (distribution, dep, is_required) =
+                match shadows.decide(&wanted, &tried, hidden.clone()) {
+                    Decision::Hide(all) => return Ok(all),
+                    Decision::Keep {
+                        distribution,
+                        dep,
+                        is_required,
+                    } => (distribution, dep, is_required),
+                };
+            tried.insert(distribution.clone());
+            let module = dep.module.clone();
+            match self.install_latest(client, dep, place).await {
                 Ok(_) => {}
                 Err(err) if is_required => return Err(err),
                 Err(err) => {
-                    eprintln!(
-                        "{label}  configure  skipped optional {}: {err:#}",
-                        dep.module
-                    );
+                    eprintln!("{label}  configure  skipped optional {module}: {err:#}");
                     hidden.insert(distribution);
                 }
             }
@@ -2618,7 +2629,8 @@ impl Installer {
         for dep in missing {
             self.install_dep(client, dep, build_place).await?;
         }
-        let mut hidden = self.settle(client, &label, place, &both).await?;
+        let build: Vec<&Dependency> = pre.iter().chain(more).collect();
+        let mut hidden = self.settle(client, &label, place, &both, &build).await?;
         let mut view = self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
         self.check_hidden(&label, &hidden, &view, pre.iter().chain(more), [])?;
         if let Some(cpanfile) = cpanfile {
@@ -2657,8 +2669,8 @@ impl Installer {
         for again in 0.. {
             if again == MAX_CONFIGURE {
                 bail!(
-                    "{label} still finds new runtime prerequisites after it was configured {again} \
-                 times"
+                    "{label} still finds new runtime prerequisites, or other versions of them, \
+                     after it was configured {again} times"
                 );
             }
             let kept = self.kept();
@@ -2740,7 +2752,12 @@ impl Installer {
             // Nothing is run if it is static.
             let hides = match is_static {
                 true => BTreeSet::new(),
-                false => self.settle(client, &label, place, &tree).await?,
+                false => {
+                    let rest = parts[1..].iter();
+                    let build = rest.flat_map(|(_, tree)| self.resolved_requires(tree, no_test));
+                    let build: Vec<&Dependency> = build.collect();
+                    self.settle(client, &label, place, &tree, &build).await?
+                }
             };
             let is_same = self.kept() == kept && hides == hidden;
             hidden = hides;

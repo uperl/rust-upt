@@ -100,7 +100,7 @@ pub static BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "perl",
-        summary: "Run perl through a configured perl-wrapper",
+        summary: "Build, configure and run perls",
         legacy_name: None,
         help: None,
         run: crate::perl::run,

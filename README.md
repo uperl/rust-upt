@@ -659,7 +659,7 @@ upt minicpan --prune-only --prune-untracked --prune-dry-run
 
 ### `upt perl <SUBCOMMAND>`
 
-Run a configured `perl` and manage the named `perl-wrapper` configurations in
+Build a `perl`, run a configured one, and manage the named `perl-wrapper` configurations in
 the `[perl.<name>]` sections of the config file. See [`upt perl`](#upt-perl)
 below for the individual subcommands.
 
@@ -690,6 +690,64 @@ as (otherwise read from `patchlevel.h`).
 
 Work with the named [`perl-wrapper`][perl-wrapper] configurations in the
 `[perl.<name>]` sections of the config file.
+
+### `upt perl build`
+
+Build a `perl` from source, install it, and register it as a `[perl.<name>]`, so that
+`upt perl exec`, `upt cpan` and the others can use it.
+
+```
+upt perl build <source> [--perl <name>] [--prefix <dir>] [options]
+```
+
+`<source>` is a version on CPAN, `blead`, an `http(s)://` URL, or the path of a source
+tarball.
+
+```sh
+upt perl build 5.42.0
+upt perl build 5.42.0 -Dusethreads --perl 5.42.0-threaded \
+    --prefix ~/opt/perl/5.42.0-threaded
+upt perl build 5.43.5 --test
+upt perl build blead --no-man -j 8
+upt perl exec --perl 5.42.0 -- -v
+```
+
+* It is installed to `~/opt/perl/<version>` and called `<version>`, or `blead` for that.
+  `--prefix` and `--perl` change either, so there can be several of the same version.
+* **Nothing is replaced.** It is an error if there is a `[perl.<name>]` already, or anything
+  at the prefix, even an empty directory. That is checked first, as far as the name and the
+  prefix are known then, and again before it is built.
+* For a URL or a tarball, the version is that in the source, if the directory in it is
+  called `perl-<version>` like that of a release. For others, such as a snapshot from a
+  repository, it takes both `--perl` and `--prefix`.
+* It is only registered once it is installed, and runs, and is the right version. The other
+  things in the config are left as they are, and so is `perl.default`: use
+  [`upt perl select`](#upt-perl-select) for that.
+* `-D`, `-U` and `-A` are for `./Configure`, as `-Dusethreads` or `-D usethreads`, in the
+  order that they are in. None of them can have anything installed outside of the prefix, so
+  `-Dprefix` (use `--prefix`), the `install...` variables, and `-Aeval:` are refused, and
+  directories such as `-Dsitelib` have to be inside.
+* For a development release, such as 5.43.5, and for `blead`, there is `-Dusedevel` too,
+  without which it cannot be built. Its executables have the version in their name, such as
+  `perl5.43.5`, and are linked to names without it.
+  `--no-symlink-devel-executables` does not do that, and registers `perl5.43.5` instead.
+  `--symlink-devel-executables` does it for other releases.
+* `--test` runs its tests, and installs it only if they pass. `-j` (`--jobs`) is how many
+  jobs there are at a time, or else as many as there are CPUs. `--no-man` leaves out the
+  manual pages.
+* What is in the environment for `make` or for installing something is not passed on, such
+  as `DESTDIR`, `MAKEFLAGS` and `PERL_BUILD_INSTALL_OPTIONS`, for the same reason. `upt
+  perlbuild` still uses them.
+* It is built in a temporary directory, which is removed at the end, but kept if something
+  goes wrong. `--build-dir` and `--tarball-dir` are for other places, which are kept.
+* It is patched like by [`upt perlbuild`](#upt-perlbuild-also-as-perl-build), according to
+  `perlbuild.patch-perl` in the config. `--patches` is for a plugin of an external
+  `patchperl`.
+* Versions are looked up at `cpan.metacpan-base-url`.
+
+The prefix is made before the build, so that no other build can use it, and removed if that
+fails. If installing it fails half way, or `upt` is interrupted, it is still there, and has to
+be removed before you try again.
 
 ### `upt perl exec`
 
@@ -808,7 +866,8 @@ with every following argument forwarded verbatim.
 ## Configuration
 
 `upt` writes a starter `config.toml` on first run and reads it on every
-invocation:
+invocation. `upt perl register`, `select` and `build` change it, and leave a
+`config.toml.lock` next to it, to do that one at a time:
 
 ```toml
 [global]
@@ -816,7 +875,7 @@ invocation:
 color = "auto"
 
 [perlbuild]
-# How `upt perlbuild` applies Devel::PatchPerl fix-ups:
+# How `upt perlbuild` and `upt perl build` apply Devel::PatchPerl fix-ups:
 #   "auto"     - external `patchperl` if on PATH, else the bundled crate
 #   "external" - only the external `patchperl` (warn and skip if missing)
 #   "internal" - only the bundled patch-perl crate

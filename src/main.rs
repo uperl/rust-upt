@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 mod commands;
 mod config;
+mod config_file;
 mod cpan;
 mod cpantesters;
 mod db;
@@ -159,11 +160,8 @@ fn build_cx(config_override: Option<PathBuf>, color_override: Option<ColorChoice
     // user has something to edit. Best effort — a failure here is not fatal,
     // `Config::load` just falls back to the defaults. An explicit `--config`
     // path is never created behind the user's back.
-    if default_path && !config_path.exists() {
-        if let Some(parent) = config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&config_path, config::DEFAULT_FILE);
+    if default_path {
+        let _ = config_file::create_default(&config_path);
     }
 
     let config = Config::load(&config_path)?;

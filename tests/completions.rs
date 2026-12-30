@@ -100,6 +100,7 @@ const WORDS: &[&str] = &[
     "submit",
     "exec",
     "register",
+    "build",
 ];
 
 /// Enumerated values the scripts must offer. `clap_complete`'s PowerShell and
@@ -149,6 +150,11 @@ const OPTIONS: &[&str] = &[
     "prune-dry-run",
     "prune-untracked",
     "tarball-dir",
+    "prefix",
+    "jobs",
+    "no-man",
+    "symlink-devel-executables",
+    "no-symlink-devel-executables",
     "patchlevel",
 ];
 

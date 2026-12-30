@@ -10,6 +10,8 @@
 //!   section; without it, `perl.default` from the config is used. Everything
 //!   after `--` is passed straight to `perl`; the command exits with `perl`'s
 //!   own status.
+//! * `upt perl build <source> [...]` builds a perl from source, installs it, and
+//!   registers it: see [`build`].
 //! * `upt perl register <perl binary> --perl <name> [...]` adds a new
 //!   `[perl.<name>]` section to the config file.
 //! * `upt perl select --perl <name>` points `perl.default` (the section
@@ -31,7 +33,10 @@ use perl_wrapper::Perl;
 use serde_json::{Value, json as jsonv};
 
 use crate::config::PerlConfig;
+use crate::config_file;
 use crate::json;
+
+mod build;
 
 /// The `perl` command line as a clap [`clap::Command`] named `perl`, for
 /// `upt completions`.
@@ -53,6 +58,7 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
     };
 
     match cli.command {
+        Command::Build(args) => build::run(cx, *args),
         Command::Exec { perl, perl_args } => exec(cx, perl.as_deref(), &perl_args),
         Command::Register {
             perl_bin,
@@ -68,12 +74,12 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
     }
 }
 
-/// Run `perl` through a configured perl-wrapper.
+/// Build, configure and run perls.
 #[derive(Debug, Parser)]
 #[command(
     name = "upt perl",
     version,
-    about = "Run perl through a configured perl-wrapper",
+    about = "Build, configure and run perls",
     long_about = None,
 )]
 struct Cli {
@@ -86,6 +92,17 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 #[command(next_display_order = None)]
 enum Command {
+    /// Build a perl from source, install it, and add a `[perl.<name>]` section for it to the
+    /// config file.
+    ///
+    /// Without --prefix and --perl, `upt perl build 5.42.0` installs it to
+    /// `~/opt/perl/5.42.0` and calls it `5.42.0`. Neither may exist yet. The default perl is
+    /// not changed: see `upt perl select`.
+    ///
+    /// The source is patched like `upt perlbuild` does it, according to
+    /// `perlbuild.patch-perl` in the config.
+    Build(Box<build::BuildArgs>),
+
     /// Execute `perl` using the `perl-wrapper` built from a `[perl.<name>]`
     /// config section.
     ///
@@ -226,6 +243,33 @@ struct RegisterEntry {
     lib: Vec<PathBuf>,
 }
 
+/// Fail if a perl could not be registered as `name`: because that is taken, by now, or because
+/// the config file is not one that can be added to.
+fn check_new_name(cx: &crate::Cx, name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("the name of a perl cannot be empty");
+    }
+    if name == "default" {
+        bail!("`default` is a reserved key in the [perl] section and cannot name a perl");
+    }
+    if cx.perl.perls.contains_key(name) {
+        bail!("`[perl.{name}]` is already in {}", cx.config_path.display());
+    }
+    let entry = RegisterEntry {
+        perl: PathBuf::from("perl"),
+        make: None,
+        install_base: None,
+        lib: Vec::new(),
+    };
+    insert_perl_section(
+        &config_file::read_or_template(&cx.config_path)?,
+        name,
+        &entry,
+    )
+    .with_context(|| format!("in {}", cx.config_path.display()))?;
+    Ok(())
+}
+
 /// `upt perl register`: add a `[perl.<name>]` section to the config file.
 fn register(
     cx: &crate::Cx,
@@ -235,12 +279,7 @@ fn register(
     install_base: Option<PathBuf>,
     lib: Vec<PathBuf>,
 ) -> Result<i32> {
-    if name == "default" {
-        bail!("`default` is a reserved key in the [perl] section and cannot name a perl");
-    }
-    if cx.perl.perls.contains_key(name) {
-        bail!("`[perl.{name}]` is already in {}", cx.config_path.display());
-    }
+    check_new_name(cx, name)?;
     if !perl_bin.is_file() {
         bail!("{}: not a file", perl_bin.display());
     }
@@ -248,7 +287,7 @@ fn register(
     // `--make`, or `$Config{make}` of the interpreter being registered.
     let make = match make {
         Some(make) => make,
-        None => config_make(perl_bin)?,
+        None => config_make(perl_bin, |_| {})?,
     };
 
     let entry = RegisterEntry {
@@ -258,11 +297,9 @@ fn register(
         lib,
     };
 
-    // Start from the current file (or the starter template when there is none)
-    // so comments and unrelated sections are preserved.
-    let base = read_config_or_template(&cx.config_path)?;
-    let updated = insert_perl_section(&base, name, &entry)?;
-    write_config(&cx.config_path, &updated)?;
+    config_file::edit(&cx.config_path, |text| {
+        insert_perl_section(text, name, &entry)
+    })?;
 
     println!("registered `[perl.{name}]` in {}", cx.config_path.display());
     Ok(0)
@@ -282,9 +319,7 @@ fn select(cx: &crate::Cx, name: &str) -> Result<i32> {
         );
     }
 
-    let base = read_config_or_template(&cx.config_path)?;
-    let updated = set_perl_default(&base, name)?;
-    write_config(&cx.config_path, &updated)?;
+    config_file::edit(&cx.config_path, |text| set_perl_default(text, name))?;
 
     println!(
         "`perl.default` is now `{name}` in {}",
@@ -428,38 +463,21 @@ fn render_list(names: &[&str], as_json: bool, color: bool) -> String {
     }
 }
 
-/// Read the current config file text, falling back to the starter template when
-/// the file does not exist yet so a rewrite still keeps its comments.
-fn read_config_or_template(path: &Path) -> Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Ok(crate::config::DEFAULT_FILE.to_string())
-        }
-        Err(err) => Err(anyhow::Error::new(err).context(format!("reading {}", path.display()))),
-    }
-}
-
-/// Write `text` to the config file, creating the parent directory if needed.
-fn write_config(path: &Path, text: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
-}
-
 /// Query `$Config{make}` from `perl_bin` (`perl -MConfig -e 'print
-/// $Config{make}'`).
-fn config_make(perl_bin: &Path) -> Result<PathBuf> {
-    let output = std::process::Command::new(perl_bin)
-        .args(["-MConfig", "-e", "print $Config{make}"])
-        .output()
-        .with_context(|| {
-            format!(
-                "running {} to read $Config{{make}}; pass --make explicitly to skip this",
-                perl_bin.display()
-            )
-        })?;
+/// $Config{make}'`), in the environment that `prepare` gives it.
+fn config_make(
+    perl_bin: &Path,
+    prepare: impl FnOnce(&mut std::process::Command),
+) -> Result<PathBuf> {
+    let mut command = std::process::Command::new(perl_bin);
+    command.args(["-MConfig", "-e", "print $Config{make}"]);
+    prepare(&mut command);
+    let output = command.output().with_context(|| {
+        format!(
+            "running {} to read $Config{{make}}; pass --make explicitly to skip this",
+            perl_bin.display()
+        )
+    })?;
 
     if !output.status.success() {
         bail!(

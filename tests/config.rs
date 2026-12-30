@@ -221,6 +221,9 @@ fn help_and_completions_do_not_need_it() {
             &["perl", "build", "-h"],
             &["perlbuild", "--help"],
             &["which", "-h"],
+            &["perl", "help", "build"],
+            &["cpan", "help", "install"],
+            &["dist", "help"],
             &["completions", "bash"],
             &["--version"],
         ] {
@@ -235,14 +238,26 @@ fn help_and_completions_do_not_need_it() {
         let ran = fixture.run(fixture.command(&[]).env("UPT_CONFIG", value));
         assert_eq!(ran.code, Some(2));
         assert!(ran.stderr.contains("Usage:"), "{}", ran.stderr);
-        // This is not help for `upt`.
-        let args = ["perl", "exec", "--", "--help"];
-        let ran = fixture.run(fixture.command(&args).env("UPT_CONFIG", value));
-        ran.failed(if value.is_empty() {
-            "UPT_CONFIG is empty"
-        } else {
-            "does not exist"
-        });
+        // These are not, although it is in there.
+        // If one ever goes on, there is nothing for it to build.
+        for args in [
+            &["perl", "exec", "--", "--help"][..],
+            &[
+                "perlbuild",
+                "--build-dir",
+                "--help",
+                "./none.tar.gz",
+                "made",
+            ],
+            &["perlbuild", "-D", "-h", "./none.tar.gz", "made"],
+            &["perl", "build", "./none.tar.gz", "-D", "--help"],
+        ] {
+            let ran = fixture.run(fixture.command(args).env("UPT_CONFIG", value));
+            ran.failed(match value {
+                "" => "UPT_CONFIG is empty",
+                _ => "does not exist (from UPT_CONFIG)",
+            });
+        }
     }
     assert!(!fixture.path("home/config").exists());
     let ran = fixture.run(
@@ -281,6 +296,12 @@ fn drop_in_replacements_use_it() {
     let ran = run(&["--version"], "none.toml");
     ran.failed("perl-build: the config file none.toml does not exist (from UPT_CONFIG)");
     assert_eq!(run(&["--help"], "none.toml").code, Some(0));
+    // The one is help, and the other would be a build.
+    let ran = run(
+        &["--build-dir", "--help", "./none.tar.gz", "made"],
+        "none.toml",
+    );
+    ran.failed("the config file none.toml does not exist (from UPT_CONFIG)");
 }
 
 /// They can be somewhere else, and run `upt` themselves.

@@ -426,6 +426,54 @@ fn only_one_build_gets_a_prefix() {
     }
 }
 
+/// It can take long, and the config that was asked for can be gone by the end.
+#[test]
+fn a_config_that_is_gone_is_not_made_again() {
+    for by_variable in [false, true] {
+        let Some(fixture) = Fixture::new("gone") else {
+            return;
+        };
+        let source = fixture.stable();
+        std::fs::write(fixture.path("wait"), "").unwrap();
+        let mut cmd = fixture.command(&["perl", "build", &source]);
+        if by_variable {
+            let with_option = cmd;
+            cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+            cmd.args(["perl", "build", &source])
+                .current_dir(&fixture.tmp.0);
+            for (name, value) in with_option.get_envs() {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                };
+            }
+            cmd.env("UPT_CONFIG", fixture.path("config.toml"));
+        }
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let begun = std::time::Instant::now();
+        while !fixture.exists("waiting") {
+            assert!(begun.elapsed().as_secs() < 30, "it does not get to make");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_file(fixture.path("config.toml")).unwrap();
+        std::fs::remove_file(fixture.path("wait")).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let ran = Ran {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        };
+        ran.failed("config.toml is not there anymore");
+        assert!(ran.stderr.contains("was not registered"), "{}", ran.show());
+        assert!(!fixture.exists("config.toml") && !fixture.exists("config.toml.lock"));
+        assert!(!fixture.exists("home/XDG_CONFIG_HOME"));
+        // The perl is fine.
+        assert!(fixture.exists("home/opt/perl/5.42.0/bin/perl"));
+    }
+}
+
 #[test]
 fn registering_at_the_same_time_loses_nothing() {
     let Some(fixture) = Fixture::new("registering") else {

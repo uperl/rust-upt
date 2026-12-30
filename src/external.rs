@@ -27,7 +27,7 @@ pub fn exec(cx: &Cx, program: &Path, args: &[String]) -> Result<i32> {
         command.env("UPT", exe);
     }
     match std::path::absolute(&cx.config_path) {
-        Ok(path) if path.exists() => command.env(CONFIG_VARIABLE, path),
+        Ok(path) if cx.config_is_explicit || path.exists() => command.env(CONFIG_VARIABLE, path),
         _ => command.env_remove(CONFIG_VARIABLE),
     };
 

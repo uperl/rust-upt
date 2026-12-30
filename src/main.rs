@@ -4,7 +4,7 @@
 //! executable named `upt-<name>` found on `PATH`, so `upt foo` runs `upt-foo`.
 
 use std::ffi::OsString;
-use std::io::{ErrorKind, IsTerminal};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -42,6 +42,9 @@ pub struct Cx {
     /// styling (e.g. `metacpan`) fall back to this when not given `--color`.
     pub color: ColorChoice,
     pub config_path: PathBuf,
+    /// Whether that is from `--config` or `UPT_CONFIG`. Then it is never made, not even if it
+    /// is gone by the time that it is to be changed.
+    pub config_is_explicit: bool,
     pub cache_dir: Option<PathBuf>,
     /// Location of the user SQLite database. `None` only when the platform data
     /// directory cannot be determined. The file itself is not created until a
@@ -111,7 +114,7 @@ fn run() -> Result<i32> {
             .and_then(|stem| stem.to_str())
         && let Some(builtin) = commands::find_by_legacy_name(name)
     {
-        let cx = build_cx(None, None, asks_for_help(&raw[1..]))?;
+        let cx = build_cx(None, None, (builtin.asks_for_help)(&raw[1..]))?;
         return (builtin.run)(&cx, &raw[1..]);
     }
 
@@ -129,8 +132,10 @@ fn run() -> Result<i32> {
     }
 
     let is_help = match cli.subcommand.as_deref() {
-        None | Some("help") => true,
-        Some(name) => commands::find(name).is_some() && asks_for_help(&cli.args),
+        None => true,
+        Some(name) => {
+            commands::find(name).is_some_and(|builtin| (builtin.asks_for_help)(&cli.args))
+        }
     };
     let cx = build_cx(cli.config, cli.color, is_help)?;
 
@@ -178,36 +183,27 @@ impl ConfigFile {
         }
     }
 
-    fn load(self) -> Result<(PathBuf, Config)> {
-        let path = match self {
-            ConfigFile::Explicit(path, source) => {
-                // Anything else that is wrong with it is noticed when it is read.
-                if std::fs::metadata(&path).is_err_and(|err| err.kind() == ErrorKind::NotFound) {
-                    bail!(
-                        "the config file {} does not exist (from {source})",
-                        path.display()
-                    );
-                }
-                path
-            }
+    /// Read it. Whether it is there is only told by that, so that nothing can change between
+    /// looking and reading. If this `is_help`, it does not matter if it is not.
+    fn load(&self, is_help: bool) -> Result<Config> {
+        match self {
+            ConfigFile::Explicit(path, source) => match Config::load(path)? {
+                Some(config) => Ok(config),
+                None if is_help => Ok(Config::default()),
+                None => bail!(
+                    "the config file {} does not exist (from {source})",
+                    path.display()
+                ),
+            },
             // First run: drop a starter config file at the default location so the
             // user has something to edit. Best effort — a failure here is not fatal,
-            // `Config::load` just falls back to the defaults.
+            // it just falls back to the defaults.
             ConfigFile::Default(path) => {
-                let _ = config_file::create_default(&path);
-                path
+                let _ = config_file::create_default(path);
+                Ok(Config::load(path)?.unwrap_or_default())
             }
-        };
-        let config = Config::load(&path)?;
-        Ok((path, config))
+        }
     }
-}
-
-/// Whether `args`, those of a built-in, ask for its help. That is so before a `--`, which is
-/// for what is passed on to something else.
-fn asks_for_help(args: &[String]) -> bool {
-    let mut args = args.iter().take_while(|arg| *arg != "--");
-    args.any(|arg| arg == "-h" || arg == "--help")
 }
 
 /// Assemble the shared [`Cx`]: find the config file and load it, ensure the cache directory
@@ -221,10 +217,21 @@ fn build_cx(
     is_help: bool,
 ) -> Result<Cx> {
     let variable = std::env::var_os(CONFIG_VARIABLE);
-    let (config_path, config) = match ConfigFile::choose(config_override, variable) {
-        Ok(ConfigFile::Explicit(path, _)) if is_help && !path.exists() => (path, Config::default()),
-        Err(_) if is_help => (paths::config_file()?, Config::default()),
-        file => file?.load()?,
+    let (file, config) = match ConfigFile::choose(config_override, variable) {
+        Ok(file) => {
+            let config = file.load(is_help)?;
+            (file, config)
+        }
+        // One without a path. The default one is only shown then, and not made.
+        Err(_) if is_help => (
+            ConfigFile::Default(paths::config_file()?),
+            Config::default(),
+        ),
+        Err(err) => return Err(err),
+    };
+    let (config_path, config_is_explicit) = match file {
+        ConfigFile::Explicit(path, _) => (path, true),
+        ConfigFile::Default(path) => (path, false),
     };
 
     // Best effort: make sure the cache directory exists so plugins and the
@@ -243,6 +250,7 @@ fn build_cx(
         style: Style::new(style::resolve(choice, std::io::stdout().is_terminal())),
         color: choice,
         config_path,
+        config_is_explicit,
         cache_dir,
         database_path,
         patch_perl: config.perlbuild.patch_perl,
@@ -415,16 +423,6 @@ mod tests {
                 .to_string();
             assert!(err.starts_with(&format!("{source} is empty")), "{err}");
         }
-    }
-
-    #[test]
-    fn help_is_only_asked_for_before_two_dashes() {
-        let asks = |args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-            asks_for_help(&args)
-        };
-        assert!(asks(&["--help"]) && asks(&["install", "-h"]));
-        assert!(!asks(&[]) && !asks(&["exec", "--", "--help"]));
     }
 
     #[test]

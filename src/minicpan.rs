@@ -24,6 +24,15 @@
 //! These files are not replaced atomically: see [`publish`] for what that means for who
 //! reads the mirror meanwhile.
 //!
+//! # Verifying
+//!
+//! A file whose size and modification time are as they were is normally not read again.
+//! `--verify` has all that the new index takes read, and compared with the checksum in the
+//! state. That tells whether a file is still the one that was accepted before, and not
+//! whether that was the right one. All of them count as [unverified](Known::UNVERIFIED) in
+//! the state until that is done, so if a run does not get to its end, or a damaged file
+//! cannot be replaced, the next one does not take them for good, even without `--verify`.
+//!
 //! # State
 //!
 //! `.upt-minicpan/` in the mirror is where files are until they are complete, and
@@ -39,6 +48,7 @@ use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -109,6 +119,12 @@ struct Cli {
     /// the path of a local mirror.
     #[arg(long, value_name = "URL")]
     mirror_base_url: Option<String>,
+
+    /// Read all archives and CHECKSUMS that the new index takes, and not only those that
+    /// look changed, and replace the ones that are damaged. This compares them with what
+    /// was there before, and not with the CHECKSUMS.
+    #[arg(long, conflicts_with = "only")]
+    verify: bool,
 
     #[command(flatten)]
     pruning: Pruning,
@@ -193,7 +209,7 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
         .enable_all()
         .build()
         .context("starting the async runtime")?
-        .block_on(update(http, &upstream, &directory, cli.pruning))?;
+        .block_on(update(http, &upstream, &directory, cli.verify, cli.pruning))?;
     Ok(0)
 }
 
@@ -304,7 +320,8 @@ fn printable(url: &str) -> String {
 struct Known {
     size: u64,
     /// The file's modification time, in nanoseconds since the epoch. As long as
-    /// that and the size are the same, the file is not read to check it.
+    /// that and the size are the same, the file is not read to check it. It is
+    /// [`Self::UNVERIFIED`] if the file has to be.
     modified: u64,
     sha256: String,
 }
@@ -369,6 +386,10 @@ struct Update {
     archives: PathBuf,
     /// Where files are until they are complete.
     staging: PathBuf,
+    /// Tell which files are damaged (`--verify`).
+    verify: bool,
+    /// How many of them were, and were replaced.
+    repaired: AtomicUsize,
 }
 
 /// Keep other runs away from the mirror in `directory`, until the result is dropped.
@@ -439,6 +460,7 @@ async fn update(
     http: reqwest::Client,
     upstream: &str,
     directory: &Path,
+    verify: bool,
     pruning: Pruning,
 ) -> Result<()> {
     let _lock = lock(directory, true)?;
@@ -472,6 +494,8 @@ async fn update(
         upstream: upstream.to_string(),
         archives: directory.join(ARCHIVES),
         staging,
+        verify,
+        repaired: AtomicUsize::new(0),
     });
     // Before any of them is touched, so that none is forgotten if this does not get to
     // its end. That includes those that somebody else put there.
@@ -480,6 +504,17 @@ async fn update(
     }
     for path in &wanted.checksums {
         state.checksums.entry(path.clone()).or_default();
+    }
+    if verify {
+        for (files, wanted) in [
+            (&mut state.archives, &wanted.archives),
+            (&mut state.checksums, &wanted.checksums),
+        ] {
+            let files = files.iter_mut().filter(|(path, _)| wanted.contains(*path));
+            for known in files.filter_map(|(_, known)| known.as_mut()) {
+                known.modified = Known::UNVERIFIED;
+            }
+        }
     }
     state.save(&state_path)?;
     let got = get_archives(&update, &wanted.archives, &mut state).await;
@@ -513,6 +548,10 @@ async fn update(
             got.done - got.downloaded,
             pruning.done()
         );
+    }
+    if verify {
+        let repaired = update.repaired.load(Ordering::Relaxed);
+        println!("verified: {repaired} damaged files were replaced");
     }
     pruned.finish(pruning)
 }
@@ -627,7 +666,7 @@ where
     }
     if failed > 0 {
         bail!(
-            "{} of {total} {what} are missing, so the index was not updated; \
+            "{} of {total} {what} are missing or damaged, so the index was not updated; \
              another run will go on from here",
             total - got.done,
         );
@@ -714,13 +753,21 @@ impl Update {
     /// it had to be downloaded.
     async fn archive(&self, path: &str, known: Option<Known>) -> Result<(Known, Option<u64>)> {
         let file = self.archives.join(path);
-        if let Some(known) = intact(&file, known, check_archive) {
+        if let Some(known) = intact(&file, known.clone(), check_archive) {
             return Ok((known, None));
         }
+        let is_damaged = self.is_damaged(path, &file);
         let bytes = self.download(path, check_archive).await?;
+        let before = known.map(|known| known.sha256);
         let (staged, known) = self.stage(path, &bytes)?;
         create_dir_all(file.parent().unwrap())?;
         rename(&staged, &file)?;
+        if is_damaged {
+            self.repaired.fetch_add(1, Ordering::Relaxed);
+            if before.is_some_and(|before| before != known.sha256) {
+                eprintln!("warning: {path} is not what it was before upstream either");
+            }
+        }
         let size = known.size;
         Ok((known, Some(size)))
     }
@@ -744,6 +791,7 @@ impl Update {
         };
         let file = self.archives.join(path);
         let known = intact(&file, known, checksums::check);
+        let is_damaged = known.is_none() && self.is_damaged(path, &file);
         let present = known.and_then(|known| Some((known, fs::read(&file).ok()?)));
         if let Some((known, bytes)) = &present
             && unlisted(bytes).is_empty()
@@ -773,12 +821,24 @@ impl Update {
                 }
             }
         };
+        if is_damaged {
+            self.repaired.fetch_add(1, Ordering::Relaxed);
+        }
         let checksums = Checksums {
             known,
             staged,
             unlisted,
         };
         Ok((checksums, size))
+    }
+
+    /// With `--verify`, whether there is a `file`, which is not intact, and tell so.
+    fn is_damaged(&self, path: &str, file: &Path) -> bool {
+        let is_damaged = self.verify && fs::symlink_metadata(file).is_ok();
+        if is_damaged {
+            eprintln!("damaged: {path}");
+        }
+        is_damaged
     }
 
     /// Write what is to be at `path` to where it can be moved from.
@@ -810,6 +870,9 @@ impl Update {
 }
 
 impl Known {
+    /// No file is from then.
+    const UNVERIFIED: u64 = u64::MAX;
+
     fn new(meta: &fs::Metadata, bytes: &[u8]) -> Self {
         Known {
             size: bytes.len() as u64,

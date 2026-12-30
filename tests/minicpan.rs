@@ -407,6 +407,178 @@ fn replaces_archives_that_were_damaged() {
     fixture.has(&[ONE, TWO, ZIP]);
 }
 
+/// Change `file`, but not its size or modification time.
+fn corrupt(file: &Path) -> Vec<u8> {
+    let middle = std::fs::read(file).unwrap().len() / 2;
+    corrupt_at(file, middle)
+}
+
+fn corrupt_at(file: &Path, position: usize) -> Vec<u8> {
+    let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(file).unwrap();
+    bytes[position] ^= 1;
+    std::fs::write(file, &bytes).unwrap();
+    let open = std::fs::File::options().write(true).open(file).unwrap();
+    open.set_modified(modified).unwrap();
+    drop(open);
+    assert_eq!(
+        std::fs::metadata(file).unwrap().modified().unwrap(),
+        modified
+    );
+    bytes
+}
+
+#[test]
+fn verify_finds_what_an_update_does_not_look_for() {
+    let fixture = Fixture::usual("verify");
+    fixture.update().counts(3, 0, 0);
+    let sums = fixture.mirror.join(ZIP_SUMS);
+    let good = std::fs::read(&sums).unwrap();
+    let bad = corrupt(&fixture.in_mirror(ONE));
+    // Not where the checksum of the archive is, which is always looked at.
+    let signature = String::from_utf8_lossy(&good).find("not really").unwrap();
+    let bad_sums = corrupt_at(&sums, signature);
+
+    // It looks the same.
+    let ran = fixture.update();
+    ran.counts(0, 3, 0);
+    assert!(!ran.stdout.contains("verified"), "{}", ran.show());
+    assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), bad);
+    assert_eq!(std::fs::read(&sums).unwrap(), bad_sums);
+
+    let ran = fixture.update_with(&["--verify"]);
+    ran.counts(1, 2, 0);
+    let listed = |ran: &Ran| -> Vec<String> {
+        let lines = ran.stderr.lines();
+        lines
+            .filter_map(|line| line.strip_prefix("damaged: "))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(
+        listed(&ran),
+        [ONE, "B/BO/BOB/sub/CHECKSUMS"],
+        "{}",
+        ran.show()
+    );
+    let line = "verified: 2 damaged files were replaced\n";
+    assert!(ran.stdout.contains(line), "{}", ran.show());
+    assert!(!ran.stderr.contains("warning"), "{}", ran.show());
+    assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), gz(ONE));
+    assert_eq!(std::fs::read(&sums).unwrap(), good);
+    fixture.has(&[ONE, TWO, ZIP]);
+
+    // There is nothing to download if nothing is wrong.
+    std::fs::remove_dir_all(fixture.upstream.join("authors")).unwrap();
+    let ran = fixture.update_with(&["--verify"]);
+    ran.counts(0, 3, 0);
+    assert!(listed(&ran).is_empty(), "{}", ran.show());
+    let line = "verified: 0 damaged files were replaced\n";
+    assert!(ran.stdout.contains(line), "{}", ran.show());
+
+    // After that, an update is as quick as before.
+    let bad = corrupt(&fixture.in_mirror(TWO));
+    fixture.update().counts(0, 3, 0);
+    assert_eq!(std::fs::read(fixture.in_mirror(TWO)).unwrap(), bad);
+}
+
+#[test]
+fn what_cannot_be_repaired_is_not_forgotten() {
+    let fixture = Fixture::usual("unrepaired");
+    fixture.update().counts(3, 0, 0);
+    let index = std::fs::read(fixture.mirror.join(INDEX)).unwrap();
+    let bad = corrupt(&fixture.in_mirror(ONE));
+    let upstream = fixture.upstream.join("authors/id").join(ONE);
+
+    // There is something new, and TWO is obsolete.
+    let new = "C/CA/CAROL/New-1.00.tar.gz";
+    fixture.archive(new);
+    fixture.index(&[("One", ONE), ("Zip", ZIP), ("New", new)]);
+    let unchanged = || {
+        assert_eq!(std::fs::read(fixture.mirror.join(INDEX)).unwrap(), index);
+        assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), bad);
+        assert!(fixture.in_mirror(TWO).exists());
+    };
+    // Neither if there is no replacement, nor if that is no good.
+    std::fs::remove_file(&upstream).unwrap();
+    for args in [&["--verify"][..], &["--verify", "--prune-untracked"], &[]] {
+        let ran = fixture.update_with(args);
+        ran.failed("1 of 3 archives are missing or damaged, so the index was not updated");
+        assert!(ran.stderr.contains(&format!("error: {ONE}: ")));
+        unchanged();
+        let whole = gz(ONE);
+        std::fs::write(&upstream, &whole[..whole.len() / 2]).unwrap();
+    }
+
+    // An update without --verify knows about it, too.
+    std::fs::write(&upstream, gz(ONE)).unwrap();
+    fixture.update().counts(1, 2, 1);
+    fixture.has(&[ONE, ZIP, new]);
+    assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), gz(ONE));
+}
+
+/// One was accepted by a tool or `upt` that has no checksum of it.
+#[test]
+fn verify_takes_archives_that_nothing_is_known_of() {
+    let fixture = Fixture::usual("unknown");
+    fixture.update().counts(3, 0, 0);
+    std::fs::remove_file(fixture.mirror.join(".upt-minicpan/state.json")).unwrap();
+    // This is recognizably damaged.
+    corrupt(&fixture.in_mirror(ONE));
+    let ran = fixture.update_with(&["--verify"]);
+    ran.counts(1, 2, 0);
+    assert!(ran.stderr.contains(&format!("damaged: {ONE}\n")));
+    fixture.has(&[ONE, TWO, ZIP]);
+
+    // From here on, there is one for each. This one is still complete, as far as that goes.
+    let zip = fixture.in_mirror(ZIP);
+    let modified = std::fs::metadata(&zip).unwrap().modified().unwrap();
+    std::fs::write(&zip, b"PK\x03\x04!PK\x05\x06").unwrap();
+    let open = std::fs::File::options().write(true).open(&zip).unwrap();
+    open.set_modified(modified).unwrap();
+    drop(open);
+    fixture.update_with(&["--verify"]).counts(1, 2, 0);
+    assert_eq!(std::fs::read(&zip).unwrap(), b"PK\x03\x04 PK\x05\x06");
+}
+
+#[test]
+fn verify_tells_if_the_upstream_has_changed_too() {
+    let fixture = Fixture::usual("changed");
+    fixture.update().counts(3, 0, 0);
+    let other = gz("another release by the same name");
+    let upstream = fixture.upstream.join("authors/id").join(ONE);
+    std::fs::write(&upstream, &other).unwrap();
+    fixture.checksums();
+    // What is here is fine, so it stays.
+    fixture.update_with(&["--verify"]).counts(0, 3, 0);
+    assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), gz(ONE));
+
+    corrupt(&fixture.in_mirror(ONE));
+    let ran = fixture.update_with(&["--verify"]);
+    ran.counts(1, 2, 0);
+    let message = format!("warning: {ONE} is not what it was before upstream either");
+    assert!(ran.stderr.contains(&message), "{}", ran.show());
+    assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), other);
+}
+
+#[test]
+fn verify_needs_an_update() {
+    let fixture = Fixture::usual("verify-prune");
+    fixture.update().counts(3, 0, 0);
+    let ran = fixture.minicpan(&["--verify", "--prune-only"]);
+    assert_eq!(ran.code, Some(2), "{}", ran.show());
+    assert!(ran.stderr.contains("--prune-only"), "{}", ran.show());
+    // The others are only about what comes after that.
+    fixture.index(&[("One", ONE), ("Zip", ZIP)]);
+    corrupt(&fixture.in_mirror(ONE));
+    let ran = fixture.update_with(&["--verify", "--prune-dry-run"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    let line = format!("would prune: authors/id/{TWO}\n");
+    assert!(ran.stdout.contains(&line), "{}", ran.show());
+    assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), gz(ONE));
+    fixture.has(&[ONE, TWO, ZIP]);
+}
+
 #[test]
 fn a_failed_update_leaves_the_old_mirror() {
     let fixture = Fixture::usual("failed");
@@ -844,7 +1016,7 @@ fn an_update_without_all_checksums_fails() {
         }
         let ran = fixture.update_with(&["--prune-untracked"]);
         ran.failed("C/CA/CAROL/CHECKSUMS");
-        ran.failed("1 of 2 checksums are missing, so the index was not updated");
+        ran.failed("1 of 2 checksums are missing or damaged, so the index was not updated");
         assert_eq!(std::fs::read(fixture.mirror.join(INDEX)).unwrap(), index);
         let found = std::fs::read(fixture.in_mirror(ACME).join("CHECKSUMS")).unwrap();
         assert!(found == sums, "replaced");
@@ -1007,7 +1179,9 @@ fn a_mirror_without_checksums_gets_them() {
     let bob = fixture.upstream.join(ZIP_SUMS);
     let sums = std::fs::read(&bob).unwrap();
     std::fs::remove_file(&bob).unwrap();
-    fixture.update().failed("1 of 2 checksums are missing");
+    fixture
+        .update()
+        .failed("1 of 2 checksums are missing or damaged");
     std::fs::write(&bob, sums).unwrap();
     let ran = fixture.update();
     ran.counts(0, 3, 0);

@@ -168,6 +168,7 @@ impl Fixture {
             .env("TMPDIR", self.path("tmp"))
             .env("UPT_IT", &self.tmp.0)
             .env_remove("UPT_IT_FAIL")
+            .env_remove("UPT_CONFIG")
             .env_remove("MAKEFLAGS")
             .env_remove("PERL5_PATCHPERL_PLUGIN")
             .env_remove("PERL5LIB")
@@ -430,36 +431,31 @@ fn registering_at_the_same_time_loses_nothing() {
     let Some(fixture) = Fixture::new("registering") else {
         return;
     };
-    for is_new in [false, true] {
-        if is_new {
-            std::fs::remove_file(fixture.path("config.toml")).unwrap();
-        }
-        let names: Vec<String> = (0..24).map(|n| format!("p{n}")).collect();
-        let all: Vec<_> = names
-            .iter()
-            .map(|name| {
-                let args = [
-                    "perl", "register", "/bin/sh", "--make", "make", "--perl", name,
-                ];
-                let mut cmd = fixture.command(&args);
-                cmd.stdout(std::process::Stdio::null()).spawn().unwrap()
-            })
-            .collect();
-        for mut child in all {
-            assert!(child.wait().unwrap().success());
-        }
-        let ran = fixture.run(&mut fixture.command(&["perl", "list"]));
-        ran.ok();
-        for name in &names {
-            assert!(
-                ran.stdout.lines().any(|line| line == name),
-                "{name}: {}",
-                ran.show()
-            );
-        }
-        let config = fixture.read("config.toml");
-        assert_eq!(config.starts_with(CONFIG), !is_new, "{config}");
+    let names: Vec<String> = (0..24).map(|n| format!("p{n}")).collect();
+    let all: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let args = [
+                "perl", "register", "/bin/sh", "--make", "make", "--perl", name,
+            ];
+            let mut cmd = fixture.command(&args);
+            cmd.stdout(std::process::Stdio::null()).spawn().unwrap()
+        })
+        .collect();
+    for mut child in all {
+        assert!(child.wait().unwrap().success());
     }
+    let ran = fixture.run(&mut fixture.command(&["perl", "list"]));
+    ran.ok();
+    for name in &names {
+        assert!(
+            ran.stdout.lines().any(|line| line == name),
+            "{name}: {}",
+            ran.show()
+        );
+    }
+    let config = fixture.read("config.toml");
+    assert!(config.starts_with(CONFIG), "{config}");
 }
 
 #[test]

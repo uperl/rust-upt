@@ -151,7 +151,7 @@ pub fn cli_command() -> Command {
                 .value_name("FILE")
                 .value_hint(ValueHint::FilePath)
                 .action(ArgAction::Set)
-                .help("Use an alternate config file"),
+                .help("Use this config file, and not $UPT_CONFIG or the default"),
         );
     for builtin in commands::BUILTINS {
         command = command.subcommand((builtin.command)().about(builtin.summary));

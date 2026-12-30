@@ -25,7 +25,7 @@ Global options (given before the subcommand):
 | Option            | Description                                     |
 |-------------------|-------------------------------------------------|
 | `--color <WHEN>`  | When to use colour: `always`, `never`, `auto`  |
-| `--config <FILE>` | Use an alternate config file                   |
+| `--config <FILE>` | Use this [config file](#which-config-file), and not `$UPT_CONFIG` or the default |
 | `-V`, `--version` | Print version                                  |
 | `-h`, `--help`    | Print help (`upt -h <topic>` == `upt help <topic>`) |
 
@@ -929,6 +929,33 @@ make = "/usr/bin/gmake"            # default: first `make` on PATH
 install-base = "/home/me/perl5"    # local::lib / INSTALL_BASE prefix
 lib = ["/home/me/code/lib"]        # prepended to PERL5LIB
 ```
+
+### Which config file
+
+The first of these is used:
+
+1. `--config <FILE>`, before the subcommand;
+2. the environment variable `UPT_CONFIG`, which is the path of a file, and not of a
+   directory;
+3. the default one for the platform, below.
+
+That goes for every command, also for those that change the config, and for `upt` by the name
+of a [drop-in replacement](#drop-in-replacements), which has no `--config`. So this uses the
+same one everywhere:
+
+```dockerfile
+COPY upt.toml /etc/upt/config.toml
+ENV UPT_CONFIG=/etc/upt/config.toml
+RUN upt cpan install FFI::Platypus
+```
+
+* A file from `--config` or `UPT_CONFIG` has to be there. It is an error if it is not, or if
+  `UPT_CONFIG` is set but empty, and nothing is written there. Only the default file is made
+  on first run, and if that cannot be, the defaults are used.
+* Help and completions work without it.
+* It does not change where the cache and the state are.
+* External commands get the path of the file that is used in `UPT_CONFIG`, so if they run
+  `upt`, that uses the same one.
 
 Platform locations:
 

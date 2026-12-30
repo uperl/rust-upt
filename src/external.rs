@@ -5,7 +5,7 @@ use std::process::Command;
 
 use anyhow::{Result, anyhow};
 
-use crate::Cx;
+use crate::{CONFIG_VARIABLE, Cx};
 
 /// Run an external subcommand, forwarding `args`.
 ///
@@ -17,14 +17,19 @@ use crate::Cx;
 /// `CARGO` to its subcommands:
 ///
 /// * `UPT` — the path to this executable
-/// * `UPT_CONFIG` — the config file path in effect
+/// * `UPT_CONFIG` — the config file path in effect. If it runs `upt`, that takes the same
+///   one then, wherever that is. There is none if there is no such file, which is only so for
+///   the default one: `upt` would insist on it, and finds that by itself.
 pub fn exec(cx: &Cx, program: &Path, args: &[String]) -> Result<i32> {
     let mut command = Command::new(program);
     command.args(args);
     if let Ok(exe) = std::env::current_exe() {
         command.env("UPT", exe);
     }
-    command.env("UPT_CONFIG", &cx.config_path);
+    match std::path::absolute(&cx.config_path) {
+        Ok(path) if path.exists() => command.env(CONFIG_VARIABLE, path),
+        _ => command.env_remove(CONFIG_VARIABLE),
+    };
 
     #[cfg(unix)]
     {

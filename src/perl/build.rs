@@ -14,7 +14,7 @@
 //!
 //! Nothing that exists is ever replaced, neither a prefix nor a `[perl.<name>]`. So nothing
 //! that is passed to `./Configure` may have it install anything elsewhere: see
-//! [`check_option`].
+//! [`check_option`]. The same goes for the environment: see [`clear_environment`].
 
 use std::fs;
 use std::io::ErrorKind;
@@ -529,12 +529,82 @@ impl Work {
     }
 }
 
+/// What is not passed on to a build: options for `make`, and what the `Makefile` and the
+/// scripts that install perl take from the environment. All of them can have it install
+/// something elsewhere, or by another name.
+const REDIRECTS: [&str; 13] = [
+    // The `perl-build` crate passes these on to `make`.
+    "PERL_BUILD_COMPILE_OPTIONS",
+    "PERL_BUILD_INSTALL_OPTIONS",
+    // It takes a variable that is not set in the `Makefile` from the environment.
+    "DESTDIR",
+    "INSTALLFLAGS",
+    "STRIPFLAGS",
+    // `installperl` and `ExtUtils::Install`.
+    "PERLNAME",
+    "PERLNAME_VERBASE",
+    "PERL_INSTALL_ROOT",
+    // For another perl, such as by `local::lib`.
+    "PERL_MM_OPT",
+    "PERL_MB_OPT",
+    // Another `make` can have set these for this one.
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
+    "MAKEFILES",
+];
+
+/// Those that are routinely set for something else, so there is no need to tell.
+const ROUTINE: [&str; 4] = ["PERL_MM_OPT", "PERL_MB_OPT", "MAKEFLAGS", "MAKEFILES"];
+
+/// Remove the [`REDIRECTS`] from the environment, and tell which. Only call this before there
+/// is an async runtime or any other thread.
+fn clear_environment() {
+    let mut ignored = Vec::new();
+    for name in REDIRECTS {
+        let Some(value) = std::env::var_os(name) else {
+            continue;
+        };
+        // `win32\Makefile` cannot do without that if it is not found out. That is only a word.
+        let kept = kept_options(name, &value.to_string_lossy());
+        // SAFETY: there is only one thread, as said above, so nothing reads it meanwhile.
+        match &kept {
+            Some(kept) => unsafe { std::env::set_var(name, kept) },
+            None => unsafe { std::env::remove_var(name) },
+        }
+        let is_changed = kept.as_deref().map(std::ffi::OsStr::new) != Some(&value);
+        if is_changed && !value.is_empty() && !ROUTINE.contains(&name) {
+            ignored.push(name);
+        }
+    }
+    if !ignored.is_empty() {
+        eprintln!(
+            "warning: {} in the environment is ignored, since it can change where the perl is \
+             installed; `upt perlbuild` uses it",
+            ignored.join(", ")
+        );
+    }
+}
+
+/// What is left of the `value` of the variable `name`, which is about the compiler on Windows.
+fn kept_options(name: &str, value: &str) -> Option<String> {
+    if !cfg!(windows) || name != "PERL_BUILD_COMPILE_OPTIONS" {
+        return None;
+    }
+    let mut words = value.split_whitespace();
+    let is_it = |word: &&str| {
+        let compiler = word.strip_prefix("CCTYPE=");
+        compiler.is_some_and(|c| c.chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    words.find(is_it).map(str::to_string)
+}
+
 /// `upt perl build`.
 pub(super) fn run(cx: &crate::Cx, args: BuildArgs) -> Result<i32> {
     perlbuild::init_logging();
     let source = Source::new(&args.source)?;
     // Before anything that takes long, as far as this is known.
     args.check(cx, source.expected().as_deref())?;
+    clear_environment();
     if let Some(plugin) = &args.patches {
         perlbuild::set_patch_plugin(plugin);
     }

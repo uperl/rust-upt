@@ -33,6 +33,7 @@ use perl_wrapper::Perl;
 use serde_json::{Value, json as jsonv};
 
 use crate::config::PerlConfig;
+use crate::config_file;
 use crate::json;
 
 mod build;
@@ -260,8 +261,12 @@ fn check_new_name(cx: &crate::Cx, name: &str) -> Result<()> {
         install_base: None,
         lib: Vec::new(),
     };
-    insert_perl_section(&read_config_or_template(&cx.config_path)?, name, &entry)
-        .with_context(|| format!("in {}", cx.config_path.display()))?;
+    insert_perl_section(
+        &config_file::read_or_template(&cx.config_path)?,
+        name,
+        &entry,
+    )
+    .with_context(|| format!("in {}", cx.config_path.display()))?;
     Ok(())
 }
 
@@ -292,7 +297,7 @@ fn register(
         lib,
     };
 
-    edit_config(&cx.config_path, |text| {
+    config_file::edit(&cx.config_path, |text| {
         insert_perl_section(text, name, &entry)
     })?;
 
@@ -314,7 +319,7 @@ fn select(cx: &crate::Cx, name: &str) -> Result<i32> {
         );
     }
 
-    edit_config(&cx.config_path, |text| set_perl_default(text, name))?;
+    config_file::edit(&cx.config_path, |text| set_perl_default(text, name))?;
 
     println!(
         "`perl.default` is now `{name}` in {}",
@@ -456,62 +461,6 @@ fn render_list(names: &[&str], as_json: bool, color: bool) -> String {
         }
         out
     }
-}
-
-/// Read the current config file text, falling back to the starter template when
-/// the file does not exist yet so a rewrite still keeps its comments.
-fn read_config_or_template(path: &Path) -> Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Ok(crate::config::DEFAULT_FILE.to_string())
-        }
-        Err(err) => Err(anyhow::Error::new(err).context(format!("reading {}", path.display()))),
-    }
-}
-
-/// Replace the text of the config file at `path` with what `edit` makes of it. If there is
-/// none, that starts with the starter template, so that comments and unrelated sections are
-/// preserved either way. The file is locked meanwhile, so that nothing is lost if several
-/// `upt` do this at the same time.
-fn edit_config(path: &Path, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
-    use std::io::{Read, Seek, Write};
-
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let writing = || format!("writing {}", path.display());
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true);
-    // What another one has just made is empty until it is done with it.
-    let (mut file, is_new) = match options.clone().create_new(true).open(path) {
-        Ok(file) => (file, true),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            (options.open(path).with_context(writing)?, false)
-        }
-        Err(err) => return Err(err).with_context(writing),
-    };
-    file.lock()
-        .with_context(|| format!("locking {}", path.display()))?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)
-        .with_context(|| format!("reading {}", path.display()))?;
-    if is_new && text.is_empty() {
-        text = crate::config::DEFAULT_FILE.to_string();
-    }
-    let edited = match edit(&text) {
-        Ok(edited) => edited,
-        Err(err) => {
-            if is_new {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(err);
-        }
-    };
-    file.rewind()
-        .and_then(|()| file.set_len(0))
-        .and_then(|()| file.write_all(edited.as_bytes()))
-        .with_context(writing)
 }
 
 /// Query `$Config{make}` from `perl_bin` (`perl -MConfig -e 'print

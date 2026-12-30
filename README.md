@@ -735,6 +735,9 @@ upt perl exec --perl 5.42.0 -- -v
 * `--test` runs its tests, and installs it only if they pass. `-j` (`--jobs`) is how many
   jobs there are at a time, or else as many as there are CPUs. `--no-man` leaves out the
   manual pages.
+* What is in the environment for `make` or for installing something is not passed on, such
+  as `DESTDIR`, `MAKEFLAGS` and `PERL_BUILD_INSTALL_OPTIONS`, for the same reason. `upt
+  perlbuild` still uses them.
 * It is built in a temporary directory, which is removed at the end, but kept if something
   goes wrong. `--build-dir` and `--tarball-dir` are for other places, which are kept.
 * It is patched like by [`upt perlbuild`](#upt-perlbuild-also-as-perl-build), according to
@@ -863,7 +866,8 @@ with every following argument forwarded verbatim.
 ## Configuration
 
 `upt` writes a starter `config.toml` on first run and reads it on every
-invocation:
+invocation. `upt perl register`, `select` and `build` change it, and leave a
+`config.toml.lock` next to it, to do that one at a time:
 
 ```toml
 [global]

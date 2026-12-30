@@ -43,10 +43,10 @@ test_harness:
 	@test "\$\$UPT_IT_FAIL" != test
 install:
 	@echo install >> "$UPT_IT/steps"
-	mkdir -p $prefix/bin
+	mkdir -p \$(DESTDIR)$prefix/bin
 	@test "\$\$UPT_IT_FAIL" != install
-	cp perl.sh $prefix/bin/perl$suffix
-	chmod +x $prefix/bin/perl$suffix
+	cp perl.sh \$(DESTDIR)$prefix/bin/perl$suffix
+	chmod +x \$(DESTDIR)$prefix/bin/perl$suffix
 END
 "#;
 
@@ -459,6 +459,107 @@ fn registering_at_the_same_time_loses_nothing() {
         }
         let config = fixture.read("config.toml");
         assert_eq!(config.starts_with(CONFIG), !is_new, "{config}");
+    }
+}
+
+#[test]
+fn the_environment_cannot_have_it_installed_elsewhere() {
+    let Some(fixture) = Fixture::new("redirect") else {
+        return;
+    };
+    let source = fixture.stable();
+    let staging = fixture.path("staging");
+    let redirect = format!("DESTDIR={}", staging.display());
+    for (n, (name, value, tells)) in [
+        ("PERL_BUILD_INSTALL_OPTIONS", &*redirect, true),
+        (
+            "PERL_BUILD_COMPILE_OPTIONS",
+            &format!("install {redirect}"),
+            true,
+        ),
+        ("DESTDIR", staging.to_str().unwrap(), true),
+        ("MAKEFLAGS", &format!(" -- {redirect}"), false),
+        ("GNUMAKEFLAGS", &redirect, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let perl = format!("p{n}");
+        let args = ["perl", "build", &source, "--perl", &perl, "--prefix", &perl];
+        let ran = fixture.run(fixture.command(&args).env(name, value));
+        ran.ok();
+        assert!(!staging.exists(), "{name}: {}", ran.show());
+        assert!(fixture.exists(&format!("{perl}/bin/perl")), "{name}");
+        let warning = format!("warning: {name} in the environment is ignored");
+        assert_eq!(
+            ran.stderr.contains(&warning),
+            tells,
+            "{name}: {}",
+            ran.show()
+        );
+    }
+    // That is still what this one does.
+    let args = ["perlbuild", &source, "compat"];
+    let mut cmd = fixture.command(&args);
+    fixture
+        .run(cmd.env("PERL_BUILD_INSTALL_OPTIONS", &redirect))
+        .ok();
+    assert!(!fixture.exists("compat/bin/perl"));
+    assert!(staging.is_dir());
+}
+
+/// Whether there is a config yet, and whoever makes it.
+#[test]
+fn one_name_is_registered_once_and_never_lost() {
+    let Some(fixture) = Fixture::new("one-name") else {
+        return;
+    };
+    // At the default location, where each of them would write the starter file.
+    let config = fixture.path("home/XDG_CONFIG_HOME/upt/config.toml");
+    let start = |args: &[&str]| {
+        let with_config = fixture.command(args);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+        cmd.args(args).current_dir(&fixture.tmp.0);
+        for (name, value) in with_config.get_envs() {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        cmd.spawn().unwrap()
+    };
+    for round in 0..8 {
+        let _ = std::fs::remove_file(&config);
+        let register = |name: &str| {
+            start(&[
+                "perl", "register", "/bin/sh", "--make", "make", "--perl", name,
+            ])
+        };
+        let mut same: Vec<_> = (0..8).map(|_| register("same")).collect();
+        let mut others: Vec<_> = (0..8).map(|n| register(&format!("o{n}"))).collect();
+        // These only read it, or make it.
+        let mut readers: Vec<_> = (0..8).map(|_| start(&["perl", "list"])).collect();
+        let ok = |all: &mut Vec<std::process::Child>| {
+            let all = all.iter_mut().map(|child| child.wait().unwrap());
+            all.filter(|status| status.success()).count()
+        };
+        assert_eq!(ok(&mut same), 1, "round {round}");
+        assert_eq!(ok(&mut others), 8, "round {round}");
+        assert_eq!(ok(&mut readers), 8, "round {round}");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.starts_with("# upt configuration."), "{text}");
+        assert_eq!(
+            text.matches("[perl.same]").count(),
+            1,
+            "round {round}: {text}"
+        );
+        assert_eq!(
+            text.matches("\n[perl.o").count(),
+            8,
+            "round {round}: {text}"
+        );
     }
 }
 

@@ -746,6 +746,17 @@ fn create_run_dir(cx: &crate::Cx) -> Result<PathBuf> {
     Ok(run_dir)
 }
 
+/// A client for the MetaCPAN API in the config, to look up perl itself. It always asks, so
+/// that a release is found as soon as there is one.
+pub(crate) fn metacpan_api(cx: &crate::Cx) -> Result<Client> {
+    let http = http_client_builder()
+        .build()
+        .context("building the HTTP client")?;
+    let client = Client::builder().http_client(http);
+    let client = client.base_url(cx.cpan.metacpan_base_url.clone());
+    client.build().context("building the MetaCPAN client")
+}
+
 fn metacpan_client(cx: &crate::Cx, cpan: &ResolvedCpan) -> Result<Client> {
     let http = http_client_builder()
         .build()
@@ -1262,7 +1273,7 @@ fn ftp_redact(command: &str) -> String {
 
 /// `url` as it can be shown: without what can be a secret. That is a user name too, since
 /// some services take a token as that, and a query, which can have a signature.
-fn url_redact(url: &str) -> String {
+pub(crate) fn url_redact(url: &str) -> String {
     // `me:secret@host` is one, with the scheme `me`.
     let url = Url::parse(url).ok().filter(|url| !url.cannot_be_a_base());
     let Some(mut url) = url else {

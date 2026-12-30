@@ -10,6 +10,8 @@
 //!   section; without it, `perl.default` from the config is used. Everything
 //!   after `--` is passed straight to `perl`; the command exits with `perl`'s
 //!   own status.
+//! * `upt perl build <source> [...]` builds a perl from source, installs it, and
+//!   registers it: see [`build`].
 //! * `upt perl register <perl binary> --perl <name> [...]` adds a new
 //!   `[perl.<name>]` section to the config file.
 //! * `upt perl select --perl <name>` points `perl.default` (the section
@@ -33,6 +35,8 @@ use serde_json::{Value, json as jsonv};
 use crate::config::PerlConfig;
 use crate::json;
 
+mod build;
+
 /// The `perl` command line as a clap [`clap::Command`] named `perl`, for
 /// `upt completions`.
 pub fn command() -> clap::Command {
@@ -53,6 +57,7 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
     };
 
     match cli.command {
+        Command::Build(args) => build::run(cx, *args),
         Command::Exec { perl, perl_args } => exec(cx, perl.as_deref(), &perl_args),
         Command::Register {
             perl_bin,
@@ -68,12 +73,12 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
     }
 }
 
-/// Run `perl` through a configured perl-wrapper.
+/// Build, configure and run perls.
 #[derive(Debug, Parser)]
 #[command(
     name = "upt perl",
     version,
-    about = "Run perl through a configured perl-wrapper",
+    about = "Build, configure and run perls",
     long_about = None,
 )]
 struct Cli {
@@ -86,6 +91,17 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 #[command(next_display_order = None)]
 enum Command {
+    /// Build a perl from source, install it, and add a `[perl.<name>]` section for it to the
+    /// config file.
+    ///
+    /// Without --prefix and --perl, `upt perl build 5.42.0` installs it to
+    /// `~/opt/perl/5.42.0` and calls it `5.42.0`. Neither may exist yet. The default perl is
+    /// not changed: see `upt perl select`.
+    ///
+    /// The source is patched like `upt perlbuild` does it, according to
+    /// `perlbuild.patch-perl` in the config.
+    Build(Box<build::BuildArgs>),
+
     /// Execute `perl` using the `perl-wrapper` built from a `[perl.<name>]`
     /// config section.
     ///
@@ -226,6 +242,29 @@ struct RegisterEntry {
     lib: Vec<PathBuf>,
 }
 
+/// Fail if a perl could not be registered as `name`: because that is taken, by now, or because
+/// the config file is not one that can be added to.
+fn check_new_name(cx: &crate::Cx, name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("the name of a perl cannot be empty");
+    }
+    if name == "default" {
+        bail!("`default` is a reserved key in the [perl] section and cannot name a perl");
+    }
+    if cx.perl.perls.contains_key(name) {
+        bail!("`[perl.{name}]` is already in {}", cx.config_path.display());
+    }
+    let entry = RegisterEntry {
+        perl: PathBuf::from("perl"),
+        make: None,
+        install_base: None,
+        lib: Vec::new(),
+    };
+    insert_perl_section(&read_config_or_template(&cx.config_path)?, name, &entry)
+        .with_context(|| format!("in {}", cx.config_path.display()))?;
+    Ok(())
+}
+
 /// `upt perl register`: add a `[perl.<name>]` section to the config file.
 fn register(
     cx: &crate::Cx,
@@ -235,12 +274,7 @@ fn register(
     install_base: Option<PathBuf>,
     lib: Vec<PathBuf>,
 ) -> Result<i32> {
-    if name == "default" {
-        bail!("`default` is a reserved key in the [perl] section and cannot name a perl");
-    }
-    if cx.perl.perls.contains_key(name) {
-        bail!("`[perl.{name}]` is already in {}", cx.config_path.display());
-    }
+    check_new_name(cx, name)?;
     if !perl_bin.is_file() {
         bail!("{}: not a file", perl_bin.display());
     }

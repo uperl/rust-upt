@@ -188,8 +188,7 @@ pub fn parse(argv: &[String]) -> Result<Outcome, UsageError> {
     configure_options.extend(a.iter().map(|s| format!("-A{s}")));
     configure_options.extend(u.iter().map(|s| format!("-U{s}")));
     if noman {
-        configure_options.push("-Dman1dir=none".to_string());
-        configure_options.push("-Dman3dir=none".to_string());
+        configure_options.extend(super::NO_MAN.map(str::to_string));
     }
 
     Ok(Outcome::Build(BuildArgs {

@@ -21,7 +21,7 @@ pub const DEFAULT_FILE: &str = r#"# upt configuration.
 # "auto" colorizes when stdout is a terminal and NO_COLOR is unset.
 color = "auto"
 
-# The [perlbuild] section configures `upt perlbuild`.
+# The [perlbuild] section configures `upt perlbuild` and `upt perl build`.
 [perlbuild]
 # How to apply Devel::PatchPerl fix-ups to the Perl source tree:
 #   "auto"     - the external `patchperl` if it is on PATH, otherwise the

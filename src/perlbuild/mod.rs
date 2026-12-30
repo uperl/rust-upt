@@ -20,7 +20,13 @@ use perl_build::{PatchPerl, PerlBuild, PerlReleases, symlink_devel_executables};
 use args::{BuildArgs, Outcome};
 
 /// Where `perl-build blead` fetches the development tip from.
-const BLEAD_URL: &str = "https://github.com/Perl/perl5/archive/blead.tar.gz";
+pub(crate) const BLEAD_URL: &str = "https://github.com/Perl/perl5/archive/blead.tar.gz";
+
+/// What `./Configure` takes to build a development release.
+pub(crate) const USE_DEVEL: &str = "-Dusedevel";
+
+/// The `./Configure` options to not install manual pages.
+pub(crate) const NO_MAN: [&str; 2] = ["-Dman1dir=none", "-Dman3dir=none"];
 
 /// A clap description of the hand-parsed command line in [`args`], used only
 /// to generate `upt completions` scripts. Keep it in step with [`args::parse`]
@@ -124,12 +130,7 @@ pub fn command() -> clap::Command {
 
 /// Entry point for the `perlbuild` drop-in replacement.
 pub fn run(cx: &crate::Cx, argv: &[String]) -> Result<i32> {
-    // Surface the `perl-build` crate's `log` progress output; `RUST_LOG`
-    // overrides the default. `try_init` so a second call in-process is a no-op.
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .format_timestamp(None)
-        .format_target(false)
-        .try_init();
+    init_logging();
 
     let outcome = match args::parse(argv) {
         Ok(outcome) => outcome,
@@ -156,14 +157,48 @@ pub fn run(cx: &crate::Cx, argv: &[String]) -> Result<i32> {
     };
 
     if let Some(plugin) = &build_args.patches {
-        // SAFETY: single-threaded here — this runs before the async runtime is
-        // built and before any thread is spawned, so nothing can be reading the
-        // environment concurrently. `perl-build` passes this straight down to
-        // the `patchperl` child through the inherited environment.
-        unsafe { std::env::set_var("PERL5_PATCHPERL_PLUGIN", plugin) };
+        set_patch_plugin(plugin);
     }
 
     block_on(build(build_args, cx.patch_perl))
+}
+
+/// Surface the `perl-build` crate's `log` progress output; `RUST_LOG`
+/// overrides the default. `try_init` so a second call in-process is a no-op.
+pub(crate) fn init_logging() {
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_timestamp(None)
+        .format_target(false)
+        .try_init();
+}
+
+/// Have the external `patchperl` use `plugin`. Only call this before there is an async
+/// runtime or any other thread.
+pub(crate) fn set_patch_plugin(plugin: &str) {
+    // SAFETY: single-threaded here — this runs before the async runtime is
+    // built and before any thread is spawned, so nothing can be reading the
+    // environment concurrently. `perl-build` passes this straight down to
+    // the `patchperl` child through the inherited environment.
+    unsafe { std::env::set_var("PERL5_PATCHPERL_PLUGIN", plugin) };
+}
+
+/// A build that installs to `dest`. Without `jobs`, there are as many as there are CPUs, and
+/// without `test`, it is up to the `perl-build` crate, which does not run the tests.
+pub(crate) fn configured(
+    dest: &Path,
+    configure_options: Vec<String>,
+    jobs: Option<usize>,
+    test: Option<bool>,
+    mode: crate::config::PatchPerlMode,
+) -> PerlBuild {
+    let perl_build = PerlBuild::new(dest)
+        .configure_options(configure_options)
+        .jobs(jobs.unwrap_or_else(default_jobs))
+        .patchperl(patch_perl_setting(mode));
+    match test {
+        Some(test) => perl_build.test(test),
+        None => perl_build,
+    }
 }
 
 /// Run `future` on a fresh current-thread Tokio runtime: `Ok(0)` on success,
@@ -211,18 +246,10 @@ async fn build(args: BuildArgs, mode: crate::config::PatchPerlMode) -> Result<()
     let is_blead = stuff == "blead";
     if is_blead {
         // `perl-build blead` prepends -Dusedevel to whatever else was requested.
-        configure_options.insert(0, "-Dusedevel".to_string());
+        configure_options.insert(0, USE_DEVEL.to_string());
     }
 
-    let jobs = jobs.unwrap_or_else(default_jobs);
-
-    let mut perl_build = PerlBuild::new(&dest)
-        .configure_options(configure_options)
-        .jobs(jobs)
-        .patchperl(patch_perl_setting(mode));
-    if let Some(test) = test {
-        perl_build = perl_build.test(test);
-    }
+    let mut perl_build = configured(&dest, configure_options, jobs, test, mode);
     if let Some(build_dir) = &build_dir {
         perl_build = perl_build.build_dir(build_dir);
     }
@@ -262,7 +289,7 @@ async fn build(args: BuildArgs, mode: crate::config::PatchPerlMode) -> Result<()
     Ok(())
 }
 
-fn is_url(stuff: &str) -> bool {
+pub(crate) fn is_url(stuff: &str) -> bool {
     stuff.starts_with("http://") || stuff.starts_with("https://")
 }
 

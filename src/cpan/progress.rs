@@ -7,6 +7,9 @@
 //! tell whether it is still there. If something needs what was replaced, the release that has
 //! it is installed again.
 //!
+//! What counts in the end is the version that perl finds. That need not be the one that was
+//! installed last, if they are in different directories.
+//!
 //! That can go in circles, if two releases both have two modules, and each has the only good
 //! version of one. So there is a [limit](MAX_BUILDS), and what was asked for is checked at the
 //! end: see [`Progress::problems`].
@@ -18,6 +21,7 @@ use anyhow::{Result, bail};
 use cpan_distribution_build::{Dependency, Perl};
 
 use super::ephemeral::Place;
+use super::installed;
 use super::{Goal, Resolved, format_missing, satisfied};
 use crate::dist::{compare_versions, same_version};
 
@@ -62,20 +66,19 @@ struct Provision {
 
 /// What a SPEC is to have installed.
 struct Expected {
+    id: String,
     label: String,
     /// The release, if it can be installed again. That is not so for a directory or archive.
     release: Option<Resolved>,
     modules: Modules,
-    /// How much was installed by then.
-    after: usize,
 }
 
 /// What something that was installed needs, and had by then.
 struct Need {
     label: String,
     dep: Dependency,
-    /// What had installed that, if it was this run.
-    provider: Option<String>,
+    /// How much was installed by then.
+    after: usize,
 }
 
 /// Something that was right before, and is not anymore.
@@ -196,19 +199,15 @@ impl Progress {
         last_provider(&all, module, place).map(|p| p.label.clone())
     }
 
-    /// At the end, there have to be these `modules`, for a SPEC that is there now.
-    pub fn expect(&self, label: &str, release: Option<Resolved>, modules: Modules) {
-        // It can be there since before something else that this run installed.
-        let all = self.provisions.lock().unwrap();
-        let its = |p: &Provision| release.as_ref().is_some_and(|r| r.id() == p.id);
-        let is_it = |p: &Provision| p.place == Place::Permanent && its(p);
-        let after = all.iter().rposition(is_it).map_or(all.len(), |n| n + 1);
-        drop(all);
+    /// At the end, there have to be these `modules`, for a SPEC that is there now. The `release`
+    /// is what can be installed again for that, and otherwise `id` is the path of something
+    /// local.
+    pub fn expect(&self, id: &str, label: &str, release: Option<Resolved>, modules: Modules) {
         self.expected.lock().unwrap().push(Expected {
+            id: id.to_string(),
             label: label.to_string(),
             release,
             modules,
-            after,
         });
     }
 
@@ -219,24 +218,49 @@ impl Progress {
         perl: &Perl,
         deps: impl IntoIterator<Item = &'a Dependency>,
     ) {
+        let perl = installed::as_searched(perl);
+        let after = self.provisions.lock().unwrap().len();
         for dep in deps {
-            if dep.module == "perl" || !satisfied(perl, dep) {
+            if dep.module == "perl" || !satisfied(&perl, dep) {
                 continue;
             }
             self.needs.lock().unwrap().push(Need {
                 label: label.to_string(),
                 dep: dep.clone(),
-                provider: self.provider(&dep.module, Place::Permanent),
+                after,
             });
         }
     }
 
-    /// What was replaced since it was [expected](Self::expect) or [needed](Self::need), and is
-    /// not good enough anymore. `perl` finds what is installed for good.
+    /// What was [expected](Self::expect) or [needed](Self::need), and is not what `perl` finds
+    /// anymore. This is only about modules that this run has installed from something else as
+    /// well: if perl does not find what is installed for another reason, that is not new.
     pub fn problems(&self, perl: &Perl) -> Vec<Problem> {
+        let perl = installed::as_searched(perl);
         let mut problems = Vec::new();
         let expected = self.expected.lock().unwrap();
         let all = self.provisions.lock().unwrap();
+        // What there is instead, and why.
+        let instead = |module: &str| {
+            let last = last_provider(&all, module, Place::Permanent);
+            let Some(found) = perl.module(module) else {
+                return "is gone".to_string();
+            };
+            match last {
+                Some(last) if is_same(&last.modules[module], &found.version) => {
+                    format!(
+                        "was replaced with {} from {}",
+                        show(&found.version),
+                        last.label
+                    )
+                }
+                _ => format!(
+                    "is not found, but {} in {}",
+                    show(&found.version),
+                    found.path.display()
+                ),
+            }
+        };
         for (n, wanted) in expected.iter().enumerate() {
             for (module, version) in &wanted.modules {
                 // For a directory or archive, this is the only way to tell which one is meant,
@@ -245,21 +269,25 @@ impl Progress {
                     && expected[n + 1..]
                         .iter()
                         .any(|e| e.modules.contains_key(module));
-                let last = last_provider(&all[wanted.after..], module, Place::Permanent);
-                let Some(last) = last.filter(|_| !is_overruled) else {
+                let is_in_other = all.iter().any(|p| {
+                    p.place == Place::Permanent
+                        && p.id != wanted.id
+                        && p.modules.contains_key(module)
+                });
+                if is_overruled || !is_in_other {
                     continue;
-                };
+                }
                 // A newer one will do.
-                if !is_older(&last.modules[module], version) {
+                let found = perl.module(module);
+                if found.is_some_and(|found| !is_older(&found.version, version)) {
                     continue;
                 }
                 problems.push(Problem {
                     what: format!(
-                        "{module} {} from {} was replaced with {} from {}",
+                        "{module} {} from {} {}",
                         show(version),
                         wanted.label,
-                        show(&last.modules[module]),
-                        last.label
+                        instead(module)
                     ),
                     fix: wanted.release.clone().map(Fix::Release),
                 });
@@ -267,20 +295,17 @@ impl Progress {
             }
         }
         for need in self.needs.lock().unwrap().iter() {
-            let last = last_provider(&all, &need.dep.module, Place::Permanent);
-            let Some(last) = last.filter(|p| Some(&p.label) != need.provider.as_ref()) else {
-                continue;
-            };
-            if satisfied(perl, &need.dep) {
+            let module = &need.dep.module;
+            let is_newly_installed = last_provider(&all[need.after..], module, Place::Permanent);
+            if is_newly_installed.is_none() || satisfied(&perl, &need.dep) {
                 continue;
             }
             problems.push(Problem {
                 what: format!(
-                    "{} needs {}, which was replaced with {} from {}",
+                    "{} needs {}, which {}",
                     need.label,
                     format_missing(std::slice::from_ref(&need.dep)),
-                    show(&last.modules[&need.dep.module]),
-                    last.label
+                    instead(module)
                 ),
                 fix: Some(Fix::Module(need.dep.clone())),
             });
@@ -288,20 +313,6 @@ impl Progress {
         let mut seen = BTreeSet::new();
         problems.retain(|problem| seen.insert(problem.what.clone()));
         problems
-    }
-
-    /// What is expected of `release` was just installed again.
-    pub fn expect_again(&self, release: &Resolved) {
-        let after = self.provisions.lock().unwrap().len();
-        for wanted in self.expected.lock().unwrap().iter_mut() {
-            if wanted
-                .release
-                .as_ref()
-                .is_some_and(|r| r.id() == release.id())
-            {
-                wanted.after = after;
-            }
-        }
     }
 }
 
@@ -405,5 +416,34 @@ mod tests {
         assert!(begin("A").unwrap_err().to_string().contains("the reason"));
         // What it did without can be there by now.
         assert!(begin("B").unwrap());
+    }
+
+    /// Two authors can have a release by the same name.
+    #[test]
+    fn what_replaced_something_is_not_told_by_its_label() {
+        let base = std::env::temp_dir().join(format!("upt-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let perl = Perl::with_perl("/nonexistent/perl").with_lib([&base]);
+        let progress = Progress::default();
+        let install = |id: &str, version: &str| {
+            let text = format!("package Dog;\nour $VERSION = '{version}';\n1;\n");
+            std::fs::write(base.join("Dog.pm"), text).unwrap();
+            progress.installed(id, "Foo-1.00", Permanent, modules(&[("Dog", version)]));
+        };
+        install("A/AA/AAA/Foo-1.00.tar.gz", "2");
+        let dep = Dependency {
+            module: "Dog".to_string(),
+            version: "2".to_string(),
+        };
+        progress.need("Walk-1.00", &perl, [&dep]);
+        assert!(progress.problems(&perl).is_empty());
+        install("B/BB/BBB/Foo-1.00.tar.gz", "1");
+        let problems = progress.problems(&perl);
+        assert_eq!(problems.len(), 1);
+        let what = "Walk-1.00 needs Dog (2), which was replaced with 1 from Foo-1.00";
+        assert_eq!(problems[0].what, what);
+        install("A/AA/AAA/Foo-1.00.tar.gz", "2");
+        assert!(progress.problems(&perl).is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

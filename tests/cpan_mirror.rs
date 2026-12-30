@@ -4768,7 +4768,7 @@ fn another_temporary_copy_of_what_is_kept_is_not_found() {
         ),
         MockDist::new("Acme-UPT-Rear", "", ONLY_EUMM, PASSING).with_files(&[(
             "lib/Acme/UPT/Front.pm",
-            "package Acme::UPT::Front;\nour $VERSION = '1.00';\n# from Rear\n1;\n",
+            "package Acme::UPT::Front;\nour $VERSION = '1.00';\nsub from { 'Rear' }\n1;\n",
         )]),
         MockDist::new("Acme-UPT-Tool", "", BOTH, PASSING),
         MockDist::new(
@@ -4787,6 +4787,16 @@ fn another_temporary_copy_of_what_is_kept_is_not_found() {
             NEEDS,
             PASSING,
         ),
+        // Not even the first time that it is configured.
+        MockDist::new(
+            "Acme-UPT-Picky",
+            concat!(
+                remembers!("Picky", "Acme::UPT::Front"),
+                " do { die 'the wrong one' if Acme::UPT::Front->can('from'); () },"
+            ),
+            NEEDS,
+            PASSING,
+        ),
         // This one needs the newer one for its tests.
         MockDist::new(
             "Acme-UPT-InTurn",
@@ -4798,7 +4808,11 @@ fn another_temporary_copy_of_what_is_kept_is_not_found() {
     let Some(mirror) = TestMirror::new("ephemeral-copies", &dists) else {
         return;
     };
-    for (leaf, before) in [("Direct", None), ("InTurn", Some("Acme::UPT::Wrap"))] {
+    for (leaf, before) in [
+        ("Direct", None),
+        ("Picky", None),
+        ("InTurn", Some("Acme::UPT::Wrap")),
+    ] {
         let spec = format!("Acme::UPT::{leaf}");
         let args = ["install", EPHEMERAL, "Acme::UPT::Tool", &spec];
         let (_, install_base) = mirror.command(mirror.tmp.path(), leaf, &args, &[]);
@@ -6146,7 +6160,7 @@ fn archives_with_invalid_metadata_can_be_looked_at() {
 
 /// A release for [`releases_mirror`].
 struct Rel {
-    /// `<dist>-<version>`, without `Acme-UPT-`.
+    /// `<dist>-<version>`, without `Acme-UPT-`, and maybe with `<author>/` before that.
     name: &'static str,
     /// `Acme::UPT::<leaf>` and its version, and whether the index has that in this release.
     modules: &'static [(&'static str, &'static str, bool)],
@@ -6160,16 +6174,30 @@ fn releases_mirror(tag: &str, releases: &[Rel]) -> Option<TestMirror> {
     let src = mirror.tmp.path().join("src");
     let mut index = PackageDetails::new();
     for release in releases {
-        let name = format!("Acme-UPT-{}", release.name);
+        let (author, name) = release
+            .name
+            .split_once('/')
+            .unwrap_or(("ACME", release.name));
+        let name = format!("Acme-UPT-{name}");
         let (dist, version) = name.rsplit_once('-').unwrap();
+        let src = src.join(author);
         let root = src.join(&name);
         let write = |path: &str, text: &str| {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
+        // Those of `Arch` that are older go where perl looks first.
+        let more = match release.name {
+            "Arch-1.00" => {
+                ", PM => { map { ($_ => '$(INST_ARCHLIB)/' . substr $_, 4) } \
+                 <lib/Acme/UPT/*.pm> }"
+            }
+            _ => "",
+        };
         let makefile = format!(
-            "use ExtUtils::MakeMaker;\nWriteMakefile(NAME => '{}', VERSION => '{version}');\n",
+            "use ExtUtils::MakeMaker;\n\
+             WriteMakefile(NAME => '{}', VERSION => '{version}'{more});\n",
             dist.replace('-', "::")
         );
         write("Makefile.PL", &makefile);
@@ -6183,7 +6211,8 @@ fn releases_mirror(tag: &str, releases: &[Rel]) -> Option<TestMirror> {
             "t/it.t",
             &format!("print qq(1..1\\n);\n{}\nprint qq(ok 1\\n);\n", release.test),
         );
-        let rel = format!("A/AC/ACME/{name}.tar.gz");
+        let (a, ab) = (&author[..1], &author[..2]);
+        let rel = format!("{a}/{ab}/{author}/{name}.tar.gz");
         for (leaf, version, is_indexed) in release.modules {
             let text = format!("package Acme::UPT::{leaf};\nour $VERSION = '{version}';\n1;\n");
             write(&format!("lib/Acme/UPT/{leaf}.pm"), &text);
@@ -6388,6 +6417,126 @@ fn prerequisites_can_be_in_several_releases_of_a_distribution() {
         ran.has(both);
         assert_eq!(ran.installs("Animals-1.00"), 1, "{}", ran.show());
         assert_eq!(ran.installs("Animals-2.00"), 2, "{}", ran.show());
+    }
+}
+
+#[test]
+fn what_a_cpanfile_needs_is_restored() {
+    let mut releases = Vec::from(ANIMALS);
+    releases.push(Rel {
+        name: "NeedsCat-1.00",
+        modules: &[("NeedsCat", "1.00", true)],
+        prereqs: r#"{"runtime":{"requires":{"Acme::UPT::Cat":"0"}}}"#,
+        test: "",
+    });
+    let Some(mirror) = releases_mirror("releases-cpanfile", &releases) else {
+        return;
+    };
+    let dir = cpanfile_project(&mirror, "app", "requires 'Acme::UPT::Ant', '2.00';\n");
+    for specs in [
+        ["./cpanfile", "Acme::UPT::NeedsCat"],
+        [".", "Acme::UPT::NeedsCat"],
+    ] {
+        let tag = format!("cpanfile-{}", specs[0].len());
+        let args = [&["installdeps"][..], &specs].concat();
+        let ran = mirror.run_in(&dir, &tag, &args, &[]);
+        ran.has(&[("Cat", "1.00"), ("Ant", "2.00")]);
+        assert_eq!(ran.installs("Animals-2.00"), 2, "{}", ran.show());
+    }
+}
+
+#[test]
+fn releases_with_the_same_name_are_told_apart() {
+    let one = |name, modules, prereqs| Rel {
+        name,
+        modules,
+        prereqs,
+        test: "",
+    };
+    let releases = [
+        one("ACME/Same-1.00", &[("Pick", "2.00", true)], "{}"),
+        one(
+            "BOB/Same-1.00",
+            &[("Other", "1.00", true), ("Pick", "1.00", false)],
+            "{}",
+        ),
+        one(
+            "NeedsPick-1.00",
+            &[("NeedsPick", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Pick":"2.00"}}}"#,
+        ),
+        one(
+            "NeedsOther-1.00",
+            &[("NeedsOther", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Other":"0"}}}"#,
+        ),
+    ];
+    let Some(mirror) = releases_mirror("releases-same", &releases) else {
+        return;
+    };
+    for (n, specs) in [["NeedsPick", "NeedsOther"], ["Pick", "Other"]]
+        .into_iter()
+        .enumerate()
+    {
+        let specs = specs.map(|leaf| format!("Acme::UPT::{leaf}"));
+        let ran = mirror.run(
+            &format!("same-{n}"),
+            &["install", &specs[0], &specs[1]],
+            &[],
+        );
+        ran.has(&[("Pick", "2.00"), ("Other", "1.00")]);
+        assert_eq!(ran.installs("Same-1.00"), 3, "{}", ran.show());
+    }
+}
+
+/// The older one is where perl looks first, so installing the newer one again does not help.
+#[test]
+fn what_perl_finds_counts_and_not_what_was_installed_last() {
+    let one = |name, modules, prereqs| Rel {
+        name,
+        modules,
+        prereqs,
+        test: "",
+    };
+    let releases = [
+        one(
+            "Arch-1.00",
+            &[("Cat", "1.00", true), ("Dog", "1.00", false)],
+            "{}",
+        ),
+        one("Arch-2.00", &[("Dog", "2.00", true)], "{}"),
+        one(
+            "NeedsDog-1.00",
+            &[("NeedsDog", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Dog":"2.00"}}}"#,
+        ),
+    ];
+    let Some(mirror) = releases_mirror("releases-arch", &releases) else {
+        return;
+    };
+    for (n, specs) in [["Cat", "Dog"], ["Dog", "Cat"], ["NeedsDog", "Cat"]]
+        .into_iter()
+        .enumerate()
+    {
+        let specs = specs.map(|leaf| format!("Acme::UPT::{leaf}"));
+        let ran = mirror.run(
+            &format!("arch-{n}"),
+            &["install", &specs[0], &specs[1]],
+            &[],
+        );
+        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        let message = "not all of this can be installed together: ";
+        assert!(ran.stderr.contains(message), "{}", ran.show());
+        assert!(
+            ran.stderr.contains("is not found, but 1.00 in "),
+            "{}",
+            ran.show()
+        );
+    }
+    // Alone, each is fine.
+    for leaf in ["Cat", "Dog", "NeedsDog"] {
+        let ran = mirror.run(leaf, &["install", &format!("Acme::UPT::{leaf}")], &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
     }
 }
 

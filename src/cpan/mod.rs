@@ -111,7 +111,7 @@
 //!   same JSON body `upt dist <step> --json` produces.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
@@ -139,7 +139,7 @@ use sha2::{Digest, Sha256};
 
 use self::cpanfile::Cpanfile;
 use self::ephemeral::{Ephemeral, Place};
-use self::progress::{Again, Fix, Progress};
+use self::progress::{Again, Fix, Modules, Progress};
 use self::report::Reports;
 use self::shadows::{Constraints, Decision, Shadows, Wanted};
 use crate::config::{CpanSource, ReportMode};
@@ -1963,21 +1963,14 @@ impl Installer {
             if self.goal == Goal::Install
                 && !self.reinstall
                 && !(self.progress).is_done(&resolved.id(), Goal::Install, Place::Permanent)
-                && let Some(why) = self.current(client, &spec, kind, &resolved).await
+                && let Some((why, modules)) = self.current(client, &spec, kind, &resolved).await
             {
                 println!(
                     "{}-{}  install  skipped ({why})",
                     resolved.distribution, resolved.version
                 );
-                let modules = match kind {
-                    Kind::Module => {
-                        let version = self.perl.module(&spec).and_then(|found| found.version);
-                        BTreeMap::from([(spec, version)])
-                    }
-                    Kind::Distribution => installed::recorded_versions(&self.perl, &resolved),
-                };
-                let label = resolved.label();
-                self.progress.expect(&label, Some(resolved), modules);
+                let (id, label) = (resolved.id(), resolved.label());
+                self.progress.expect(&id, &label, Some(resolved), modules);
                 return Ok(());
             }
             if self.goal != Goal::Install {
@@ -1997,12 +1990,12 @@ impl Installer {
                 .await;
             *self.target.lock().unwrap() = None;
             if result.is_ok() && self.goal == Goal::Install {
-                let mut modules = self.progress.modules(&resolved.id());
+                let (id, label) = (resolved.id(), resolved.label());
+                let mut modules = self.progress.modules(&id);
                 if kind == Kind::Module {
                     modules.retain(|module, _| *module == spec);
                 }
-                let label = resolved.label();
-                self.progress.expect(&label, Some(resolved), modules);
+                self.progress.expect(&id, &label, Some(resolved), modules);
             }
             result
         })
@@ -2157,7 +2150,10 @@ impl Installer {
             &label,
             &self.perl,
             applicable_conflicts(&tree, self.no_test),
-        )
+        )?;
+        let needed = self.resolved_requires(&tree, self.no_test);
+        self.progress.need(&label, &self.perl, needed);
+        Ok(())
     }
 
     /// Fail if a version that is installed is one of the `conflicts`.
@@ -2522,9 +2518,8 @@ impl Installer {
             match fix {
                 Fix::Release(release) => {
                     let again = Again::Always;
-                    self.build_resolved(client, release.clone(), Goal::Install, place, again)
+                    self.build_resolved(client, release, Goal::Install, place, again)
                         .await?;
-                    self.progress.expect_again(&release);
                 }
                 Fix::Module(dep) => {
                     self.install_latest(client, dep, place).await?;
@@ -2533,22 +2528,29 @@ impl Installer {
         }
     }
 
-    /// Why `spec`, which resolved to `release`, need not be installed, if so.
+    /// Why `spec`, which resolved to `release`, need not be installed, if so, and the versions
+    /// of the modules that are there for it.
     async fn current(
         &self,
         client: &Client,
         spec: &str,
         kind: Kind,
         release: &Resolved,
-    ) -> Option<String> {
+    ) -> Option<(String, Modules)> {
         match kind {
             Kind::Module => {
                 let latest = self.releases.module_version(client, spec, release).await;
-                installed::module_is_current(&self.perl, spec, latest.as_deref(), release)
-                    .then(|| format!("{spec} is up to date"))
+                if !installed::module_is_current(&self.perl, spec, latest.as_deref(), release) {
+                    return None;
+                }
+                let found = installed::as_searched(&self.perl).module(spec)?;
+                let modules = Modules::from([(spec.to_string(), found.version)]);
+                Some((format!("{spec} is up to date"), modules))
             }
-            Kind::Distribution => installed::distribution_is_current(&self.perl, release)
-                .then(|| "already installed".to_string()),
+            Kind::Distribution => {
+                let modules = installed::current_versions(&self.perl, release)?;
+                Some(("already installed".to_string(), modules))
+            }
         }
     }
 
@@ -2694,12 +2696,13 @@ impl Installer {
             tried.insert(module.clone());
             match self.install_latest(client, dep, place).await {
                 Ok(_) => {
-                    // The module can be in several distributions, and what was installed, now or
-                    // before, is not always the one that is temporary. Then that is still found.
+                    // The module can be in several distributions. What was installed, now or
+                    // before, is not always the one that is temporary, and if it is, there can
+                    // be another one. Either would still be found first.
                     let providers = ephemeral.providers();
-                    let first = providers.get(&module).and_then(|all| all.first());
-                    if first == Some(&distribution) && !to_come(&distribution) {
-                        hidden.insert(distribution);
+                    let left = providers.get(&module).into_iter().flatten();
+                    if !to_come(&distribution) {
+                        hidden.extend(left.filter(|name| !to_come(name)).cloned());
                     }
                 }
                 Err(err) if is_required => return Err(err),
@@ -3155,7 +3158,7 @@ impl Installer {
         }
         self.progress.installed(&id, &label, place, modules.clone());
         if !is_from_cpan {
-            self.progress.expect(&label, None, modules);
+            self.progress.expect(&id, &label, None, modules);
         }
 
         Ok(())

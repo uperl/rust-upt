@@ -128,6 +128,11 @@ pub fn command() -> clap::Command {
         )
 }
 
+/// Whether [`run`] shows the help.
+pub fn asks_for_help(argv: &[String]) -> bool {
+    matches!(args::parse(argv), Ok(Outcome::Help))
+}
+
 /// Entry point for the `perlbuild` drop-in replacement.
 pub fn run(cx: &crate::Cx, argv: &[String]) -> Result<i32> {
     init_logging();

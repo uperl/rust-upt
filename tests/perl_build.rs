@@ -168,6 +168,7 @@ impl Fixture {
             .env("TMPDIR", self.path("tmp"))
             .env("UPT_IT", &self.tmp.0)
             .env_remove("UPT_IT_FAIL")
+            .env_remove("UPT_CONFIG")
             .env_remove("MAKEFLAGS")
             .env_remove("PERL5_PATCHPERL_PLUGIN")
             .env_remove("PERL5LIB")
@@ -425,41 +426,84 @@ fn only_one_build_gets_a_prefix() {
     }
 }
 
+/// It can take long, and the config that was asked for can be gone by the end.
+#[test]
+fn a_config_that_is_gone_is_not_made_again() {
+    for by_variable in [false, true] {
+        let Some(fixture) = Fixture::new("gone") else {
+            return;
+        };
+        let source = fixture.stable();
+        std::fs::write(fixture.path("wait"), "").unwrap();
+        let mut cmd = fixture.command(&["perl", "build", &source]);
+        if by_variable {
+            let with_option = cmd;
+            cmd = Command::new(env!("CARGO_BIN_EXE_upt"));
+            cmd.args(["perl", "build", &source])
+                .current_dir(&fixture.tmp.0);
+            for (name, value) in with_option.get_envs() {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                };
+            }
+            cmd.env("UPT_CONFIG", fixture.path("config.toml"));
+        }
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let begun = std::time::Instant::now();
+        while !fixture.exists("waiting") {
+            assert!(begun.elapsed().as_secs() < 30, "it does not get to make");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_file(fixture.path("config.toml")).unwrap();
+        std::fs::remove_file(fixture.path("wait")).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let ran = Ran {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        };
+        ran.failed("config.toml is not there anymore");
+        assert!(ran.stderr.contains("was not registered"), "{}", ran.show());
+        assert!(!fixture.exists("config.toml") && !fixture.exists("config.toml.lock"));
+        assert!(!fixture.exists("home/XDG_CONFIG_HOME"));
+        // The perl is fine.
+        assert!(fixture.exists("home/opt/perl/5.42.0/bin/perl"));
+    }
+}
+
 #[test]
 fn registering_at_the_same_time_loses_nothing() {
     let Some(fixture) = Fixture::new("registering") else {
         return;
     };
-    for is_new in [false, true] {
-        if is_new {
-            std::fs::remove_file(fixture.path("config.toml")).unwrap();
-        }
-        let names: Vec<String> = (0..24).map(|n| format!("p{n}")).collect();
-        let all: Vec<_> = names
-            .iter()
-            .map(|name| {
-                let args = [
-                    "perl", "register", "/bin/sh", "--make", "make", "--perl", name,
-                ];
-                let mut cmd = fixture.command(&args);
-                cmd.stdout(std::process::Stdio::null()).spawn().unwrap()
-            })
-            .collect();
-        for mut child in all {
-            assert!(child.wait().unwrap().success());
-        }
-        let ran = fixture.run(&mut fixture.command(&["perl", "list"]));
-        ran.ok();
-        for name in &names {
-            assert!(
-                ran.stdout.lines().any(|line| line == name),
-                "{name}: {}",
-                ran.show()
-            );
-        }
-        let config = fixture.read("config.toml");
-        assert_eq!(config.starts_with(CONFIG), !is_new, "{config}");
+    let names: Vec<String> = (0..24).map(|n| format!("p{n}")).collect();
+    let all: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let args = [
+                "perl", "register", "/bin/sh", "--make", "make", "--perl", name,
+            ];
+            let mut cmd = fixture.command(&args);
+            cmd.stdout(std::process::Stdio::null()).spawn().unwrap()
+        })
+        .collect();
+    for mut child in all {
+        assert!(child.wait().unwrap().success());
     }
+    let ran = fixture.run(&mut fixture.command(&["perl", "list"]));
+    ran.ok();
+    for name in &names {
+        assert!(
+            ran.stdout.lines().any(|line| line == name),
+            "{name}: {}",
+            ran.show()
+        );
+    }
+    let config = fixture.read("config.toml");
+    assert!(config.starts_with(CONFIG), "{config}");
 }
 
 #[test]

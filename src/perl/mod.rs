@@ -262,7 +262,7 @@ fn check_new_name(cx: &crate::Cx, name: &str) -> Result<()> {
         lib: Vec::new(),
     };
     insert_perl_section(
-        &config_file::read_or_template(&cx.config_path)?,
+        &config_file::read(&cx.config_path, cx.config_is_explicit)?,
         name,
         &entry,
     )
@@ -297,7 +297,7 @@ fn register(
         lib,
     };
 
-    config_file::edit(&cx.config_path, |text| {
+    config_file::edit(&cx.config_path, cx.config_is_explicit, |text| {
         insert_perl_section(text, name, &entry)
     })?;
 
@@ -319,7 +319,9 @@ fn select(cx: &crate::Cx, name: &str) -> Result<i32> {
         );
     }
 
-    config_file::edit(&cx.config_path, |text| set_perl_default(text, name))?;
+    config_file::edit(&cx.config_path, cx.config_is_explicit, |text| {
+        set_perl_default(text, name)
+    })?;
 
     println!(
         "`perl.default` is now `{name}` in {}",
@@ -642,6 +644,7 @@ mod tests {
             style: crate::style::Style::new(false),
             color: crate::config::ColorChoice::Never,
             config_path: PathBuf::from("/tmp/upt/config.toml"),
+            config_is_explicit: false,
             cache_dir: None,
             database_path: None,
             patch_perl: crate::config::PatchPerlMode::Auto,

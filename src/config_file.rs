@@ -18,11 +18,19 @@ use crate::config::DEFAULT_FILE;
 
 /// Replace the text of the config file at `path` with what `edit` makes of it. If there is
 /// none, that starts with the starter template, so that comments and unrelated sections are
-/// preserved either way. If `edit` fails, nothing is changed.
-pub fn edit(path: &Path, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+/// preserved either way. If it `must_exist`, because it is one that was asked for, that is an
+/// error instead, and nothing is made. If `edit` fails, nothing is changed.
+pub fn edit(
+    path: &Path,
+    must_exist: bool,
+    edit: impl FnOnce(&str) -> Result<String>,
+) -> Result<()> {
     let path = resolve(path)?;
+    // This is so as to not leave a lock, or a directory for it. It counts what there is once
+    // there is one.
+    read(&path, must_exist)?;
     let _lock = lock(&path)?;
-    let edited = edit(&read_or_template(&path)?)?;
+    let edited = edit(&read(&path, must_exist)?)?;
     replace(&path, &edited)
 }
 
@@ -40,10 +48,14 @@ pub fn create_default(path: &Path) -> Result<()> {
     }
 }
 
-/// The text of the config file, or the starter template if there is no such file.
-pub fn read_or_template(path: &Path) -> Result<String> {
+/// The text of the config file. If there is none, that is the starter template, or an error if
+/// it `must_exist`.
+pub fn read(path: &Path, must_exist: bool) -> Result<String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
+        Err(err) if err.kind() == ErrorKind::NotFound && must_exist => {
+            bail!("the config file {} is not there anymore", path.display())
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(DEFAULT_FILE.to_string()),
         Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
     }
@@ -172,10 +184,39 @@ mod tests {
             // It gets longer and shorter.
             for n in 0..200 {
                 let more = "# more\n".repeat(n % 7 * 500);
-                edit(&path, |_| Ok(format!("{DEFAULT_FILE}{more}"))).unwrap();
+                edit(&path, false, |_| Ok(format!("{DEFAULT_FILE}{more}"))).unwrap();
             }
             is_done.store(true, Ordering::Relaxed);
         });
+    }
+
+    #[test]
+    fn one_that_was_asked_for_is_not_made_again() {
+        let tmp = TempDir::new("explicit");
+        let path = tmp.0.join("config.toml");
+        let append = |text: &str| Ok(format!("{text}# more\n"));
+        for path in [&path, &tmp.0.join("none/config.toml")] {
+            let err = edit(path, true, append).unwrap_err().to_string();
+            assert!(err.ends_with("config.toml is not there anymore"), "{err}");
+        }
+        // Not even a lock.
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 0);
+
+        fs::write(&path, "a = 1\n").unwrap();
+        edit(&path, true, append).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = 1\n# more\n");
+
+        // It can also go while this waits for the lock.
+        let held = lock(&path).unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| edit(&path, true, append));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!waiting.is_finished());
+            fs::remove_file(&path).unwrap();
+            drop(held);
+            assert!(waiting.join().unwrap().is_err());
+        });
+        assert!(!path.exists());
     }
 
     #[test]
@@ -183,11 +224,11 @@ mod tests {
         let tmp = TempDir::new("failed");
         let path = tmp.0.join("sub/config.toml");
         let fails = |text: &str| -> Result<String> { bail!("{} bytes", text.len()) };
-        let err = edit(&path, fails).unwrap_err().to_string();
+        let err = edit(&path, false, fails).unwrap_err().to_string();
         assert_eq!(err, format!("{} bytes", DEFAULT_FILE.len()));
         assert!(!path.exists());
-        edit(&path, |_| Ok("a = 1\n".to_string())).unwrap();
-        edit(&path, fails).unwrap_err();
+        edit(&path, false, |_| Ok("a = 1\n".to_string())).unwrap();
+        edit(&path, false, fails).unwrap_err();
         assert_eq!(fs::read_to_string(&path).unwrap(), "a = 1\n");
         // What there is, is not replaced with the template either.
         create_default(&path).unwrap();
@@ -218,13 +259,13 @@ mod tests {
             // Nor is anything of ours left.
             assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), expected);
         };
-        edit(&path, |_| bail!("no")).unwrap_err();
+        edit(&path, false, |_| bail!("no")).unwrap_err();
         unchanged(others.len());
         create_default(&path).unwrap();
         unchanged(others.len() + 1);
-        edit(&path, |_| Ok("a = 1\n".to_string())).unwrap();
+        edit(&path, false, |_| Ok("a = 1\n".to_string())).unwrap();
         unchanged(others.len() + 1);
-        edit(&path, |_| bail!("no")).unwrap_err();
+        edit(&path, false, |_| bail!("no")).unwrap_err();
         unchanged(others.len() + 1);
         // This one only fails at the end.
         let dir = tmp.0.join("dir");
@@ -250,7 +291,7 @@ mod tests {
         create_default(&other).unwrap();
         assert_eq!(fs::read_to_string(&real).unwrap(), DEFAULT_FILE);
         fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
-        edit(&link, |text| Ok(format!("{text}# mine\n"))).unwrap();
+        edit(&link, false, |text| Ok(format!("{text}# mine\n"))).unwrap();
         assert!(fs::read_to_string(&real).unwrap().ends_with("# mine\n"));
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(
@@ -258,6 +299,6 @@ mod tests {
             0o600
         );
         symlink("loop", tmp.0.join("loop")).unwrap();
-        assert!(edit(&tmp.0.join("loop"), |text| Ok(text.to_string())).is_err());
+        assert!(edit(&tmp.0.join("loop"), false, |text| Ok(text.to_string())).is_err());
     }
 }

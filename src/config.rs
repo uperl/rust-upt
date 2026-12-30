@@ -331,13 +331,14 @@ pub enum ColorChoice {
 impl Config {
     /// Load the configuration from `path`.
     ///
-    /// A missing file is not an error and yields the default configuration; a
-    /// file that exists but does not parse is.
-    pub fn load(path: &Path) -> Result<Config> {
+    /// A missing file is not an error here, and yields `None`: whether there has to be one
+    /// is up to the caller. A file that exists but does not parse is an error.
+    pub fn load(path: &Path) -> Result<Option<Config>> {
         match fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text)
+                .map(Some)
                 .with_context(|| format!("failed to parse config file {}", path.display())),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Config::default()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(anyhow::Error::new(err)
                 .context(format!("failed to read config file {}", path.display()))),
         }

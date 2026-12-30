@@ -49,6 +49,11 @@ pub fn command() -> clap::Command {
         )
 }
 
+/// Whether [`run`] shows the help.
+pub fn asks_for_help(argv: &[String]) -> bool {
+    matches!(parse(argv), Ok(Parsed::Help))
+}
+
 /// Entry point for the `patchperl` drop-in replacement.
 pub fn run(_cx: &crate::Cx, argv: &[String]) -> Result<i32> {
     // Surface the `patch-perl` crate's `log` output (it warns about an

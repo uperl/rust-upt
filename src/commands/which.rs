@@ -67,8 +67,13 @@ pub fn command() -> clap::Command {
         )
 }
 
+/// Whether [`run`] shows the help.
+pub fn asks_for_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
 pub fn run(cx: &Cx, args: &[String]) -> Result<i32> {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    if asks_for_help(args) {
         print!("{HELP}");
         return Ok(0);
     }

@@ -3,6 +3,7 @@
 //! Built-in subcommands are handled directly; anything else is dispatched to an
 //! executable named `upt-<name>` found on `PATH`, so `upt foo` runs `upt-foo`.
 
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -41,6 +42,9 @@ pub struct Cx {
     /// styling (e.g. `metacpan`) fall back to this when not given `--color`.
     pub color: ColorChoice,
     pub config_path: PathBuf,
+    /// Whether that is from `--config` or `UPT_CONFIG`. Then it is never made, not even if it
+    /// is gone by the time that it is to be changed.
+    pub config_is_explicit: bool,
     pub cache_dir: Option<PathBuf>,
     /// Location of the user SQLite database. `None` only when the platform data
     /// directory cannot be determined. The file itself is not created until a
@@ -110,7 +114,7 @@ fn run() -> Result<i32> {
             .and_then(|stem| stem.to_str())
         && let Some(builtin) = commands::find_by_legacy_name(name)
     {
-        let cx = build_cx(None, None)?;
+        let cx = build_cx(None, None, (builtin.asks_for_help)(&raw[1..]))?;
         return (builtin.run)(&cx, &raw[1..]);
     }
 
@@ -127,7 +131,13 @@ fn run() -> Result<i32> {
         return commands::completions::run_standalone(&cli.args);
     }
 
-    let cx = build_cx(cli.config, cli.color)?;
+    let is_help = match cli.subcommand.as_deref() {
+        None => true,
+        Some(name) => {
+            commands::find(name).is_some_and(|builtin| (builtin.asks_for_help)(&cli.args))
+        }
+    };
+    let cx = build_cx(cli.config, cli.color, is_help)?;
 
     let Some(name) = cli.subcommand else {
         // No command given: usage to stderr, non-zero exit.
@@ -145,26 +155,84 @@ fn run() -> Result<i32> {
     }
 }
 
-/// Assemble the shared [`Cx`]: resolve the config path (writing a starter file
-/// on first run at the default location), load it, ensure the cache directory
-/// exists, and resolve the database path. `config_override` / `color_override`
-/// are the values from `upt`'s own `--config` / `--color`, absent when a
-/// drop-in replacement was invoked under its own name.
-fn build_cx(config_override: Option<PathBuf>, color_override: Option<ColorChoice>) -> Result<Cx> {
-    let (config_path, default_path) = match config_override {
-        Some(path) => (path, false),
-        None => (paths::config_file()?, true),
-    };
+/// The environment variable that names a config file. It is also set for external commands:
+/// see [`external::exec`].
+const CONFIG_VARIABLE: &str = "UPT_CONFIG";
 
-    // First run: drop a starter config file at the default location so the
-    // user has something to edit. Best effort — a failure here is not fatal,
-    // `Config::load` just falls back to the defaults. An explicit `--config`
-    // path is never created behind the user's back.
-    if default_path {
-        let _ = config_file::create_default(&config_path);
+/// The config file to use, and what says so.
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigFile {
+    /// One that was asked for, and by what. It has to be there.
+    Explicit(PathBuf, &'static str),
+    /// The one for this platform. It is made on the first run.
+    Default(PathBuf),
+}
+
+impl ConfigFile {
+    /// `option` is the value of `--config`, and `variable` that of [`CONFIG_VARIABLE`].
+    fn choose(option: Option<PathBuf>, variable: Option<OsString>) -> Result<Self> {
+        let explicit = option
+            .map(|path| (path, "--config"))
+            .or_else(|| variable.map(|path| (PathBuf::from(path), CONFIG_VARIABLE)));
+        match explicit {
+            Some((path, source)) if path.as_os_str().is_empty() => {
+                bail!("{source} is empty, and not the path of a config file")
+            }
+            Some((path, source)) => Ok(ConfigFile::Explicit(path, source)),
+            None => Ok(ConfigFile::Default(paths::config_file()?)),
+        }
     }
 
-    let config = Config::load(&config_path)?;
+    /// Read it. Whether it is there is only told by that, so that nothing can change between
+    /// looking and reading. If this `is_help`, it does not matter if it is not.
+    fn load(&self, is_help: bool) -> Result<Config> {
+        match self {
+            ConfigFile::Explicit(path, source) => match Config::load(path)? {
+                Some(config) => Ok(config),
+                None if is_help => Ok(Config::default()),
+                None => bail!(
+                    "the config file {} does not exist (from {source})",
+                    path.display()
+                ),
+            },
+            // First run: drop a starter config file at the default location so the
+            // user has something to edit. Best effort — a failure here is not fatal,
+            // it just falls back to the defaults.
+            ConfigFile::Default(path) => {
+                let _ = config_file::create_default(path);
+                Ok(Config::load(path)?.unwrap_or_default())
+            }
+        }
+    }
+}
+
+/// Assemble the shared [`Cx`]: find the config file and load it, ensure the cache directory
+/// exists, and resolve the database path. `config_override` / `color_override` are the values
+/// from `upt`'s own `--config` / `--color`, absent when a drop-in replacement was invoked under
+/// its own name. If this is only for some help, `is_help`, a config file that is not there does
+/// not matter.
+fn build_cx(
+    config_override: Option<PathBuf>,
+    color_override: Option<ColorChoice>,
+    is_help: bool,
+) -> Result<Cx> {
+    let variable = std::env::var_os(CONFIG_VARIABLE);
+    let (file, config) = match ConfigFile::choose(config_override, variable) {
+        Ok(file) => {
+            let config = file.load(is_help)?;
+            (file, config)
+        }
+        // One without a path. The default one is only shown then, and not made.
+        Err(_) if is_help => (
+            ConfigFile::Default(paths::config_file()?),
+            Config::default(),
+        ),
+        Err(err) => return Err(err),
+    };
+    let (config_path, config_is_explicit) = match file {
+        ConfigFile::Explicit(path, _) => (path, true),
+        ConfigFile::Default(path) => (path, false),
+    };
 
     // Best effort: make sure the cache directory exists so plugins and the
     // user can rely on it.
@@ -182,6 +250,7 @@ fn build_cx(config_override: Option<PathBuf>, color_override: Option<ColorChoice
         style: Style::new(style::resolve(choice, std::io::stdout().is_terminal())),
         color: choice,
         config_path,
+        config_is_explicit,
         cache_dir,
         database_path,
         patch_perl: config.perlbuild.patch_perl,
@@ -330,6 +399,30 @@ mod tests {
     #[test]
     fn unknown_global_option_errors() {
         assert!(Cli::parse(["--nope".to_string()].into_iter()).is_err());
+    }
+
+    #[test]
+    fn the_option_is_before_the_environment_and_that_before_the_default() {
+        let option = || Some(PathBuf::from("/o.toml"));
+        let variable = || Some(OsString::from("/v.toml"));
+        let choose = |option, variable| ConfigFile::choose(option, variable).unwrap();
+        let by_option = ConfigFile::Explicit(PathBuf::from("/o.toml"), "--config");
+        assert_eq!(choose(option(), variable()), by_option);
+        assert_eq!(choose(option(), None), by_option);
+        // An empty one does not matter then.
+        assert_eq!(choose(option(), Some(OsString::new())), by_option);
+        let by_variable = ConfigFile::Explicit(PathBuf::from("/v.toml"), "UPT_CONFIG");
+        assert_eq!(choose(None, variable()), by_variable);
+        assert!(matches!(choose(None, None), ConfigFile::Default(_)));
+        for (option, variable, source) in [
+            (None, Some(OsString::new()), "UPT_CONFIG"),
+            (Some(PathBuf::new()), variable(), "--config"),
+        ] {
+            let err = ConfigFile::choose(option, variable)
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with(&format!("{source} is empty")), "{err}");
+        }
     }
 
     #[test]

@@ -375,6 +375,7 @@ fn build_cmd(
         .env_remove("PERL_MB_OPT")
         .env_remove("PERL_LOCAL_LIB_ROOT")
         .env_remove("NONINTERACTIVE_TESTING")
+        .env_remove("AUTOMATED_TESTING")
         .env_remove("PERL_MM_USE_DEFAULT");
 
     (cmd, install_base, cache_home.join("upt/cpan"))
@@ -4685,6 +4686,135 @@ fn the_config_can_enable_reports() {
     let ran = mirror.run_with("local", &config, &["test", &dir], &[]);
     assert_eq!(ran.code, Some(0), "{}", ran.show());
     assert!(testers.grades().is_empty(), "{}", ran.show());
+}
+
+#[test]
+fn smoking_tells_every_step_and_reports() {
+    let Some(mirror) = TestMirror::new("smoke", &probe_dists()) else {
+        return;
+    };
+    let both = &["ProbeDep pass", "Probe pass"][..];
+    let target = &["Probe pass"][..];
+    let configured = "[cpan]\nsmoke = true\ninteractive = true";
+    let set: &[(&str, &str)] = &[
+        ("AUTOMATED_TESTING", "0"),
+        ("AUTHOR_TESTING", "mine"),
+        ("EXTENDED_TESTING", ""),
+    ];
+    // The variables, as `probe_dists` has them, and the reports that are made and sent.
+    let (smoke, not) = ("1 1 1 - - - EOF", "1 1 - - - - EOF");
+    let cases = [
+        ("install", "", &["--smoke"][..], &[][..], smoke, both, both),
+        ("install", "", &["--smoke", "-n"], &[], smoke, &[], &[]),
+        ("test", "", &["--smoke"], &[], smoke, both, both),
+        ("test", "", &["--smoke", "-n"], &[], smoke, target, target),
+        (
+            "test",
+            "",
+            &["--smoke", "--save-report"],
+            &[],
+            smoke,
+            both,
+            &[],
+        ),
+        (
+            "test",
+            "",
+            &["--smoke"],
+            set,
+            "1 1 1 mine -  EOF",
+            both,
+            both,
+        ),
+        // The others do not imply it, and leave the variable alone.
+        ("test", "", &["--report"], &[], not, both, both),
+        ("test", "", &["--non-interactive"], &[], not, &[], &[]),
+        (
+            "test",
+            "",
+            &["--report"],
+            set,
+            "1 1 0 mine -  EOF",
+            both,
+            both,
+        ),
+        ("install", configured, &[], &[], smoke, both, both),
+        ("test", configured, &["--no-report"], &[], smoke, &[], &[]),
+        (
+            "test",
+            configured,
+            &["--no-smoke", "--non-interactive"],
+            &[],
+            not,
+            &[],
+            &[],
+        ),
+        // This is not for smoking.
+        (
+            "installdeps",
+            configured,
+            &["--non-interactive"],
+            &[],
+            not,
+            &[],
+            &[],
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (n, (command, config, flags, env, expected, saved, sent)) in
+            cases.into_iter().enumerate()
+        {
+            let mirror = &mirror;
+            scope.spawn(move || {
+                let testers = Testers::new();
+                let config = testers.config(config);
+                let args = [&[command, "Acme::UPT::Probe"], flags].concat();
+                let ran = mirror.run_with(&format!("smoke-{n}"), &config, &args, env);
+                let case = format!("{args:?} {config}: {}", ran.show());
+                assert_eq!(ran.code, Some(0), "{case}");
+                assert_eq!(saved_grades(&ran).len(), saved.len(), "{case}");
+                assert_eq!(testers.grades(), sent, "{case}");
+
+                let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+                let no_test = flags.contains(&"-n");
+                for dist in ["ProbeDep", "Probe"] {
+                    for step in ["configure", "build", "test", "install"] {
+                        let is_target = dist == "Probe";
+                        let runs = match (is_target, command, step) {
+                            (true, "installdeps", _) => false,
+                            (true, "test", "install") => false,
+                            (true, "test", "test") => true,
+                            (_, _, "test") => !no_test,
+                            _ => true,
+                        };
+                        let start = format!("probe {dist} {step}: ");
+                        let found: Vec<&str> = log
+                            .lines()
+                            .filter_map(|line| line.strip_prefix(&start))
+                            .collect();
+                        // `make` does some of it again in later steps.
+                        assert_eq!(!found.is_empty(), runs, "{dist} {step}: {case}");
+                        for line in found {
+                            assert_eq!(line, expected, "{dist} {step}: {case}");
+                        }
+                    }
+                }
+                for (_, saved) in saved_reports(&ran) {
+                    let variables = &saved["report"]["environment"]["system"]["variables"];
+                    let value = expected.split(' ').nth(2).filter(|value| *value != "-");
+                    assert_eq!(variables["AUTOMATED_TESTING"].as_str(), value, "{case}");
+                }
+
+                if n == 0 {
+                    // It does not imply `--reinstall`.
+                    let ran = mirror.run_with(&format!("smoke-{n}"), "", &args, env);
+                    assert_eq!(ran.code, Some(0), "{}", ran.show());
+                    assert!(ran.steps("Probe").iter().all(|step| *step != "test"));
+                    assert!(saved_grades(&ran).is_empty(), "{}", ran.show());
+                }
+            });
+        }
+    });
 }
 
 #[test]

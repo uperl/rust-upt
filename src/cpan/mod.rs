@@ -49,11 +49,15 @@
 //! is installed already, and its prerequisites come from CPAN as always.
 //! `installdeps` also takes those in a [`cpanfile`] there, or one by itself.
 //!
+//! A SPEC of any command but `upload` can also be the URL or the path of an archive: see
+//! [`Archive`]. It is unpacked into the run directory, and then handled like a release from
+//! CPAN, but never taken for one: it is not skipped, recorded or reported as that.
+//!
 //! * `upt cpan download <SPEC>` only downloads and unpacks the release, and prints the
 //!   path of its directory. `upt cpan look <SPEC>` runs a [`shell`] there. Neither
 //!   needs a perl, runs anything of the distribution's, or looks at prerequisites.
 //!   `--verbose` tells on standard error how the release is found and downloaded.
-//!   A SPEC is a name here, since there is nothing to download for a directory.
+//!   A SPEC cannot be a directory here, since there is nothing to download for that.
 //!
 //! * `upt cpan upload <TARBALL>...` uploads one or more distribution tarballs
 //!   to PAUSE, the same way `cpan-upload` (from `CPAN::Uploader`) does for a
@@ -98,6 +102,8 @@
 //!   sits directly in here), with an `install.log` of its own.
 //!   If `upt cpan test` builds a release twice, the second one's files are named
 //!   `<dist>-<version>.attempt-2`.
+//! * `archives/<n>/` — the archives that were downloaded from a URL that was given. What
+//!   these are called need not say what they are, or be different.
 //! * `<dist>-<version>.install.log` — the original of that, which the build does
 //!   not touch. The one in the build directory is restored from it after each
 //!   step.
@@ -124,6 +130,7 @@ use cpan_packagedetails::PackageDetails;
 use metacpan_api_modern::Client;
 use metacpan_api_modern::reqwest::Url;
 use metacpan_api_modern::types::{DownloadUrl, Release};
+use percent_encoding::percent_decode_str;
 use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
 use serde_json::{Map, Value, json};
@@ -491,8 +498,10 @@ struct BuildArgs {
     common: CommonArgs,
 
     /// The modules or distributions this is about (e.g. `JSON::PP`, `JSON-PP`), or
-    /// directories with an unpacked distribution. Those have to have a `/` in them,
-    /// or be `.` or `..` (e.g. `./JSON-PP`).
+    /// directories with an unpacked distribution, or archives of one. The path of those
+    /// has to have a `/` in it, or be `.` or `..` (e.g. `./JSON-PP`,
+    /// `./JSON-PP-4.16.tar.gz`). An archive can also be an `http`, `https`, `ftp` or
+    /// `file` URL.
     #[arg(value_name = "SPEC", required = true)]
     packages: Vec<String>,
 
@@ -557,12 +566,12 @@ struct BuildArgs {
     no_static_install: bool,
 
     /// Take each SPEC for a module, and fail if there is none by that name,
-    /// rather than try it as a distribution. This is not about directories.
+    /// rather than try it as a distribution. This is not about directories and archives.
     #[arg(long, conflicts_with = "dist")]
     module: bool,
 
     /// Take each SPEC for a distribution, even if there is a module by that
-    /// name. This is not about directories.
+    /// name. This is not about directories and archives.
     #[arg(long)]
     dist: bool,
 }
@@ -582,7 +591,9 @@ struct FetchArgs {
     #[command(flatten)]
     common: CommonArgs,
 
-    /// The module or distribution to download (e.g. `JSON::PP`, `JSON-PP`).
+    /// The module or distribution to download (e.g. `JSON::PP`, `JSON-PP`), or an
+    /// archive of one: an `http`, `https`, `ftp` or `file` URL, or a path with a `/` in it
+    /// (e.g. `./JSON-PP-4.16.tar.gz`).
     #[arg(value_name = "SPEC")]
     package: String,
 
@@ -703,6 +714,7 @@ fn build(
             match target {
                 Target::Name(spec) => installer.build_spec(&client, spec).await?,
                 Target::Directory(dir) => installer.build_directory(&client, &dir).await?,
+                Target::Archive(archive) => installer.build_archive(&client, &archive).await?,
                 Target::Cpanfile(file) => installer.install_cpanfile(&client, &file, None).await?,
             }
         }
@@ -743,8 +755,9 @@ fn metacpan_client(cx: &crate::Cx, cpan: &ResolvedCpan) -> Result<Client> {
 /// the absolute path of its directory. Progress goes to standard error.
 fn download_release(cx: &crate::Cx, args: FetchArgs) -> Result<PathBuf> {
     let spec = &args.package;
-    if is_path(spec) {
-        bail!("{spec} is a path, and not the name of a module or distribution");
+    let target = Target::new(spec, Goal::Install)?;
+    if matches!(target, Target::Directory(_) | Target::Cpanfile(_)) {
+        bail!("{spec} is a path, and not the name of a module or distribution, or an archive");
     }
     let cpan = args.common.resolve(cx);
     let run_dir = std::path::absolute(create_run_dir(cx)?)?;
@@ -758,9 +771,25 @@ fn download_release(cx: &crate::Cx, args: FetchArgs) -> Result<PathBuf> {
         let client = metacpan_client(cx, &cpan)?;
         let mut releases = Releases::new(cpan, kind(args.module, args.dist));
         releases.verbose = args.verbose;
-        let (release, _) = releases.resolve_spec(&client, spec).await?;
-        let (_, dir) = releases.unpack(&client, &run_dir, &release).await?;
-        eprintln!("{}  fetch  ok", release.label());
+        let (label, dir) = match &target {
+            Target::Archive(archive) => {
+                let unpacked = releases.unpack_archive(&client, &run_dir, archive).await?;
+                (unpacked.label, unpacked.dir)
+            }
+            _ => {
+                let found = releases.resolve_spec(&client, spec).await;
+                let (release, _) = found.map_err(|err| {
+                    let path = Path::new(spec);
+                    match path.is_file() && !cpanfile::is_cpanfile(path) {
+                        true => err.context(format!("for the file, use `./{spec}`")),
+                        false => err,
+                    }
+                })?;
+                let (_, dir) = releases.unpack(&client, &run_dir, &release).await?;
+                (release.label(), dir)
+            }
+        };
+        eprintln!("{label}  fetch  ok");
         Ok(dir)
     })
 }
@@ -970,27 +999,30 @@ async fn load_mirror_index(client: &Client, mirror_base_url: &str) -> Result<Pac
 
 /// Fetch `url`'s bytes. `http(s)://` goes through `http`; `file://` is read
 /// straight off the local filesystem; `ftp://` uses a small built-in
-/// anonymous-passive FTP client. `ftps://` is not supported.
+/// anonymous-passive FTP client. `ftps://` is not supported. No error shows what can be a
+/// secret in the URL.
 pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
     if let Some(path) = file_url_path(url)? {
         return std::fs::read(&path).with_context(|| format!("reading {}", path.display()));
     }
     if url.starts_with("ftp://") {
-        return fetch_ftp(url).with_context(|| format!("fetching {url}"));
+        return fetch_ftp(url).with_context(|| format!("fetching {}", url_redact(url)));
     }
     let response = http
         .get(url)
         .send()
         .await
-        .with_context(|| format!("requesting {url}"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("requesting {}", url_redact(url)))?;
     let status = response.status();
     if !status.is_success() {
-        bail!("{url}: HTTP {}", status.as_u16());
+        bail!("{}: HTTP {}", url_redact(url), status.as_u16());
     }
     Ok(response
         .bytes()
         .await
-        .with_context(|| format!("reading the response body of {url}"))?
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("reading the response body of {}", url_redact(url)))?
         .to_vec())
 }
 
@@ -1000,10 +1032,6 @@ pub(crate) async fn fetch(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> 
 /// behind it then has a signature that does not match.
 pub(crate) fn archive_url(mirror_base_url: &str, path: &str) -> String {
     let base = mirror_base_url.trim_end_matches('/');
-    // `fetch_ftp` sends the path as it is in the URL.
-    if base.starts_with("ftp://") {
-        return format!("{base}/authors/id/{path}");
-    }
     let path = path
         .replace('%', "%25")
         .replace('#', "%23")
@@ -1037,15 +1065,24 @@ struct FtpUrl {
 }
 
 fn parse_ftp_url(url: &str) -> Result<FtpUrl> {
-    let parsed = Url::parse(url).with_context(|| format!("invalid ftp URL {url}"))?;
+    let shown = url_redact(url);
+    let parsed = Url::parse(url).context("invalid ftp URL")?;
     if parsed.scheme() != "ftp" {
-        bail!("{url}: not an ftp URL (ftps is not supported)");
+        bail!("{shown}: not an ftp URL (ftps is not supported)");
+    }
+    // The server knows nothing of URLs.
+    let path = percent_decode_str(parsed.path())
+        .decode_utf8()
+        .with_context(|| format!("{shown}: the path is not UTF-8"))?;
+    // It would be the end of the command, and the start of another.
+    if path.contains(['\r', '\n', '\0']) {
+        bail!("{shown}: the path has a line break in it");
     }
     Ok(FtpUrl {
         host: parsed
             .host_str()
             .filter(|host| !host.is_empty())
-            .with_context(|| format!("{url}: missing host"))?
+            .with_context(|| format!("{shown}: missing host"))?
             .to_string(),
         port: parsed.port().unwrap_or(21),
         user: match parsed.username() {
@@ -1053,7 +1090,7 @@ fn parse_ftp_url(url: &str) -> Result<FtpUrl> {
             name => name.to_string(),
         },
         pass: parsed.password().unwrap_or("anonymous@").to_string(),
-        path: parsed.path().to_string(),
+        path: path.into_owned(),
     })
 }
 
@@ -1320,8 +1357,76 @@ enum Target {
     Name(String),
     /// A local directory, as an absolute path.
     Directory(PathBuf),
+    /// An archive of a distribution, wherever it is.
+    Archive(Archive),
     /// A local `cpanfile`, as an absolute path.
     Cpanfile(PathBuf),
+}
+
+/// An archive that is given as such, and not found by name. Whatever it is called, or says
+/// that it is, it need not be what is on CPAN as that.
+#[derive(Debug, PartialEq, Eq)]
+enum Archive {
+    /// To be downloaded. This can have secrets in it: see [`url_redact`].
+    Url(Url),
+    /// A local file, as an absolute path. It is only read.
+    File(PathBuf),
+}
+
+impl Archive {
+    /// The one at the URL `spec`, or `None` if that is not written as a URL.
+    fn from_url(spec: &str) -> Result<Option<Self>> {
+        let Some((scheme, rest)) = spec.split_once(':') else {
+            return Ok(None);
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        // One letter is a drive.
+        let is_scheme = scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+        let is_url = rest.starts_with("//") || (scheme == "file" && rest.starts_with('/'));
+        if !is_scheme || !is_url {
+            return Ok(None);
+        }
+        if !["http", "https", "ftp", "file"].contains(&scheme.as_str()) {
+            bail!("a SPEC is a `{scheme}` URL, but only http, https, ftp and file are supported");
+        }
+        // Not all of it, which can have a secret.
+        let url = Url::parse(spec)
+            .with_context(|| format!("a SPEC that starts with `{scheme}:` is not a valid URL"))?;
+        match file_url_path(url.as_str())? {
+            Some(path) => Self::from_file(spec, path).map(Some),
+            None => Ok(Some(Archive::Url(url))),
+        }
+    }
+
+    /// The local file at the absolute `path`, which is what `spec` says.
+    fn from_file(spec: &str, path: PathBuf) -> Result<Self> {
+        let what = || format!("local archive {spec}");
+        // Reading a pipe, for one, may never end.
+        if !fs::metadata(&path).with_context(what)?.is_file() {
+            bail!("{spec} is not a file");
+        }
+        match cpan_distribution_extractor::detect(&path) {
+            Ok(_) => Ok(Archive::File(path)),
+            Err(cpan_distribution_extractor::Error::UnknownFormat { .. }) => {
+                bail!("{spec} is neither a directory nor an archive of a distribution")
+            }
+            Err(err) => Err(anyhow::Error::new(err).context(what())),
+        }
+    }
+}
+
+/// An [`Archive`] that is unpacked.
+struct Unpacked {
+    label: String,
+    /// What its files in the run directory are named after.
+    name: String,
+    /// What its metadata says that it is, if it has any.
+    release: Option<Resolved>,
+    dir: PathBuf,
 }
 
 /// Whether a SPEC is written as a path and not as a name.
@@ -1332,22 +1437,26 @@ fn is_path(spec: &str) -> bool {
 impl Target {
     /// Tell which it is from how it is written, and not from what there is: only a
     /// path has a directory separator, or is `.` or `..`. No name does, and a
-    /// directory never gets in the way of a name.
+    /// directory or file never gets in the way of a name. What a path is depends on what
+    /// is there.
     fn new(spec: &str, goal: Goal) -> Result<Self> {
+        if let Some(archive) = Archive::from_url(spec)? {
+            return Ok(Target::Archive(archive));
+        }
         if !is_path(spec) {
             return Ok(Target::Name(spec.to_string()));
         }
         let is_cpanfile = cpanfile::is_cpanfile(Path::new(spec));
         let what = || match is_cpanfile {
             true => format!("local cpanfile {spec}"),
-            false => format!("local directory {spec}"),
+            false => format!("local directory or archive {spec}"),
         };
         let is_dir = fs::metadata(spec).with_context(what)?.is_dir();
         let path = std::path::absolute(spec).with_context(what)?;
         if is_dir {
             Ok(Target::Directory(path))
         } else if !is_cpanfile {
-            bail!("{spec} is not a directory")
+            Archive::from_file(spec, path).map(Target::Archive)
         } else if goal != Goal::InstallDeps {
             bail!("{spec} is a cpanfile, not a directory: that is only for `installdeps`")
         } else {
@@ -1363,8 +1472,11 @@ struct Subject {
     /// What its files in the run directory are called.
     name: String,
     /// The release that it is, if that is known. Without metadata, a local directory
-    /// has only a label, since what the directory is called says nothing for sure.
+    /// has only a label, since what the directory is called says nothing for sure. The same
+    /// goes for an archive that was not found by name.
     release: Option<Resolved>,
+    /// Whether it is as it is on CPAN: it was found by name.
+    is_from_cpan: bool,
     /// Where to install it, or its prerequisites if it is not to be installed.
     place: Place,
 }
@@ -1583,7 +1695,7 @@ impl Releases {
         self.note(&label, "download", url_redact(&release.url));
         let bytes = fetch(client.http(), &release.url)
             .await
-            .with_context(|| format!("fetching {}", release.url))?;
+            .with_context(|| format!("fetching {}", url_redact(&release.url)))?;
         self.note(&label, "download", format!("got {} bytes", bytes.len()));
         verify_sha256(&bytes, release.checksum.as_deref(), &label)?;
         if let Some(checksum) = &release.checksum {
@@ -1601,13 +1713,98 @@ impl Releases {
         let unpacking = run_dir.join(format!("{name}.unpacking"));
         let line = format!("{} to {}", archive_path.display(), target.display());
         self.note(&label, "unpack", line);
-        let extracted = cpan_distribution_extractor::extract(&archive_path, &unpacking)
-            .with_context(|| format!("unpacking {}", archive_path.display()))?;
-        fs::rename(&extracted, &target)
-            .with_context(|| format!("renaming {} to {}", extracted.display(), target.display()))?;
+        move_dir(&extract(&archive_path, &unpacking)?, &target)?;
         let _ = fs::remove_dir(&unpacking);
         Ok((name, target))
     }
+
+    /// Get `archive` and unpack it into `run_dir`. Only then is there something that tells
+    /// what it is: its metadata or, just for what to call it, the directory in it.
+    async fn unpack_archive(
+        &self,
+        client: &Client,
+        run_dir: &Path,
+        archive: &Archive,
+    ) -> Result<Unpacked> {
+        // One for each, since they can all be called the same, or like something else.
+        let archives = run_dir.join("archives");
+        fs::create_dir_all(&archives)
+            .with_context(|| format!("creating {}", archives.display()))?;
+        let mut number = 1;
+        let work = loop {
+            let dir = archives.join(number.to_string());
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => number += 1,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("creating {}", dir.display()));
+                }
+            }
+        };
+        let (shown, path) = match archive {
+            Archive::File(path) => (path.display().to_string(), path.clone()),
+            Archive::Url(url) => {
+                let shown = url_redact(url.as_str());
+                self.note(&shown, "download", "without a checksum");
+                let bytes = fetch(client.http(), url.as_str())
+                    .await
+                    .with_context(|| format!("fetching {shown}"))?;
+                self.note(&shown, "download", format!("got {} bytes", bytes.len()));
+                verify_sha256(&bytes, None, &shown)?;
+                let path = work.join(url_file_name(url));
+                fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+                (shown, path)
+            }
+        };
+        let unpacking = work.join("unpacking");
+        let extracted = extract(&path, &unpacking)?;
+        let meta = metadata::read(&extracted, metadata::META)
+            .with_context(|| format!("in the archive {shown}"))?;
+        let release = meta.as_ref().map(local_release);
+        let label = match &release {
+            Some(release) => release.label(),
+            None => directory_label(&extracted),
+        };
+        let name = free_name(run_dir, &label);
+        let dir = run_dir.join(&name);
+        self.note(&label, "unpack", format!("{shown} to {}", dir.display()));
+        move_dir(&extracted, &dir)?;
+        // Nothing is left of these for a local file.
+        for dir in [&unpacking, &work, &archives] {
+            let _ = fs::remove_dir(dir);
+        }
+        Ok(Unpacked {
+            label,
+            name,
+            release,
+            dir,
+        })
+    }
+}
+
+/// Unpack `archive` into the new directory `into`, and return the one directory in it.
+fn extract(archive: &Path, into: &Path) -> Result<PathBuf> {
+    let extracted = cpan_distribution_extractor::extract(archive, into)
+        .with_context(|| format!("unpacking {}", archive.display()))?;
+    // It can be a link, too, to anywhere.
+    let is_dir = fs::symlink_metadata(&extracted).is_ok_and(|meta| meta.is_dir());
+    if !is_dir {
+        bail!("{} does not have a directory in it", archive.display());
+    }
+    Ok(extracted)
+}
+
+fn move_dir(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to).with_context(|| format!("renaming {} to {}", from.display(), to.display()))
+}
+
+/// What to save what is at `url` as. The end can matter, which is the extension.
+fn url_file_name(url: &Url) -> String {
+    let last = url.path().rsplit('/').next().unwrap_or_default();
+    let name = file_name_part(&percent_decode_str(last).decode_utf8_lossy());
+    // Only ASCII is left.
+    let start = name.len().saturating_sub(100);
+    file_name_part(&name[start..])
 }
 
 impl Installer {
@@ -1626,7 +1823,7 @@ impl Installer {
                         let path = Path::new(&spec);
                         if path.is_dir() {
                             err.context(format!("for the directory, use `./{spec}`"))
-                        } else if path.is_file() && cpanfile::is_cpanfile(path) {
+                        } else if path.is_file() {
                             err.context(format!("for the file, use `./{spec}`"))
                         } else {
                             err
@@ -1696,11 +1893,50 @@ impl Installer {
             label,
             name,
             release,
+            is_from_cpan: false,
             place: Place::Permanent,
         };
         let result = self
             .run_steps(client, subject, dist, self.goal, Some(local))
             .await;
+        *self.target.lock().unwrap() = None;
+        result
+    }
+
+    /// Handle an archive that was not found by name. Like with a directory, that is always
+    /// done. But it is built where it is unpacked, and what it says about itself is from
+    /// when it was packed, so other than that it is handled like a release.
+    async fn build_archive(&self, client: &Client, archive: &Archive) -> Result<()> {
+        let key = match archive {
+            Archive::Url(url) => url.to_string(),
+            Archive::File(path) => fs::canonicalize(path)
+                .with_context(|| format!("local archive {}", path.display()))?
+                .display()
+                .to_string(),
+        };
+        if !self.mark_started(&key, self.goal, Place::Permanent) {
+            return Ok(());
+        }
+        let unpacked = self
+            .releases
+            .unpack_archive(client, &self.run_dir, archive)
+            .await?;
+        let label = unpacked.label;
+        match archive {
+            Archive::Url(_) => println!("{label}  fetch  ok"),
+            Archive::File(path) => println!("{label}  local  {}", path.display()),
+        }
+        let dist = self.open_distribution(&unpacked.dir, Place::Permanent)?;
+        let release = unpacked.release;
+        *self.target.lock().unwrap() = release.as_ref().map(|r| r.distribution.clone());
+        let subject = Subject {
+            label,
+            name: unpacked.name,
+            release,
+            is_from_cpan: false,
+            place: Place::Permanent,
+        };
+        let result = self.run_steps(client, subject, dist, self.goal, None).await;
         *self.target.lock().unwrap() = None;
         result
     }
@@ -2027,7 +2263,7 @@ impl Installer {
     /// Install the distribution that provides `dep.module`, unless it is already
     /// satisfied on the build interpreter's search path or has already been
     /// installed in this run. A distribution to test, to install only the
-    /// prerequisites of, or to install from a local directory, is not installed for its own sake, or that of its prerequisites: like in any other cycle, the
+    /// prerequisites of, or to install from a local directory or an archive, is not installed for its own sake, or that of its prerequisites: like in any other cycle, the
     /// build goes on without, and fails if it cannot do that.
     fn install_dep<'a>(
         &'a self,
@@ -2060,7 +2296,7 @@ impl Installer {
                 let why = match self.goal {
                     Goal::InstallDeps => "is only to have its prerequisites installed",
                     Goal::Test => "is being tested",
-                    Goal::Install => "is being installed from a local directory",
+                    Goal::Install => "is being installed from a local directory or archive",
                 };
                 eprintln!(
                     "warning: {} is not installed, because {}-{} {why}",
@@ -2196,6 +2432,7 @@ impl Installer {
             label,
             name,
             release: Some(resolved),
+            is_from_cpan: true,
             place,
         };
         self.run_steps(client, subject, dist, goal, None).await
@@ -2216,6 +2453,7 @@ impl Installer {
             label,
             name,
             mut release,
+            is_from_cpan,
             place,
         } = subject;
         // It was built before, but only for a while. It is built again, since what is built
@@ -2223,14 +2461,14 @@ impl Installer {
         let is_tested = !self.no_test
             && !self.retest
             && goal == Goal::Install
-            && local.is_none()
+            && is_from_cpan
             && self.tested.lock().unwrap().contains(&label);
         // `--no-test` is not about what is there to be tested.
         let no_test = is_tested || (self.no_test && goal != Goal::Test);
         // Only for one that is as it is on CPAN.
         let mut testing = match goal {
             Goal::Install if no_test => None,
-            Goal::Install | Goal::Test if local.is_none() => self.begin_report(release.as_ref()),
+            Goal::Install | Goal::Test if is_from_cpan => self.begin_report(release.as_ref()),
             _ => None,
         };
         // For what only the steps need.
@@ -2413,7 +2651,7 @@ impl Installer {
                 finished?;
                 tree
             };
-            // Without metadata, this is the first to say what is in a local directory. It is
+            // Without metadata, this is the first to say what is in a directory or archive. It is
             // still logged by the name it started with.
             if release.is_none()
                 && let Some(mymeta) = &dist.distribution_mymeta
@@ -2510,7 +2748,7 @@ impl Installer {
         // just installs it again.
         let recorded = match &release {
             Some(release) => {
-                installed::record(&self.perl_in(place), release, &dist.root, local.is_some())
+                installed::record(&self.perl_in(place), release, &dist.root, !is_from_cpan)
             }
             None => Err(anyhow!(
                 "there is no metadata that says which distribution and version it is"
@@ -2867,7 +3105,7 @@ fn free_name(run_dir: &Path, label: &str) -> String {
     name
 }
 
-/// The release that the metadata in a local directory says it is.
+/// The release that the metadata in a local directory, or an archive, says it is.
 fn local_release(meta: &cpan_distribution_meta::Meta) -> Resolved {
     Resolved {
         distribution: file_name_part(&meta.name.replace("::", "-")),
@@ -3955,9 +4193,11 @@ mod tests {
         let file = file_url_path(&url).unwrap().unwrap();
         assert_eq!(file, Path::new("/m/authors/id/A/a%b#c?d+e"));
 
-        // This is sent as it is.
+        // This is not sent escaped.
         let ftp = parse_ftp_url(&archive_url("ftp://m/CPAN", "A/a+b")).unwrap();
         assert_eq!(ftp.path, "/CPAN/authors/id/A/a+b");
+        let ftp = parse_ftp_url(&archive_url("ftp://m/CPAN", "A/a%b#c?d+e")).unwrap();
+        assert_eq!(ftp.path, "/CPAN/authors/id/A/a%b#c?d+e");
     }
 
     #[tokio::test]
@@ -4010,6 +4250,65 @@ mod tests {
             let err = format!("{:#}", new(bad).unwrap_err());
             assert!(err.contains(bad) && err.contains("directory"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_target_is_an_archive_if_it_is_a_url_or_a_file() {
+        let dir = std::env::temp_dir().join(format!("upt archive-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let new = |spec: &str| Target::new(spec, Goal::Install);
+        for spec in [
+            "https://example.org/Foo-1.0.tar.gz",
+            "HTTP://me:pw@example.org/get?id=1#x",
+            "ftp://example.org/a%20b.zip",
+        ] {
+            let url = Url::parse(spec).unwrap();
+            assert_eq!(new(spec).unwrap(), Target::Archive(Archive::Url(url)));
+        }
+        // By what is in it, or what it is called.
+        let zip = dir.join("no extension");
+        fs::write(&zip, b"PK\x03\x04").unwrap();
+        let tar = dir.join("x.tar.gz");
+        fs::write(&tar, "").unwrap();
+        for file in [zip, tar] {
+            let expected = Target::Archive(Archive::File(file.clone()));
+            assert_eq!(new(file.to_str().unwrap()).unwrap(), expected);
+            let url = Url::from_file_path(&file).unwrap();
+            assert_eq!(new(url.as_str()).unwrap(), expected, "{url}");
+        }
+        let text = dir.join("text");
+        fs::write(&text, "text").unwrap();
+        let url = |path: &Path| Url::from_file_path(path).unwrap().to_string();
+        for (bad, why) in [
+            (url(&text), "neither a directory nor an archive"),
+            (url(&dir), "is not a file"),
+            (url(&dir.join("none.tar.gz")), "none.tar.gz"),
+            ("file://elsewhere/x.tar.gz".to_string(), "not a local path"),
+            ("git://example.org/x".to_string(), "only http, https, ftp"),
+            ("https://".to_string(), "not a valid URL"),
+            ("https://me:hush@h:port/x".to_string(), "not a valid URL"),
+        ] {
+            let err = format!("{:#}", new(&bad).unwrap_err());
+            assert!(err.contains(why) && !err.contains("hush"), "{bad}: {err}");
+        }
+        assert_eq!(new("file::Foo").unwrap(), Target::Name("file::Foo".into()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_url_is_saved_as_is_safe() {
+        for (url, name) in [
+            ("https://h/a/Foo-1.0.tar.gz?sig=x", "Foo-1.0.tar.gz"),
+            ("https://h/My%20Foo%2F..%2Fx.zip", "My-Foo-..-x.zip"),
+            ("https://h/%2e%2e%2f", "-"),
+            ("https://h/a/", "unknown"),
+            ("https://h", "unknown"),
+        ] {
+            assert_eq!(url_file_name(&Url::parse(url).unwrap()), name, "{url}");
+        }
+        let long = format!("https://h/{}.tar.gz", "x".repeat(500));
+        let name = url_file_name(&Url::parse(&long).unwrap());
+        assert!(name.len() == 100 && name.ends_with("x.tar.gz"), "{name}");
     }
 
     #[test]
@@ -4407,6 +4706,13 @@ mod tests {
             (t.user.as_str(), t.pass.as_str(), t.port),
             ("bob", "s3cr3t", 2121)
         );
+
+        assert_eq!(parse_ftp_url("ftp://h/a%20b%25").unwrap().path, "/a b%");
+        // This would send a command of its own.
+        for bad in ["ftp://me:hush@h/a%0D%0ADELE%20b", "ftp://me:hush@h/%ff"] {
+            let err = format!("{:#}", parse_ftp_url(bad).unwrap_err());
+            assert!(!err.contains("hush"), "{err}");
+        }
 
         // `ftps` is rejected; only plain FTP is supported.
         assert!(parse_ftp_url("ftps://secure.example/x").is_err());

@@ -146,6 +146,27 @@ and are handled in the order they are in.
   they all are, nothing is fetched, not even the index of a mirror. If one of them is
   in a local directory too, put that first.
 
+A `SPEC` can also be an archive of a distribution, by its URL or its path:
+
+```sh
+upt cpan install https://example.org/Foo-Bar-1.23.tar.gz
+upt cpan install ./Foo-Bar-1.23.tar.gz
+```
+
+* A URL can be `https://`, `http://`, `ftp://` or `file:///absolute/path`. A path is taken
+  for one like that of a directory is, so it has to have a `/` in it. CPAN is only asked
+  for prerequisites.
+* It can be anything that a release on CPAN can be: a `.tar`, also compressed with gzip,
+  bzip2 or xz, or a `.zip`, with one directory in it. What it is called does not matter: what
+  it is comes from its `META.json` or `META.yml`, or else from configuring it.
+* It is unpacked into the run directory, and built there. A local file is only read.
+* There is nothing to check a download against, and a warning says so.
+* It is never skipped, even if its version is installed, and is not taken for the release on
+  CPAN of that version afterwards. There are no [reports](#reports-for-cpan-testers) about it.
+* Unlike with a directory, its metadata is trusted to be up to date, as for a release: it
+  can be installed [statically](#upt-cpan-install-spec), for one.
+* User names, passwords and queries in URLs are not shown or logged.
+
 What a distribution needs to be configured is what its `META.json` or `META.yml` says,
 and nothing is added to that. If it has neither, like some old ones, that is taken to be
 `Module::Build` for a `Build.PL`, or `ExtUtils::MakeMaker` for a `Makefile.PL`, and the
@@ -262,6 +283,7 @@ newest where symlinks are supported):
 * `<dist>-<version>/` — the unpacked tarball, with an `install.log` that has only
   the output of that distribution's steps. It is written as they run, and kept
   whether or not they succeed.
+* `archives/<n>/` — the archives that were downloaded from a URL that was a `SPEC`.
 * `<dist>-<version>.install.log` — the original of that log. If a build changes or
   removes the one in its directory, that is restored from this after each step. A
   directory by that name is left alone, and then this is the only log.
@@ -278,7 +300,7 @@ step of each `SPEC`. What it needs, for its tests too, is installed. If its test
 fail, so does the command.
 
 A `SPEC` is always built and tested, even if it is already installed. It can be a
-local directory, as with `install`: `upt cpan test .`. The options are those of `install`, except that:
+local directory or an archive, as with `install`: `upt cpan test .`. The options are those of `install`, except that:
 
 * there is no `--reinstall` or `--ephemeral-build-deps`;
 * `--no-test` (`-n`) is only for prerequisites, which are then installed untested
@@ -312,7 +334,7 @@ saves them, with a warning. No Perl modules are needed for any of this.
 There is a report about each `SPEC` and each prerequisite that is tested, and none about
 what is not: with `-n`, only `upt cpan test` makes one, about each `SPEC`. The same goes
 for what is already installed, for what `--ephemeral-build-deps` does not test again, for
-local directories, and for the prerequisites that `installdeps` installs.
+local directories, for archives that are not found by name, and for the prerequisites that `installdeps` installs.
 
 | Grade     | When |
 |-----------|------|
@@ -432,7 +454,8 @@ upt cpan installdeps ./cpanfile
   or `--try-suggested`, such a module is skipped with a warning.
 * Not supported, with a warning: optional features (`feature`), which are not
   installed, and `mirror`.
-* Only `installdeps` uses a `cpanfile`, and not the one in a release from CPAN.
+* Only `installdeps` uses a `cpanfile`, and not the one in a release from CPAN or another
+  archive.
 
 As with `test`, a `SPEC` is not installed for itself or for one of its own
 prerequisites, with a warning, but it is if another `SPEC` needs it.
@@ -453,8 +476,8 @@ of the same kind. The directory is kept. Nothing is configured, built, tested or
 installed, prerequisites are not looked at, and no perl is needed.
 
 The options are those of `install` that are about finding a release: `--module`,
-`--dist`, `--source`, `--metacpan-base-url` and `--mirror-base-url`. A local directory
-or `cpanfile` is not a `SPEC` here.
+`--dist`, `--source`, `--metacpan-base-url` and `--mirror-base-url`. A `SPEC` can be the URL
+or path of an archive here too, but not a local directory or `cpanfile`.
 
 `-v` (`--verbose`) also shows how the release is found, where it is downloaded from,
 its checksum if that is known and was verified, and where it is unpacked. All of that

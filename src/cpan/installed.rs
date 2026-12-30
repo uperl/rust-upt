@@ -17,7 +17,8 @@
 //! distribution has a newer record in the same library, and the modules that
 //! perl would load are the ones it lists, from that library.
 //!
-//! What was installed from a local directory has a record too, but one that says so:
+//! What was installed from a local directory, or from an archive that was given instead of
+//! a name, has a record too, but one that says so:
 //! whatever its version is, it need not be what was released as that.
 //!
 //! Any doubt means "not known to be installed".
@@ -52,7 +53,8 @@ struct Record {
     /// The archive's path under `authors/id/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pathname: Option<String>,
-    /// Whether this was installed from a local directory. Only `upt` writes this.
+    /// Whether this was installed from a local directory, or from an archive that was not
+    /// found by name. Only `upt` writes this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local: bool,
 }

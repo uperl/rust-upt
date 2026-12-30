@@ -35,7 +35,7 @@ use cpan_distribution_build::{Dependencies, Dependency, Perl};
 use serde::{Deserialize, Serialize};
 
 use super::{Resolved, metadata, split_release_name};
-use crate::dist::same_version;
+use crate::dist::{same_version, starts_like_version};
 
 /// The parts of `install.json` used here. `cpanm` writes the same fields.
 #[derive(Debug, Serialize, Deserialize)]
@@ -210,10 +210,8 @@ fn records(dirs: &[PathBuf], distribution: &str) -> Vec<Found> {
     // Only a shortcut, to not read every record: `dist` is what counts.
     for (when, _, record) in read_records(dirs, |name| name.starts_with(&prefix)) {
         // `Foo-Bar-1.0` is not a release of `Foo`.
-        let Some(version) = record.dist.strip_prefix(&prefix).filter(|version| {
-            let number = version.strip_prefix('v').unwrap_or(version);
-            number.starts_with(|c: char| c.is_ascii_digit())
-        }) else {
+        let version = record.dist.strip_prefix(&prefix);
+        let Some(version) = version.filter(|version| starts_like_version(version)) else {
             continue;
         };
         out.push((when, version.to_string(), record));

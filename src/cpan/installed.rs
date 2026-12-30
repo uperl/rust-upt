@@ -2,7 +2,7 @@
 //!
 //! For a module, that is when the one perl loads has the version it has in the
 //! latest release: [`module_is_current`]. For a distribution, it is when all of
-//! the latest release is installed: [`distribution_is_current`].
+//! the latest release is installed: [`current_versions`].
 //!
 //! The latter takes more than looking at the modules. Perl itself keeps no such record, and a distribution's version need not be
 //! the version of any module in it. So this uses the convention `cpanm` set:
@@ -107,42 +107,56 @@ pub(super) fn module_is_current(
     latest: Option<&str>,
     release: &Resolved,
 ) -> bool {
-    let Some(found) = perl.clone().with_lib(search_path(perl)).module(module) else {
+    let Some(found) = as_searched(perl).module(module) else {
         return false;
     };
     match (found.version, latest) {
         (Some(installed), Some(latest)) => same_version(&installed, latest),
         // Without versions to compare, all of the release will do.
-        _ => distribution_is_current(perl, release),
+        _ => current_versions(perl, release).is_some(),
     }
 }
 
-/// Whether all of `release` is known to be what `perl` has installed.
-pub(super) fn distribution_is_current(perl: &Perl, release: &Resolved) -> bool {
-    let dirs = search_path(perl);
-    let libraries = libraries(perl, &dirs);
-    // This looks through `dirs` first, in their order.
-    let perl = perl.clone().with_lib(dirs);
-    libraries
-        .iter()
-        .any(|library| recorded(&perl, release, library))
+/// `perl`, but one that looks for modules in the order that it does when it runs. That is
+/// asked again, since perl only searches the directory for its architecture if that is there,
+/// and this run may have made it.
+pub(super) fn as_searched(perl: &Perl) -> Perl {
+    let now = perl.clone().with_lib(perl.lib.clone());
+    let dirs = search_path(&now);
+    now.with_lib(dirs)
 }
 
-/// Whether the records in `library` show that `release` is installed there, and
-/// is the one that `perl` uses.
-fn recorded(perl: &Perl, release: &Resolved, library: &Library) -> bool {
-    let records = library.records(&release.distribution);
-    let Some((when, _, record)) = records
+/// If all of `release` is known to be what `perl` has installed, the versions of its modules.
+pub(super) fn current_versions(
+    perl: &Perl,
+    release: &Resolved,
+) -> Option<BTreeMap<String, Option<String>>> {
+    let searched = as_searched(perl);
+    let libraries = libraries(perl, &searched.lib);
+    let perl = searched;
+    let mut all = libraries.iter();
+    let record = all.find_map(|library| recorded(&perl, release, library))?;
+    let modules = record.provides.into_iter();
+    let modules = modules
+        .filter(|(module, provided)| provided.is_main_package(module) && provided.is_installed())
+        .map(|(module, provided)| (module, provided.version()));
+    Some(modules.collect())
+}
+
+/// The record in `library` which shows that `release` is installed there, and is the one
+/// that `perl` uses.
+fn recorded(perl: &Perl, release: &Resolved, library: &Library) -> Option<Record> {
+    let mut records = library.records(&release.distribution);
+    let (n, (when, _, record)) = records
         .iter()
-        .filter(|(_, version, _)| same_version(version, &release.version))
-        .max_by_key(|(when, _, _)| *when)
-    else {
-        return false;
-    };
+        .enumerate()
+        .filter(|(_, (_, version, _))| same_version(version, &release.version))
+        .max_by_key(|(_, (when, _, _))| *when)?;
     let superseded = records
         .iter()
         .any(|(other, version, _)| other > when && !same_version(version, &release.version));
-    !record.local && !superseded && still_there(perl, record, library)
+    let is_it = !record.local && !superseded && still_there(perl, record, library);
+    is_it.then(|| records.swap_remove(n).2)
 }
 
 /// Whether the modules in `record`, which is from `library`, are the ones `perl`
@@ -405,6 +419,13 @@ fn libraries(perl: &Perl, dirs: &[PathBuf]) -> Vec<Library> {
     out
 }
 
+/// The versions of the modules in `dist_dir`'s `blib`, which is what gets installed.
+pub(super) fn built_versions(perl: &Perl, dist_dir: &Path) -> BTreeMap<String, Option<String>> {
+    let all = built_modules(perl, dist_dir).into_iter();
+    all.map(|(module, provided)| (module, provided.version()))
+        .collect()
+}
+
 /// Record that `release`, built in `dist_dir`, has just been installed.
 pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path, local: bool) -> Result<()> {
     let label = release.label();
@@ -526,6 +547,10 @@ fn find_modules(dir: &Path, out: &mut Vec<PathBuf>) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn distribution_is_current(perl: &Perl, release: &Resolved) -> bool {
+        current_versions(perl, release).is_some()
+    }
 
     /// An install base, deleted when dropped.
     struct Base(PathBuf);
@@ -707,6 +732,37 @@ mod tests {
         fs::rename(new.join("Acme"), new.join("arch/Acme")).unwrap();
         let perl = fake_perl(&base, &[&new.join("arch"), &new], &[]);
         assert!(distribution_is_current(&perl, &release("Acme-Mod", "2.0")));
+    }
+
+    /// Not those in another record of the same release, even if that is newer.
+    #[cfg(unix)]
+    #[test]
+    fn the_versions_are_those_of_what_perl_uses() {
+        let base = Base::new("versions");
+        let (used, other) = (base.0.join("used"), base.0.join("other"));
+        for local in ["", r#""local":true,"#] {
+            install(&used, "Acme-Mod-1.0", 60);
+            install(&other, "Acme-Mod-1.0", 0);
+            let file = other.join("arch/.meta/Acme-Mod-1.0/install.json");
+            let text = fs::read_to_string(&file).unwrap();
+            let text = text
+                .replace("0.5", "0.9")
+                .replacen('{', &format!("{{{local}"), 1);
+            fs::write(&file, text).unwrap();
+            for name in ["Mod", "Other"] {
+                let text = format!("package Acme::{name};\nour $VERSION = '0.9';\n1;\n");
+                fs::write(other.join(format!("Acme/{name}.pm")), text).unwrap();
+            }
+            let versions = |first: &Path, second: &Path| {
+                let arch = [first.join("arch"), second.join("arch")];
+                let perl = fake_perl(&base, &[&arch[0], first, &arch[1], second], &[]);
+                let found = current_versions(&perl, &release("Acme-Mod", "1.0"));
+                found.map(|all| all["Acme::Mod"].clone().unwrap())
+            };
+            assert_eq!(versions(&used, &other).as_deref(), Some("0.5"));
+            let expected = if local.is_empty() { Some("0.9") } else { None };
+            assert_eq!(versions(&other, &used).as_deref(), expected);
+        }
     }
 
     #[test]

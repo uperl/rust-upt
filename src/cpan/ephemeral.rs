@@ -123,22 +123,9 @@ impl Ephemeral {
     /// each. The first of these is the one that it is found in.
     pub fn providers(&self) -> HashMap<String, Vec<String>> {
         let current = self.current.lock().unwrap();
-        // The directory comes first that is searched first. One can be in another.
-        let module = |file: &Path| {
-            let path = current.dir.join(file);
-            let mut dirs = current.perl.lib.iter().enumerate();
-            let (rank, file) =
-                dirs.find_map(|(rank, dir)| Some((rank, path.strip_prefix(dir).ok()?)))?;
-            if file.extension()? != "pm" {
-                return None;
-            }
-            let file = file.with_extension("");
-            let parts: Option<Vec<&str>> = file.iter().map(|part| part.to_str()).collect();
-            Some((parts?.join("::"), rank))
-        };
         let mut found: HashMap<String, Vec<(usize, &String)>> = HashMap::new();
         for (name, files) in &current.installed {
-            for (module, rank) in files.iter().filter_map(|file| module(file)) {
+            for (module, rank) in files.iter().filter_map(|file| module_in(&current, file)) {
                 found.entry(module).or_default().push((rank, name));
             }
         }
@@ -163,24 +150,53 @@ impl Ephemeral {
         self.current.lock().unwrap().number
     }
 
-    /// Take note of what `distribution`, which was just installed in here, consists of.
+    /// Take note of what `distribution`, which was just installed in here, consists of. That is
+    /// what all of its releases that were consist of.
     pub fn add(&self, distribution: &str) -> Result<()> {
         let mut current = self.current.lock().unwrap();
         let mut found = BTreeSet::new();
         files(&current.dir, Path::new(""), &mut found)?;
         let new = found.difference(&current.files).cloned().collect();
-        current.installed.insert(distribution.to_string(), new);
+        let files = current.installed.entry(distribution.to_string());
+        files.or_default().extend::<Vec<PathBuf>>(new);
         current.files = found;
         Ok(())
     }
 
     /// Do not find `distribution` in here any more, if it is, because it was installed for
-    /// good. What was built with it still works.
-    pub fn keep(&self, distribution: &str) -> Result<()> {
+    /// good with these `modules`. What was built with it still works. If another release is in
+    /// here that has more modules, those are still found.
+    pub fn keep<'a>(
+        &self,
+        distribution: &str,
+        modules: impl IntoIterator<Item = &'a String>,
+    ) -> Result<()> {
         let mut current = self.current.lock().unwrap();
-        let Some(gone) = current.installed.remove(distribution) else {
+        let Some(files) = current.installed.remove(distribution) else {
             return Ok(());
         };
+        let kept: BTreeSet<&str> = modules.into_iter().map(String::as_str).collect();
+        let mut others: Vec<String> = Vec::new();
+        for (module, _) in files.iter().filter_map(|file| module_in(&current, file)) {
+            if !kept.contains(module.as_str()) {
+                others.push(module);
+            }
+        }
+        // Each has its own file, and maybe others that are loaded along with it.
+        let is_of_others = |file: &PathBuf| match module_in(&current, file) {
+            Some((module, _)) => others.contains(&module),
+            None => others.iter().any(|module| {
+                let dir = Path::new("auto").join(module.replace("::", "/"));
+                let mut parents = file.ancestors().skip(1);
+                parents.any(|parent| parent.ends_with(&dir))
+            }),
+        };
+        let (left_over, gone): (Vec<PathBuf>, Vec<PathBuf>) =
+            files.into_iter().partition(is_of_others);
+        if !left_over.is_empty() {
+            let name = distribution.to_string();
+            current.installed.insert(name, left_over);
+        }
         let number = current.number + 1;
         let dir = self.dir.join(number.to_string());
         let mut left = std::mem::take(&mut current.files);
@@ -202,6 +218,21 @@ impl Drop for Ephemeral {
             eprintln!("warning: could not remove {}: {err}", self.dir.display());
         }
     }
+}
+
+/// The module that `file` in the `current` directory is, and how many directories are searched
+/// before the one that it is in.
+fn module_in(current: &Current, file: &Path) -> Option<(String, usize)> {
+    let path = current.dir.join(file);
+    // One of these can be in another, which is searched later.
+    let mut dirs = current.perl.lib.iter().enumerate();
+    let (rank, file) = dirs.find_map(|(rank, dir)| Some((rank, path.strip_prefix(dir).ok()?)))?;
+    if file.extension()? != "pm" {
+        return None;
+    }
+    let file = file.with_extension("");
+    let parts: Option<Vec<&str>> = file.iter().map(|part| part.to_str()).collect();
+    Some((parts?.join("::"), rank))
 }
 
 /// `perl`, but with `dir` for its install base, and searching that first.
@@ -322,9 +353,10 @@ mod tests {
         assert_eq!(view.install_base, None);
         assert!(is_found("Foo::One").is_some());
 
-        ephemeral.keep("Foo-Three").unwrap();
+        let modules = |name: &str| [format!("Foo::{name}")];
+        ephemeral.keep("Foo-Three", &modules("Three")).unwrap();
         assert_eq!(ephemeral.number(), 0);
-        ephemeral.keep("Foo-One").unwrap();
+        ephemeral.keep("Foo-One", &modules("One")).unwrap();
         assert_eq!(ephemeral.number(), 1);
         assert_eq!(is_found("Foo::One"), None);
         assert!(is_found("Foo::Two").is_some());
@@ -334,9 +366,45 @@ mod tests {
         // It goes on from there.
         install("Foo/Three.pm");
         ephemeral.add("Foo-Three").unwrap();
-        ephemeral.keep("Foo-Two").unwrap();
+        ephemeral.keep("Foo-Two", &modules("Two")).unwrap();
         assert_eq!(is_found("Foo::Two"), None);
         assert!(is_found("Foo::Three").is_some());
+        drop(ephemeral);
+        fs::remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn what_only_another_release_has_is_still_found() {
+        let base = std::env::temp_dir().join(format!("upt-ephemeral-two-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let ephemeral = Ephemeral::create(&base, &Perl::with_perl("perl")).unwrap();
+        let install = |files: &[&str]| {
+            let dir = ephemeral.perl(Place::Ephemeral).install_base.unwrap();
+            for file in files {
+                let path = dir.join("lib/perl5").join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "1;\n").unwrap();
+            }
+            ephemeral.add("Foo").unwrap();
+        };
+        install(&[
+            "Foo/Old.pm",
+            "Foo/Both.pm",
+            "auto/Foo/Old/Old.so",
+            "auto/Foo/Both/Both.so",
+        ]);
+        install(&["Foo/Both.pm", "Foo/New.pm"]);
+        assert_eq!(ephemeral.providers().len(), 3);
+
+        let kept = ["Foo::Both", "Foo::New"].map(str::to_string);
+        ephemeral.keep("Foo", &kept).unwrap();
+        let left = HashMap::from([("Foo::Old".to_string(), vec!["Foo".to_string()])]);
+        assert_eq!(ephemeral.providers(), left);
+        let dir = ephemeral.perl(Place::Ephemeral).install_base.unwrap();
+        assert!(dir.join("lib/perl5/auto/Foo/Old/Old.so").exists());
+        assert!(!dir.join("lib/perl5/auto/Foo/Both").exists());
+        ephemeral.keep("Foo", &["Foo::Old".to_string()]).unwrap();
+        assert!(ephemeral.is_empty());
         drop(ephemeral);
         fs::remove_dir(&base).unwrap();
     }

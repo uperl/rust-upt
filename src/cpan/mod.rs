@@ -111,7 +111,7 @@
 //!   same JSON body `upt dist <step> --json` produces.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
@@ -120,6 +120,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf, is_separator};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -138,6 +139,7 @@ use sha2::{Digest, Sha256};
 
 use self::cpanfile::Cpanfile;
 use self::ephemeral::{Ephemeral, Place};
+use self::progress::{Again, Fix, Progress};
 use self::report::Reports;
 use self::shadows::{Constraints, Decision, Shadows, Wanted};
 use crate::config::{CpanSource, ReportMode};
@@ -147,6 +149,7 @@ mod ephemeral;
 mod installed;
 mod metadata;
 mod pause;
+mod progress;
 mod report;
 mod shadows;
 mod shell;
@@ -707,8 +710,9 @@ fn build(
             goal,
             reinstall,
             releases: Releases::new(resolved, kind),
-            started: Mutex::new(HashSet::new()),
-            building: Mutex::new(HashSet::new()),
+            progress: Progress::default(),
+            building: Mutex::new(HashMap::new()),
+            left_out: AtomicUsize::new(0),
             target: Mutex::new(None),
             enclosing: Mutex::new(Vec::new()),
         };
@@ -721,6 +725,7 @@ fn build(
                 Target::Cpanfile(file) => installer.install_cpanfile(&client, &file, None).await?,
             }
         }
+        installer.restore(&client).await?;
         println!("logs: {}", installer.log_path.display());
         anyhow::Ok(())
     })?;
@@ -1298,9 +1303,12 @@ struct Releases {
 /// How often something is configured, at most: see [`Installer::run_steps`].
 const MAX_CONFIGURE: usize = 10;
 
-/// One `upt cpan install` run: the immutable configuration plus the set of
-/// distributions already handled (so a prerequisite shared by several targets,
-/// or a dependency cycle, is built at most once).
+/// How often to go through the prerequisites of something, at most, because one of them
+/// replaced another: see [`Installer::install_all`].
+const MAX_ROUNDS: usize = 3;
+
+/// One `upt cpan install` run: the immutable configuration plus what was done so far (so a
+/// prerequisite shared by several targets, or a dependency cycle, is not built again).
 struct Installer {
     run_dir: PathBuf,
     log_path: PathBuf,
@@ -1308,7 +1316,7 @@ struct Installer {
     perl: Perl,
     /// Where to install what is not needed at runtime (`--ephemeral-build-deps`).
     ephemeral: Option<Ephemeral>,
-    /// The releases, by their label, that are in there and whose tests passed.
+    /// The releases, by their ID, that were installed and whose tests passed.
     tested: Mutex<HashSet<String>>,
     /// Test these again when they are installed for good (`--retest-on-promotion`).
     retest: bool,
@@ -1343,17 +1351,43 @@ struct Installer {
     reinstall: bool,
     /// Where releases come from.
     releases: Releases,
-    /// Each distribution, or local directory, what it was built for, and where that is.
-    /// One that was tested still has to be installed if something needs it, and the other
-    /// way around.
-    started: Mutex<HashSet<(String, Goal, Place)>>,
-    /// The distributions that are being built right now: one, what needs it, and so on.
-    building: Mutex<HashSet<String>>,
+    /// Each release, or local directory, what it was built for, and where that is. One that
+    /// was tested still has to be installed if something needs it, and the other way around.
+    progress: Progress,
+    /// The releases that are being built right now, by their ID, with the name of the
+    /// distribution: one, what needs it, and so on.
+    building: Mutex<HashMap<String, String>>,
+    /// How often something was left out because it is one of these, or the `target`.
+    left_out: AtomicUsize,
     /// The distribution that is being handled right now, and is not to be installed.
-    target: Mutex<Option<String>>,
+    target: Mutex<Option<BeingHandled>>,
     /// What each of those needs at runtime that something is being installed for right now:
     /// see [`Enclosing`].
     enclosing: Mutex<Vec<Constraints>>,
+}
+
+/// A distribution that is not to be installed for what needs it.
+struct BeingHandled {
+    distribution: String,
+    /// The release, if it is from CPAN. Another one can be needed for a module that this does
+    /// not have. For one in a local directory, there is no telling, so it is any.
+    id: Option<String>,
+}
+
+impl BeingHandled {
+    fn local(release: &Resolved) -> Self {
+        Self {
+            distribution: release.distribution.clone(),
+            id: None,
+        }
+    }
+
+    fn is(&self, release: &Resolved) -> bool {
+        match &self.id {
+            Some(id) => *id == release.id(),
+            None => self.distribution == release.distribution,
+        }
+    }
 }
 
 /// Has what something needs at runtime respected by all that is installed for it, as long as
@@ -1390,8 +1424,8 @@ struct BuildNeeds<'a> {
 /// What became of a prerequisite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Installed {
-    /// The latest release is installed, or was tried before in this run. That need not
-    /// have the version it takes: see [`Installer::check_installed`].
+    /// The release that the index has for it is installed. That need not have the version it
+    /// takes: see [`Installer::check_installed`].
     Done,
     /// It is not there yet, because what needs it is itself built for it, or is not to be
     /// installed.
@@ -1546,6 +1580,9 @@ struct Subject {
     /// has only a label, since what the directory is called says nothing for sure. The same
     /// goes for an archive that was not found by name.
     release: Option<Resolved>,
+    /// What tells it from others: see [`Resolved::id`]. It is where it is for one that is not
+    /// from CPAN.
+    id: String,
     /// Whether it is as it is on CPAN: it was found by name.
     is_from_cpan: bool,
     /// Where to install it, or its prerequisites if it is not to be installed.
@@ -1584,6 +1621,18 @@ impl Resolved {
     /// `<dist>-<version>`.
     fn label(&self) -> String {
         format!("{}-{}", self.distribution, self.version)
+    }
+
+    /// What tells it from others: the path of its archive on CPAN, wherever that is from.
+    /// Two authors can have a release by the same name.
+    fn id(&self) -> String {
+        match self.url.split_once("/authors/id/") {
+            Some((_, path)) => {
+                let path = path.split(['?', '#']).next().unwrap_or(path);
+                percent_decode_str(path).decode_utf8_lossy().into_owned()
+            }
+            None => self.label(),
+        }
     }
 }
 
@@ -1913,22 +1962,48 @@ impl Installer {
             // What this run has itself installed was reported already.
             if self.goal == Goal::Install
                 && !self.reinstall
-                && !self.is_started(&resolved.distribution, Goal::Install, Place::Permanent)
+                && !(self.progress).is_done(&resolved.id(), Goal::Install, Place::Permanent)
                 && let Some(why) = self.current(client, &spec, kind, &resolved).await
             {
                 println!(
                     "{}-{}  install  skipped ({why})",
                     resolved.distribution, resolved.version
                 );
+                let modules = match kind {
+                    Kind::Module => {
+                        let version = self.perl.module(&spec).and_then(|found| found.version);
+                        BTreeMap::from([(spec, version)])
+                    }
+                    Kind::Distribution => installed::recorded_versions(&self.perl, &resolved),
+                };
+                let label = resolved.label();
+                self.progress.expect(&label, Some(resolved), modules);
                 return Ok(());
             }
             if self.goal != Goal::Install {
-                *self.target.lock().unwrap() = Some(resolved.distribution.clone());
+                *self.target.lock().unwrap() = Some(BeingHandled {
+                    distribution: resolved.distribution.clone(),
+                    id: Some(resolved.id()),
+                });
             }
             let result = self
-                .build_resolved(client, resolved, self.goal, Place::Permanent)
+                .build_resolved(
+                    client,
+                    resolved.clone(),
+                    self.goal,
+                    Place::Permanent,
+                    Again::Never,
+                )
                 .await;
             *self.target.lock().unwrap() = None;
+            if result.is_ok() && self.goal == Goal::Install {
+                let mut modules = self.progress.modules(&resolved.id());
+                if kind == Kind::Module {
+                    modules.retain(|module, _| *module == spec);
+                }
+                let label = resolved.label();
+                self.progress.expect(&label, Some(resolved), modules);
+            }
             result
         })
     }
@@ -1941,7 +2016,7 @@ impl Installer {
             .with_context(|| format!("local directory {}", dir.display()))?
             .display()
             .to_string();
-        if !self.mark_started(&key, self.goal, Place::Permanent) {
+        if !self.begin_local(&key)? {
             return Ok(());
         }
         let cpanfile = dir.join("cpanfile");
@@ -1969,11 +2044,12 @@ impl Installer {
             cpanfile: has_cpanfile.then_some(cpanfile),
         };
         // Nor is it to be replaced with the one from CPAN while it is built.
-        *self.target.lock().unwrap() = release.as_ref().map(|r| r.distribution.clone());
+        *self.target.lock().unwrap() = release.as_ref().map(BeingHandled::local);
         let subject = Subject {
             label,
             name,
             release,
+            id: key,
             is_from_cpan: false,
             place: Place::Permanent,
         };
@@ -1995,7 +2071,7 @@ impl Installer {
                 .display()
                 .to_string(),
         };
-        if !self.mark_started(&key, self.goal, Place::Permanent) {
+        if !self.begin_local(&key)? {
             return Ok(());
         }
         let unpacked = self
@@ -2009,11 +2085,12 @@ impl Installer {
         }
         let dist = self.open_distribution(&unpacked.dir, Place::Permanent)?;
         let release = unpacked.release;
-        *self.target.lock().unwrap() = release.as_ref().map(|r| r.distribution.clone());
+        *self.target.lock().unwrap() = release.as_ref().map(BeingHandled::local);
         let subject = Subject {
             label,
             name: unpacked.name,
             release,
+            id: key,
             is_from_cpan: false,
             place: Place::Permanent,
         };
@@ -2032,7 +2109,7 @@ impl Installer {
     ) -> Result<()> {
         let real =
             fs::canonicalize(path).with_context(|| format!("cpanfile {}", path.display()))?;
-        if !self.mark_started(&real.display().to_string(), self.goal, Place::Permanent) {
+        if !self.begin_local(&real.display().to_string())? {
             return Ok(());
         }
         let release = meta.map(local_release);
@@ -2064,7 +2141,7 @@ impl Installer {
             self.resolved_requires(&tree, self.no_test).into_iter(),
         );
         self.report(&label, "cpanfile", true, 0, &missing);
-        *self.target.lock().unwrap() = release.map(|release| release.distribution);
+        *self.target.lock().unwrap() = release.as_ref().map(BeingHandled::local);
         let _enclosing = Enclosing::new(&self.enclosing, self.constraints(&label, &tree));
         let result = self
             .install_tree(client, &label, "cpanfile", place, &tree, self.no_test)
@@ -2332,26 +2409,128 @@ impl Installer {
         tree: &Dependencies,
         no_test: bool,
     ) -> Result<HashSet<String>> {
-        let perl = self.perl_in(place);
-        let missing = self.missing(&perl, self.resolved_requires(tree, no_test).into_iter());
-        let mut left_out = HashSet::new();
-        for dep in missing {
-            let module = dep.module.clone();
-            if self.install_dep(client, dep, place).await? == Installed::LeftOut {
-                left_out.insert(module);
-            }
-        }
+        let required = self.resolved_requires(tree, no_test);
+        let mut left_out = self.install_all(client, label, place, &required).await?;
 
         // `--try-recommended` / `--try-suggested`: attempt these, but a build
         // failure for one is logged and stepped over, not fatal.
-        let optional = self.missing(&perl, self.resolved_optional(tree, no_test).into_iter());
+        let optional = self.resolved_optional(tree, no_test).into_iter();
+        let optional = self.missing(&self.perl_in(place), optional);
+        let is_any = !optional.is_empty();
         for dep in optional {
             let module = dep.module.clone();
             if let Err(err) = self.install_dep(client, dep, place).await {
                 eprintln!("{label}  {step}  skipped optional {module}: {err:#}");
             }
         }
+        if is_any {
+            // One of these can have replaced something that is not optional.
+            left_out.extend(self.install_all(client, label, place, &required).await?);
+        }
         Ok(left_out)
+    }
+
+    /// Install those of the prerequisites `deps` that are missing in `place`. Installing one
+    /// can replace another, with an older release of the same distribution, so then that is
+    /// installed again. It is an error if that does not come to an end. Returns the modules
+    /// that were left out because of a cycle.
+    async fn install_all(
+        &self,
+        client: &Client,
+        label: &str,
+        place: Place,
+        deps: &[&Dependency],
+    ) -> Result<HashSet<String>> {
+        let mut left_out = HashSet::new();
+        let mut were_there = HashSet::new();
+        for round in 0.. {
+            let mut lost = Vec::new();
+            for (n, dep) in deps.iter().copied().enumerate() {
+                if dep.module == "perl" {
+                    continue;
+                }
+                let is_there = || satisfied(&self.perl_in(place), dep);
+                if is_there() {
+                    were_there.insert(n);
+                    continue;
+                }
+                // Otherwise it is one that the index has no good version of.
+                if round > 0 && !were_there.contains(&n) {
+                    continue;
+                }
+                lost.push(dep);
+                if round == MAX_ROUNDS {
+                    continue;
+                }
+                if self.install_dep(client, dep.clone(), place).await? == Installed::LeftOut {
+                    left_out.insert(dep.module.clone());
+                }
+                if is_there() {
+                    were_there.insert(n);
+                }
+            }
+            if lost.is_empty() {
+                break;
+            }
+            if round == MAX_ROUNDS {
+                let lost: Vec<String> = lost
+                    .into_iter()
+                    .map(|dep| {
+                        let by = self.progress.provider(&dep.module, place);
+                        let by = by.map_or(String::new(), |by| format!(" (replaced by {by})"));
+                        format!("{}{by}", format_missing(std::slice::from_ref(dep)))
+                    })
+                    .collect();
+                bail!(
+                    "what {label} needs cannot all be installed, since the releases that have it \
+                     replace each other: {}",
+                    lost.join(", ")
+                );
+            }
+        }
+        Ok(left_out)
+    }
+
+    /// Once all is done, install again what was replaced since, and was asked for, or is needed
+    /// by something that was installed. Fail if that replaces something else of that.
+    async fn restore(&self, client: &Client) -> Result<()> {
+        let mut tried = HashSet::new();
+        loop {
+            let problems = self.progress.problems(&self.perl);
+            let fix = problems.iter().find_map(|problem| {
+                let fix = problem.fix.as_ref()?;
+                let key = match fix {
+                    Fix::Release(release) => release.id(),
+                    Fix::Module(dep) => format!("{} {}", dep.module, dep.version),
+                };
+                tried
+                    .insert(key)
+                    .then(|| (problem.what.clone(), fix.clone()))
+            });
+            let Some((what, fix)) = fix else {
+                if problems.is_empty() {
+                    return Ok(());
+                }
+                let all: Vec<String> = problems.into_iter().map(|problem| problem.what).collect();
+                bail!(
+                    "not all of this can be installed together: {}",
+                    all.join("; ")
+                );
+            };
+            eprintln!("note: {what}, so that is installed again");
+            let place = Place::Permanent;
+            match fix {
+                Fix::Release(release) => {
+                    let again = Again::Always;
+                    self.build_resolved(client, release.clone(), Goal::Install, place, again)
+                        .await?;
+                    self.progress.expect_again(&release);
+                }
+                Fix::Module(dep) => {
+                    self.install_latest(client, dep, place).await?;
+                }
+            }
+        }
     }
 
     /// Why `spec`, which resolved to `release`, need not be installed, if so.
@@ -2405,7 +2584,8 @@ impl Installer {
                 .resolve_module(client, &dep.module)
                 .await
                 .with_context(|| format!("resolving prerequisite {}", dep.module))?;
-            if self.target.lock().unwrap().as_ref() == Some(&resolved.distribution) {
+            let is_target = |target: &BeingHandled| target.is(&resolved);
+            if self.target.lock().unwrap().as_ref().is_some_and(is_target) {
                 let why = match self.goal {
                     Goal::InstallDeps => "is only to have its prerequisites installed",
                     Goal::Test => "is being tested",
@@ -2415,17 +2595,15 @@ impl Installer {
                     "warning: {} is not installed, because {}-{} {why}",
                     dep.module, resolved.distribution, resolved.version
                 );
+                self.left_out.fetch_add(1, Ordering::Relaxed);
                 return Ok(Installed::LeftOut);
             }
-            if self
-                .building
-                .lock()
-                .unwrap()
-                .contains(&resolved.distribution)
-            {
+            if self.building.lock().unwrap().contains_key(&resolved.id()) {
+                self.left_out.fetch_add(1, Ordering::Relaxed);
                 return Ok(Installed::LeftOut);
             }
-            self.build_resolved(client, resolved, Goal::Install, place)
+            let again = Again::IfReplaced(&dep.module);
+            self.build_resolved(client, resolved, Goal::Install, place, again)
                 .await?;
             Ok(Installed::Done)
         })
@@ -2470,8 +2648,10 @@ impl Installer {
             .collect();
         // Those are being installed, or are not to be.
         let to_come = |name: &str| {
-            self.building.lock().unwrap().contains(name)
-                || self.target.lock().unwrap().as_deref() == Some(name)
+            let building = self.building.lock().unwrap();
+            let target = self.target.lock().unwrap();
+            building.values().any(|building| building == name)
+                || target.as_ref().is_some_and(|t| t.distribution == name)
         };
         let mut tried = HashSet::new();
         // Each one that is installed can bring others that are temporary, and can need others
@@ -2510,8 +2690,8 @@ impl Installer {
                     is_required,
                 } => (distribution, dep, is_required),
             };
-            tried.insert(distribution.clone());
             let module = dep.module.clone();
+            tried.insert(module.clone());
             match self.install_latest(client, dep, place).await {
                 Ok(_) => {
                     // The module can be in several distributions, and what was installed, now or
@@ -2531,25 +2711,35 @@ impl Installer {
         }
     }
 
-    /// Download, unpack, and run the pipeline for an already-resolved release.
+    /// Download, unpack, and run the pipeline for an already-resolved release. If this run
+    /// did that before, that depends on `again`.
     async fn build_resolved(
         &self,
         client: &Client,
         resolved: Resolved,
         goal: Goal,
         place: Place,
+        again: Again<'_>,
     ) -> Result<()> {
         let label = resolved.label();
-        if !self.mark_started(&resolved.distribution, goal, place) {
+        let id = resolved.id();
+        let is_new = self.progress.begin(&id, goal, place, again);
+        if !is_new.with_context(|| format!("building {label}"))? {
             return Ok(());
         }
         let distribution = resolved.distribution.clone();
-        self.building.lock().unwrap().insert(distribution.clone());
+        self.building
+            .lock()
+            .unwrap()
+            .insert(id.clone(), distribution);
+        let left_out = self.left_out.load(Ordering::Relaxed);
         let result = self
             .build_started(client, label, resolved, goal, place)
             .await;
         // Also if it failed: it can be an optional one.
-        self.building.lock().unwrap().remove(&distribution);
+        self.building.lock().unwrap().remove(&id);
+        let left_out = self.left_out.load(Ordering::Relaxed) > left_out;
+        self.progress.finish(&id, goal, place, &result, left_out);
         result
     }
 
@@ -2572,6 +2762,7 @@ impl Installer {
         let subject = Subject {
             label,
             name,
+            id: resolved.id(),
             release: Some(resolved),
             is_from_cpan: true,
             place,
@@ -2594,16 +2785,18 @@ impl Installer {
             label,
             name,
             mut release,
+            id,
             is_from_cpan,
             place,
         } = subject;
-        // It was built before, but only for a while. It is built again, since what is built
+        // It was built before, but only for a while, or something else has replaced it. It is
+        // built again, since what is built
         // can depend on where it is installed. Whether that is worth testing is up to the user.
         let is_tested = !self.no_test
             && !self.retest
             && goal == Goal::Install
             && is_from_cpan
-            && self.tested.lock().unwrap().contains(&label);
+            && self.tested.lock().unwrap().contains(&id);
         // `--no-test` is not about what is there to be tested.
         let no_test = is_tested || (self.no_test && goal != Goal::Test);
         // Only for one that is as it is on CPAN.
@@ -2716,9 +2909,9 @@ impl Installer {
                 self.install_dep(client, dep, place).await?;
             }
         }
-        for dep in missing {
-            self.install_dep(client, dep, build_place).await?;
-        }
+        let needed: Vec<&Dependency> = pre.iter().chain(more).collect();
+        self.install_all(client, &label, build_place, &needed)
+            .await?;
         // Only the script is run before the rest is looked at. The metadata in a local directory
         // only counts for this along with a cpanfile, like below.
         let mut excluded = Vec::new();
@@ -2772,6 +2965,7 @@ impl Installer {
         // It can have found something, and know where that was, that is then installed for good
         // and will only be there, or is hidden from it. So that is done again, and can have
         // other prerequisites then. Only a new one of those can make it go on.
+        let mut needs = Vec::new();
         for again in 0.. {
             if again == MAX_CONFIGURE {
                 bail!(
@@ -2819,7 +3013,7 @@ impl Installer {
                 && let Some(mymeta) = &dist.distribution_mymeta
             {
                 let found = local_release(mymeta);
-                *self.target.lock().unwrap() = Some(found.distribution.clone());
+                *self.target.lock().unwrap() = Some(BeingHandled::local(&found));
                 release = Some(found);
             }
             if let Some(cpanfile) = cpanfile {
@@ -2827,6 +3021,18 @@ impl Installer {
             }
             self.leave_out_unused(&mut tree, goal, !is_static);
             let parts = self.by_place(&tree, place);
+            // For the target of `installdeps`, that is what this is all about.
+            needs = match goal {
+                Goal::InstallDeps => self.resolved_requires(&parts[0].1, no_test),
+                _ => {
+                    let (_, runtime) = &parts[0];
+                    let runtime = runtime.runtime.requires.iter();
+                    runtime.collect()
+                }
+            }
+            .into_iter()
+            .cloned()
+            .collect();
             let missing = self.missing_in(&parts, no_test);
             if is_static {
                 println!("{label}  configure  skipped (static prerequisites)");
@@ -2914,8 +3120,15 @@ impl Installer {
             }
         }
 
+        if goal == Goal::InstallDeps {
+            self.progress.need(&label, &self.perl, &needs);
+        }
         if goal != Goal::Install {
             return Ok(());
+        }
+        let modules = installed::built_versions(&self.perl_in(place), &dist.root);
+        if place == Place::Permanent {
+            self.progress.need(&label, &self.perl, &needs);
         }
 
         // The release is installed either way; without the record, the next run
@@ -2933,12 +3146,16 @@ impl Installer {
         }
         if let (Some(ephemeral), Some(release)) = (&self.ephemeral, &release) {
             match place {
-                Place::Permanent => ephemeral.keep(&release.distribution)?,
+                Place::Permanent => ephemeral.keep(&release.distribution, modules.keys())?,
                 Place::Ephemeral => ephemeral.add(&release.distribution)?,
             }
         }
-        if place == Place::Ephemeral && !no_test {
-            self.tested.lock().unwrap().insert(label);
+        if !no_test {
+            self.tested.lock().unwrap().insert(id.clone());
+        }
+        self.progress.installed(&id, &label, place, modules.clone());
+        if !is_from_cpan {
+            self.progress.expect(&label, None, modules);
         }
 
         Ok(())
@@ -2972,25 +3189,10 @@ impl Installer {
         Ok(())
     }
 
-    /// Record that `distribution` is being built for `goal` this run. Returns
-    /// `false` when it was already recorded, so the caller should skip it.
-    fn mark_started(&self, distribution: &str, goal: Goal, place: Place) -> bool {
-        // What was installed for good is found by all, but not the other way around.
-        if place == Place::Ephemeral && self.is_started(distribution, goal, Place::Permanent) {
-            return false;
-        }
-        self.started
-            .lock()
-            .unwrap()
-            .insert((distribution.to_string(), goal, place))
-    }
-
-    /// Whether [`mark_started`](Self::mark_started) has recorded this.
-    fn is_started(&self, distribution: &str, goal: Goal, place: Place) -> bool {
-        self.started
-            .lock()
-            .unwrap()
-            .contains(&(distribution.to_string(), goal, place))
+    /// Whether to handle what is at `path`, in a local directory or an archive, which is so
+    /// the first time.
+    fn begin_local(&self, path: &str) -> Result<bool> {
+        (self.progress).begin(path, self.goal, Place::Permanent, Again::Never)
     }
 
     /// The perl that has what counts as installed for something in `place`.

@@ -405,6 +405,34 @@ fn libraries(perl: &Perl, dirs: &[PathBuf]) -> Vec<Library> {
     out
 }
 
+/// The versions of the modules in `dist_dir`'s `blib`, which is what gets installed.
+pub(super) fn built_versions(perl: &Perl, dist_dir: &Path) -> BTreeMap<String, Option<String>> {
+    let all = built_modules(perl, dist_dir).into_iter();
+    all.map(|(module, provided)| (module, provided.version()))
+        .collect()
+}
+
+/// The versions of the modules that the record of `release` has, which is
+/// [current](distribution_is_current).
+pub(super) fn recorded_versions(
+    perl: &Perl,
+    release: &Resolved,
+) -> BTreeMap<String, Option<String>> {
+    let libraries = libraries(perl, &search_path(perl));
+    let all = libraries
+        .iter()
+        .flat_map(|library| library.records(&release.distribution))
+        .filter(|(_, version, _)| same_version(version, &release.version));
+    let Some((_, _, record)) = all.max_by_key(|(when, _, _)| *when) else {
+        return BTreeMap::new();
+    };
+    let provides = record.provides.into_iter();
+    provides
+        .filter(|(module, provided)| provided.is_main_package(module) && provided.is_installed())
+        .map(|(module, provided)| (module, provided.version()))
+        .collect()
+}
+
 /// Record that `release`, built in `dist_dir`, has just been installed.
 pub(super) fn record(perl: &Perl, release: &Resolved, dist_dir: &Path, local: bool) -> Result<()> {
     let label = release.label();

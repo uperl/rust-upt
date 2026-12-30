@@ -129,6 +129,14 @@ there is none by that name. Prerequisites are always looked up as modules.
 The index of a mirror can refer to several releases of a distribution. By the name of the
 distribution, that is the newest one, by the version in the name of the archive.
 
+A module that later releases dropped is still found in the last release that had it, so
+what you ask for, or what it needs, can take several releases of a distribution. Each of
+them is installed. If the older one replaces something newer that is needed, the newer one is
+installed again after it, without running its tests again. If two releases each have the only
+good version of something that the other one has too, they cannot be installed together, and
+that is an error. A prerequisite that failed to install before in the same run is not tried
+again, and is an error if it is not optional.
+
 A `SPEC` can also be a local directory with an unpacked distribution or your own
 working copy of one, such as `.`, `./Foo-Bar` or `/home/me/src/Foo-Bar`. It is taken
 for a directory if it has a `/` in it (or a `\` on Windows), or is `.` or `..`, and for

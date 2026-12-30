@@ -6143,3 +6143,404 @@ fn archives_with_invalid_metadata_can_be_looked_at() {
         }
     }
 }
+
+/// A release for [`releases_mirror`].
+struct Rel {
+    /// `<dist>-<version>`, without `Acme-UPT-`.
+    name: &'static str,
+    /// `Acme::UPT::<leaf>` and its version, and whether the index has that in this release.
+    modules: &'static [(&'static str, &'static str, bool)],
+    prereqs: &'static str,
+    test: &'static str,
+}
+
+/// A mirror with several releases of a distribution.
+fn releases_mirror(tag: &str, releases: &[Rel]) -> Option<TestMirror> {
+    let mirror = TestMirror::new(tag, &[])?;
+    let src = mirror.tmp.path().join("src");
+    let mut index = PackageDetails::new();
+    for release in releases {
+        let name = format!("Acme-UPT-{}", release.name);
+        let (dist, version) = name.rsplit_once('-').unwrap();
+        let root = src.join(&name);
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let makefile = format!(
+            "use ExtUtils::MakeMaker;\nWriteMakefile(NAME => '{}', VERSION => '{version}');\n",
+            dist.replace('-', "::")
+        );
+        write("Makefile.PL", &makefile);
+        let meta = format!(
+            r#"{{"name":"{dist}","version":"{version}","dynamic_config":0,
+                "release_status":"stable","meta-spec":{{"version":2}},"prereqs":{}}}"#,
+            release.prereqs
+        );
+        write("META.json", &meta);
+        write(
+            "t/it.t",
+            &format!("print qq(1..1\\n);\n{}\nprint qq(ok 1\\n);\n", release.test),
+        );
+        let rel = format!("A/AC/ACME/{name}.tar.gz");
+        for (leaf, version, is_indexed) in release.modules {
+            let text = format!("package Acme::UPT::{leaf};\nour $VERSION = '{version}';\n1;\n");
+            write(&format!("lib/Acme/UPT/{leaf}.pm"), &text);
+            if *is_indexed {
+                let module = format!("Acme::UPT::{leaf}");
+                let entry = Entry::new(module, Some(version.to_string()), rel.clone());
+                index.add_entry(entry).unwrap();
+            }
+        }
+        let archive = mirror.tmp.path().join("mirror/authors/id").join(&rel);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg(&name)
+            .status();
+        assert!(status.unwrap().success());
+    }
+    let index = index.to_gz_bytes().unwrap();
+    let path = "mirror/modules/02packages.details.txt.gz";
+    std::fs::write(mirror.tmp.path().join(path), index).unwrap();
+    Some(mirror)
+}
+
+/// `Cat` is only in the older one.
+const ANIMALS: [Rel; 2] = [
+    Rel {
+        name: "Animals-1.00",
+        modules: &[
+            ("Ant", "1.00", false),
+            ("Cat", "1.00", true),
+            ("Dog", "1.00", false),
+        ],
+        prereqs: "{}",
+        test: "",
+    },
+    Rel {
+        name: "Animals-2.00",
+        modules: &[
+            ("Ant", "2.00", true),
+            ("Animals", "2.00", true),
+            ("Dog", "2.00", true),
+        ],
+        prereqs: "{}",
+        test: "",
+    },
+];
+
+impl Ran {
+    /// How often `Acme-UPT-<release>` was installed.
+    fn installs(&self, release: &str) -> usize {
+        let line = format!("Acme-UPT-{release}  install  ok\n");
+        self.stdout.matches(&line).count()
+    }
+
+    /// Assert that these modules are installed in these versions.
+    fn has(&self, modules: &[(&str, &str)]) {
+        assert_eq!(self.code, Some(0), "{}", self.show());
+        for (leaf, version) in modules {
+            let path = format!("lib/perl5/Acme/UPT/{leaf}.pm");
+            let text = std::fs::read_to_string(self.install_base.join(path));
+            let text = text.unwrap_or_default();
+            assert!(
+                text.contains(&format!("'{version}'")),
+                "{leaf}: {}",
+                self.show()
+            );
+        }
+    }
+}
+
+#[test]
+fn releases_of_the_same_distribution_are_told_apart() {
+    let Some(mirror) = releases_mirror("releases", &ANIMALS) else {
+        return;
+    };
+    let both = &[("Cat", "1.00"), ("Dog", "2.00"), ("Ant", "2.00")][..];
+    let (cat, dog, ant) = ("Acme::UPT::Cat", "Acme::UPT::Dog", "Acme::UPT::Ant");
+    let dist = "Acme-UPT-Animals";
+    // How often each is installed.
+    for (n, (specs, old, new)) in [
+        (&[cat, dog][..], 1, 1),
+        // The older one replaces what is newer, which then has to be installed again.
+        (&[dog, cat], 1, 2),
+        (&[cat, dist], 1, 1),
+        (&[dist, cat], 1, 2),
+        (&[dog, cat, dog, dist, ant, cat], 1, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = format!("animals-{n}");
+        let args = [&["install"], specs].concat();
+        let ran = mirror.run(&tag, &args, &[]);
+        ran.has(both);
+        assert_eq!(ran.installs("Animals-1.00"), old, "{}", ran.show());
+        assert_eq!(ran.installs("Animals-2.00"), new, "{}", ran.show());
+        // Its tests passed the first time.
+        let tests = ran
+            .stdout
+            .matches("Acme-UPT-Animals-2.00  test  ok\n")
+            .count();
+        assert_eq!(tests, 1, "{}", ran.show());
+
+        // All of it is current.
+        let ran = mirror.run(&tag, &args, &[]);
+        ran.has(both);
+        assert!(!ran.stdout.contains("fetch"), "{}", ran.show());
+        // Unless there is this.
+        let ran = mirror.run(&tag, &[&args[..], &["--reinstall"]].concat(), &[]);
+        ran.has(both);
+        assert_eq!(ran.installs("Animals-1.00"), old, "{}", ran.show());
+        assert_eq!(ran.installs("Animals-2.00"), new, "{}", ran.show());
+    }
+
+    // The same release is only installed once, whatever it is asked for by.
+    let ran = mirror.run("same", &["install", dog, ant, dist, dog], &[]);
+    ran.has(&[("Dog", "2.00")]);
+    assert_eq!(ran.installs("Animals-2.00"), 1, "{}", ran.show());
+
+    // What was there before, and was skipped, counts too.
+    for spec in [dog, dist] {
+        let tag = format!("before-{spec}").replace(':', "");
+        mirror
+            .run(&tag, &["install", spec], &[])
+            .has(&[("Dog", "2.00")]);
+        let ran = mirror.run(&tag, &["install", spec, cat], &[]);
+        assert!(ran.stdout.contains("skipped"), "{}", ran.show());
+        ran.has(&[("Dog", "2.00"), ("Cat", "1.00")]);
+    }
+    // Testing one of them does not keep the other from being tested.
+    let ran = mirror.run("test", &["test", cat, dog], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    for release in ["1.00", "2.00"] {
+        let line = format!("Acme-UPT-Animals-{release}  test  ok\n");
+        assert!(ran.stdout.contains(&line), "{}", ran.show());
+    }
+}
+
+#[test]
+fn prerequisites_can_be_in_several_releases_of_a_distribution() {
+    const NEEDS: &str =
+        r#"{"runtime":{"requires":{"Acme::UPT::Ant":"2.00","Acme::UPT::Cat":"0"}}}"#;
+    const CHECK: &str = "require Acme::UPT::Cat; require Acme::UPT::Ant;\n\
+        Acme::UPT::Ant->VERSION(2);";
+    let one = |name, modules, prereqs, test| Rel {
+        name,
+        modules,
+        prereqs,
+        test,
+    };
+    let mut releases = Vec::from(ANIMALS);
+    releases.extend([
+        // `Ant` is installed first.
+        one("Zoo-1.00", &[("Zoo", "1.00", true)], NEEDS, CHECK),
+        one(
+            "Early-1.00",
+            &[("Early", "1.00", true)],
+            r#"{"configure":{"requires":{"Acme::UPT::Ant":"2.00","Acme::UPT::Cat":"0"}}}"#,
+            CHECK,
+        ),
+        one(
+            "NeedsAnt-1.00",
+            &[("NeedsAnt", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Ant":"2.00"}}}"#,
+            "",
+        ),
+        one(
+            "NeedsCat-1.00",
+            &[("NeedsCat", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Cat":"0"}}}"#,
+            "",
+        ),
+    ]);
+    let Some(mirror) = releases_mirror("releases-prereqs", &releases) else {
+        return;
+    };
+    let both = &[("Cat", "1.00"), ("Ant", "2.00")][..];
+    for (tag, args) in [
+        ("zoo", &["install", "Acme::UPT::Zoo"][..]),
+        ("early", &["install", "Acme::UPT::Early"]),
+        ("test", &["test", "Acme::UPT::Zoo"]),
+        ("deps", &["installdeps", "Acme::UPT::Zoo"]),
+        // The second one replaces what the first one needs.
+        (
+            "two",
+            &["install", "Acme::UPT::NeedsAnt", "Acme::UPT::NeedsCat"],
+        ),
+        (
+            "two-deps",
+            &["installdeps", "Acme::UPT::NeedsAnt", "Acme::UPT::NeedsCat"],
+        ),
+        (
+            "spec",
+            &["install", "Acme::UPT::NeedsAnt", "Acme::UPT::Cat"],
+        ),
+        ("ephemeral", &["install", EPHEMERAL, "Acme::UPT::Zoo"]),
+    ] {
+        let ran = mirror.run(tag, args, &[]);
+        ran.has(both);
+        assert_eq!(ran.installs("Animals-1.00"), 1, "{}", ran.show());
+        assert_eq!(ran.installs("Animals-2.00"), 2, "{}", ran.show());
+    }
+}
+
+/// Neither is installed for ever, even if they need each other.
+#[test]
+fn releases_can_need_other_releases_of_the_same_distribution() {
+    let one = |name, modules, prereqs| Rel {
+        name,
+        modules,
+        prereqs,
+        test: "",
+    };
+    let releases = [
+        one(
+            "Ring-1.00",
+            &[("Old", "1.00", true), ("Both", "1.00", false)],
+            r#"{"runtime":{"requires":{"Acme::UPT::New":"0"}}}"#,
+        ),
+        one(
+            "Ring-2.00",
+            &[("New", "2.00", true), ("Both", "2.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Old":"0"}}}"#,
+        ),
+    ];
+    let Some(mirror) = releases_mirror("releases-ring", &releases) else {
+        return;
+    };
+    for specs in [
+        &["Old"][..],
+        &["New"],
+        &["Both"],
+        &["Old", "Both"],
+        &["Both", "Old"],
+    ] {
+        let modules: Vec<String> = specs.iter().map(|s| format!("Acme::UPT::{s}")).collect();
+        let mut args = vec!["install"];
+        args.extend(modules.iter().map(String::as_str));
+        let ran = mirror.run(&specs.join("-"), &args, &[]);
+        ran.has(&[("Old", "1.00"), ("New", "2.00")]);
+        if specs.contains(&"Both") {
+            ran.has(&[("Both", "2.00")]);
+        }
+    }
+    // The one that is tested is not installed, but the other one is.
+    let ran = mirror.run("test", &["test", "Acme::UPT::New"], &[]);
+    ran.has(&[("Old", "1.00")]);
+    assert!(!ran.installed("New"), "{}", ran.show());
+    assert!(
+        ran.stderr.contains("Acme-UPT-Ring-2.00 is being tested"),
+        "{}",
+        ran.show()
+    );
+}
+
+#[test]
+fn releases_that_replace_each_other_are_an_error() {
+    let one = |name, modules, prereqs| Rel {
+        name,
+        modules,
+        prereqs,
+        test: "",
+    };
+    let releases = [
+        one(
+            "Mix-1.00",
+            &[("Left", "2.00", true), ("Right", "1.00", false)],
+            "{}",
+        ),
+        one(
+            "Mix-2.00",
+            &[("Left", "1.00", false), ("Right", "2.00", true)],
+            "{}",
+        ),
+        one(
+            "Needs-1.00",
+            &[("Needs", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Left":"2.00","Acme::UPT::Right":"2.00"}}}"#,
+        ),
+        // Any version will do for this one.
+        one(
+            "Any-1.00",
+            &[("Any", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Left":"0","Acme::UPT::Right":"0"}}}"#,
+        ),
+    ];
+    let Some(mirror) = releases_mirror("releases-mix", &releases) else {
+        return;
+    };
+    let ran = mirror.run(
+        "specs",
+        &["install", "Acme::UPT::Left", "Acme::UPT::Right"],
+        &[],
+    );
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let message = "not all of this can be installed together: Acme::UPT::";
+    assert!(ran.stderr.contains(message), "{}", ran.show());
+    assert!(
+        ran.stderr
+            .contains("was replaced with 1.00 from Acme-UPT-Mix-")
+    );
+
+    let ran = mirror.run("needs", &["install", "Acme::UPT::Needs"], &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    let message = "what Acme-UPT-Needs-1.00 needs cannot all be installed";
+    assert!(ran.stderr.contains(message), "{}", ran.show());
+    assert!(!ran.installed("Needs"), "{}", ran.show());
+
+    let ran = mirror.run("any", &["install", "Acme::UPT::Any"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+}
+
+#[test]
+fn an_optional_prerequisite_that_failed_is_not_taken_for_installed() {
+    let one = |name, modules, prereqs, test| Rel {
+        name,
+        modules,
+        prereqs,
+        test,
+    };
+    let releases = [
+        one(
+            "Bad-1.00",
+            &[("Bad", "1.00", true)],
+            "{}",
+            "die 'on purpose';",
+        ),
+        one(
+            "Tries-1.00",
+            &[("Tries", "1.00", true)],
+            r#"{"runtime":{"recommends":{"Acme::UPT::Bad":"0"}}}"#,
+            "",
+        ),
+        one(
+            "Needs-1.00",
+            &[("Needs", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Bad":"0"}}}"#,
+            "",
+        ),
+    ];
+    let Some(mirror) = releases_mirror("releases-failed", &releases) else {
+        return;
+    };
+    let args = ["install", "--try-recommended", "Acme::UPT::Tries"];
+    let ran = mirror.run("tries", &args, &[]);
+    ran.has(&[("Tries", "1.00")]);
+    let ran = mirror.run("needs", &[&args[..], &["Acme::UPT::Needs"]].concat(), &[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.show());
+    assert!(
+        ran.stderr.contains("failed before in this run: "),
+        "{}",
+        ran.show()
+    );
+    assert!(!ran.installed("Needs"), "{}", ran.show());
+    // It is not tried again.
+    assert_eq!(ran.stdout.matches("Acme-UPT-Bad-1.00  fetch").count(), 1);
+}

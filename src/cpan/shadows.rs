@@ -276,8 +276,8 @@ impl<'a> Shadows<'a> {
         out.into_iter().collect()
     }
 
-    /// The next thing to do for what is `wanted`. The distributions in `tried` were to be
-    /// installed for good before, and those in `hidden` cannot be.
+    /// The next thing to do for what is `wanted`. The modules in `tried` were to be
+    /// installed for good before, and the distributions in `hidden` cannot be.
     pub fn decide(
         &self,
         wanted: &Wanted,
@@ -326,7 +326,7 @@ impl<'a> Shadows<'a> {
                 continue;
             };
             direct.insert(name);
-            if hidden.contains(name) || tried.contains(name) {
+            if hidden.contains(name) || tried.contains(&dep.module) {
                 continue;
             }
             if self.can_keep(name, wanted) {
@@ -345,7 +345,7 @@ impl<'a> Shadows<'a> {
             if let Some(name) = self.provider(dep)
                 && !direct.contains(name)
                 && !hidden.contains(name)
-                && !tried.contains(name)
+                && !tried.contains(&dep.module)
             {
                 others.insert(name.clone());
             }
@@ -365,6 +365,7 @@ impl<'a> Shadows<'a> {
         for dep in needed.chain(not_allowed) {
             if let Some(name) = self.provider(dep)
                 && others.contains(name)
+                && !tried.contains(&dep.module)
                 && self.can_keep(name, wanted)
             {
                 return Decision::Keep {

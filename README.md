@@ -126,6 +126,9 @@ distribution. Some names, such as `Moo`, are both: `--dist` takes every `SPEC`
 for a distribution, and `--module` for a module. Neither tries the other when
 there is none by that name. Prerequisites are always looked up as modules.
 
+The index of a mirror can refer to several releases of a distribution. By the name of the
+distribution, that is the newest one, by the version in the name of the archive.
+
 A `SPEC` can also be a local directory with an unpacked distribution or your own
 working copy of one, such as `.`, `./Foo-Bar` or `/home/me/src/Foo-Bar`. It is taken
 for a directory if it has a `/` in it (or a `\` on Windows), or is `.` or `..`, and for

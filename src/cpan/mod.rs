@@ -3442,15 +3442,31 @@ fn strip_archive_ext(archive: &str) -> &str {
 /// The archive of the newest release of the distribution named `dist` in a
 /// `02packages` index, relative to `authors/id/`. A module that later releases
 /// dropped keeps pointing at the last one that had it, so there can be several.
+///
+/// The order of the index does not matter. What counts is the version in the name of the
+/// archive, and not that of any module, first to last:
+///
+/// 1. how Perl compares them, where one that is not a version, such as `1.0a`, comes before
+///    all that are;
+/// 2. of those that are the same to Perl, such as `1.1_0` and `1.10`, one without `_` is
+///    newer, since the other is a developer release;
+/// 3. the path, which says nothing about which is newer, but is always the same.
 fn find_distribution<'a>(index: &'a PackageDetails, dist: &str) -> Option<&'a str> {
-    index
-        .entries()
-        .filter_map(|entry| {
-            let archive = entry.path().rsplit('/').next()?;
+    // There is an entry for each module.
+    let paths: BTreeSet<&str> = index.entries().map(|entry| entry.path()).collect();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let archive = path.rsplit('/').next()?;
             let (name, version) = split_release_name(strip_archive_ext(archive))?;
-            (name == dist).then(|| (version, entry.path()))
+            (name == dist).then_some((version, path))
         })
-        .max_by(|(a, _), (b, _)| crate::dist::compare_versions(a, b))
+        .max_by(|(a, a_path), (b, b_path)| {
+            let is_stable = |version: &str| !version.contains('_');
+            crate::dist::compare_versions(a, b)
+                .then_with(|| is_stable(a).cmp(&is_stable(b)))
+                .then_with(|| a_path.cmp(b_path))
+        })
         .map(|(_, path)| path)
 }
 
@@ -4830,6 +4846,90 @@ mod tests {
         // A module of a similar name does not make it another distribution.
         let pd = index(&[("Acme::Dist", "0.1", "B/BB/BBB/Other-3.0.tar.gz")]);
         assert!(resolve_index_entry(&pd, "https://m/", "Acme-Dist", None).is_err());
+    }
+
+    #[test]
+    fn the_newest_release_does_not_depend_on_the_order_of_the_index() {
+        // From the oldest to the newest.
+        for versions in [
+            &["1.8", "1.10.1", "1.9"][..],
+            &["1.2", "1.10", "1.9"],
+            &["v1.2.3", "v1.9.0", "v1.10.0"],
+            // 1.2 is v1.200.0.
+            &["v1.10.0", "1.2", "v1.201.0"],
+            &["1.09", "1.10_01", "1.11"],
+            &["1.10", "1.10_01"],
+            &["0.99_99", "1.00"],
+            // The same to Perl.
+            &["1.1_0", "1.10"],
+            &["1.0_0", "1.00"],
+            // These are not versions.
+            &["9.0a", "0.01"],
+            &["1.0a", "9.0b", "0.01_01"],
+        ] {
+            // The modules have versions that say the opposite.
+            let entries: Vec<(String, String, String)> = (versions.iter().enumerate())
+                .map(|(n, version)| {
+                    let path = format!("A/AA/AAA/Acme-Dist-{version}.tar.gz");
+                    (format!("Acme::M{n}"), format!("{}", 100 - n), path)
+                })
+                .collect();
+            let entries: Vec<(&str, &str, &str)> = (entries.iter())
+                .map(|(module, version, path)| (&**module, &**version, &**path))
+                .collect();
+            for start in 0..entries.len() {
+                let mut order = entries.clone();
+                order.rotate_left(start);
+                for order in [order.clone(), order.into_iter().rev().collect()] {
+                    let pd = index(&order);
+                    let (r, _) = resolve_index_entry(&pd, "https://m/", "Acme-Dist", None).unwrap();
+                    assert_eq!(&r.version, versions.last().unwrap(), "{order:?}");
+                    // A module is still what the index says.
+                    let (module, _, path) = entries[0];
+                    let (r, _) = resolve_index_entry(&pd, "https://m/", module, None).unwrap();
+                    assert!(path.ends_with(&r.archive_name), "{order:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn releases_that_are_equally_new_are_always_chosen_the_same_way() {
+        for paths in [
+            // The last of each.
+            [
+                "A/AA/AAA/Acme-Dist-1.0.tar.gz",
+                "B/BB/BBB/Acme-Dist-1.0.tar.gz",
+            ],
+            [
+                "A/AA/AAA/Acme-Dist-1.0.tar.gz",
+                "A/AA/AAA/Acme-Dist-1.0.zip",
+            ],
+            [
+                "A/AA/AAA/Acme-Dist-1.0.tar.gz",
+                "A/AA/AAA/Acme-Dist-1.00.tar.gz",
+            ],
+            [
+                "A/AA/AAA/Acme-Dist-1.0a.tar.gz",
+                "A/AA/AAA/Acme-Dist-1.0b.tar.gz",
+            ],
+            // The version counts before the path.
+            [
+                "B/BB/BBB/Acme-Dist-1.0.tar.gz",
+                "A/AA/AAA/Acme-Dist-1.1.tar.gz",
+            ],
+        ] {
+            let last = paths[1];
+            for (first, second) in [(0, 1), (1, 0)] {
+                let pd = index(&[
+                    ("Acme::One", "1", paths[first]),
+                    ("Acme::Two", "1", paths[second]),
+                    ("Acme::Three", "1", paths[first]),
+                ]);
+                let (r, _) = resolve_index_entry(&pd, "https://m/", "Acme-Dist", None).unwrap();
+                assert_eq!(r.url, format!("https://m/authors/id/{last}"));
+            }
+        }
     }
 
     #[test]

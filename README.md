@@ -724,7 +724,9 @@ upt perl exec --perl 5.42.0 -- -v
   things in the config are left as they are, and so is `perl.default`: use
   [`upt perl select`](#upt-perl-select) for that.
 * `-D`, `-U` and `-A` are for `./Configure`, as `-Dusethreads` or `-D usethreads`, in the
-  order that they are in. Instead of `-Dprefix`, use `--prefix`.
+  order that they are in. None of them can have anything installed outside of the prefix, so
+  `-Dprefix` (use `--prefix`), the `install...` variables, and `-Aeval:` are refused, and
+  directories such as `-Dsitelib` have to be inside.
 * For a development release, such as 5.43.5, and for `blead`, there is `-Dusedevel` too,
   without which it cannot be built. Its executables have the version in their name, such as
   `perl5.43.5`, and are linked to names without it.
@@ -740,8 +742,9 @@ upt perl exec --perl 5.42.0 -- -v
   `patchperl`.
 * Versions are looked up at `cpan.metacpan-base-url`.
 
-If installing it fails half way, what is there is not removed, and has to be before you try
-again.
+The prefix is made before the build, so that no other build can use it, and removed if that
+fails. If installing it fails half way, or `upt` is interrupted, it is still there, and has to
+be removed before you try again.
 
 ### `upt perl exec`
 

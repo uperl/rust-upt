@@ -7,21 +7,24 @@
 //!
 //! 1. what is known without that is checked, before anything is downloaded;
 //! 2. the source is downloaded and unpacked, and its version is looked up in there;
-//! 3. the name and the prefix are final now, and are checked again;
+//! 3. the name and the prefix are final now, and are checked again, and the prefix is
+//!    [reserved](Reserved) by making the directory;
 //! 4. it is patched, configured, built, tested if asked for, and installed;
 //! 5. it is run, and only registered if it is the version that it should be.
 //!
-//! Nothing that exists is ever replaced, neither a prefix nor a `[perl.<name>]`.
+//! Nothing that exists is ever replaced, neither a prefix nor a `[perl.<name>]`. So nothing
+//! that is passed to `./Configure` may have it install anything elsewhere: see
+//! [`check_option`].
 
 use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Arg, ArgAction, ArgMatches, Args, FromArgMatches, ValueHint};
 use perl_build::{Built, PerlReleases, symlink_devel_executables};
 use regex::Regex;
@@ -308,15 +311,81 @@ struct Destination {
     prefix: PathBuf,
 }
 
+/// Fail if `./Configure` could install something outside of the `prefix`, if that is known,
+/// because of `option`, which is a `-D`, `-U` or `-A`. What it takes for these is mostly the
+/// name of a variable, and there are many that say where to install something.
+fn check_option(option: &str, prefix: Option<&Path>) -> Result<()> {
+    /// Those that are set to a directory. There is an `...exp` for each, which `Configure`
+    /// works out from that.
+    static DIRECTORY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)^(?: bin | scriptdir | privlib | archlib
+                | (?:site|vendor)(?:prefix | lib(?:_stem)? | arch | bin | script)
+                | (?:site|vendor)?(?:man|html)[0-9]dir )$",
+        )
+        .unwrap()
+    });
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
+    let (letter, rest) = option.split_at(2);
+    let (name, value) = match rest.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (rest, None),
+    };
+    // Such as `-Aprepend:ccflags=...`. Without that, it appends.
+    let (action, name) = match name.split_once(':') {
+        Some((action, name)) if letter == "-A" => (action, name),
+        _ => ("", name),
+    };
+    // It makes shell code of all this.
+    if !NAME.is_match(name) || option.contains(['\n', '\r', '\0']) {
+        bail!("{option:?} is not an option that ./Configure takes");
+    }
+    if action == "eval" {
+        bail!(
+            "{option} is not supported, since it can change anything, such as where it is \
+             installed; `upt perlbuild` takes it"
+        );
+    }
+    if name.starts_with("prefix") {
+        bail!("use --prefix instead of {letter}{name}, to have the perl registered where it is");
+    }
+    // This one is about `/usr/bin/perl`, and can be turned off.
+    if name == "installusrbinperl" && letter == "-U" {
+        return Ok(());
+    }
+    let base = name.strip_suffix("exp").unwrap_or(name);
+    let is_directory = DIRECTORY.is_match(base);
+    // `installbin` and so on are where it goes if that is not where it is used.
+    let is_other = name.starts_with("install") || name.starts_with("initialinstall");
+    if !is_directory && !is_other {
+        return Ok(());
+    }
+    if name != base || is_other || letter != "-D" {
+        bail!("{option} is not supported, since it changes where the perl is installed");
+    }
+    let Some(prefix) = prefix else {
+        return Ok(());
+    };
+    let value = value.unwrap_or_default();
+    let is_none = matches!(value.trim(), "" | "none");
+    let path = Path::new(value);
+    let has_parent = path.components().any(|c| c == Component::ParentDir);
+    if !is_none && (has_parent || !path.starts_with(prefix)) {
+        bail!(
+            "{option} would install something outside of {}",
+            prefix.display()
+        );
+    }
+    Ok(())
+}
+
 /// Fail if there is a file or directory where a perl is to be installed, whatever it is, or if
 /// it could not be installed there.
 fn check_prefix(prefix: &Path) -> Result<()> {
     // This finds a broken link, too.
     match fs::symlink_metadata(prefix) {
-        Ok(_) => bail!(
-            "{} already exists; use --prefix to install it elsewhere",
-            prefix.display()
-        ),
+        Ok(_) => return Err(exists(prefix)),
         Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {}
         Err(err) => return Err(err).with_context(|| format!("looking at {}", prefix.display())),
     }
@@ -331,6 +400,43 @@ fn check_prefix(prefix: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The error for a `prefix` that is there already.
+fn exists(prefix: &Path) -> anyhow::Error {
+    let is_empty = fs::read_dir(prefix).is_ok_and(|mut entries| entries.next().is_none());
+    let why = match is_empty {
+        true => " (it is empty; another build can be using it, or was interrupted)",
+        false => "",
+    };
+    anyhow!(
+        "{} already exists{why}; use --prefix to install it elsewhere",
+        prefix.display()
+    )
+}
+
+/// The directory that a perl is to be installed to, which was not there before. So no other
+/// build installs to it as well.
+struct Reserved<'a>(&'a Path);
+
+impl<'a> Reserved<'a> {
+    fn new(prefix: &'a Path) -> Result<Self> {
+        if let Some(parent) = prefix.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        match fs::create_dir(prefix) {
+            Ok(()) => Ok(Self(prefix)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Err(exists(prefix)),
+            Err(err) => Err(err).with_context(|| format!("creating {}", prefix.display())),
+        }
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        // This fails if anything was installed.
+        let _ = fs::remove_dir(self.0);
+    }
 }
 
 impl BuildArgs {
@@ -357,6 +463,9 @@ impl BuildArgs {
         let (name, prefix) = self.destination(label)?;
         if let Some(name) = &name {
             super::check_new_name(cx, name)?;
+        }
+        for option in &self.configure.0 {
+            check_option(option, prefix.as_deref())?;
         }
         if let Some(prefix) = &prefix {
             check_prefix(prefix)?;
@@ -423,9 +532,6 @@ impl Work {
 /// `upt perl build`.
 pub(super) fn run(cx: &crate::Cx, args: BuildArgs) -> Result<i32> {
     perlbuild::init_logging();
-    if args.has_option("prefix") {
-        bail!("use --prefix instead of -Dprefix, to have the perl registered where it is");
-    }
     let source = Source::new(&args.source)?;
     // Before anything that takes long, as far as this is known.
     args.check(cx, source.expected().as_deref())?;
@@ -478,11 +584,12 @@ fn build(cx: &crate::Cx, args: &BuildArgs, source: &Source, work: &Work) -> Resu
     let has_links = options.iter().any(|option| option.contains("usedevel"));
     let jobs = args.jobs.map(NonZeroUsize::get);
     let test = Some(args.test);
+    let _reserved = Reserved::new(&to.prefix)?;
     let built = perlbuild::configured(&to.prefix, options, jobs, test, cx.patch_perl)
         .install_from_source(&src)
         .with_context(|| {
             let mut message = format!("building perl from {} failed", src.display());
-            if to.prefix.exists() {
+            if fs::read_dir(&to.prefix).is_ok_and(|mut entries| entries.next().is_some()) {
                 message += &format!(
                     "; {} is incomplete, and has to be removed to try again",
                     to.prefix.display()
@@ -505,7 +612,9 @@ fn build(cx: &crate::Cx, args: &BuildArgs, source: &Source, work: &Work) -> Resu
     };
     let perl = verify(&built, identity.version).with_context(how)?;
     println!("perl installed in {}", to.prefix.display());
-    super::register(cx, &perl, &to.name, None, None, Vec::new()).with_context(how)?;
+    // Not with what is set for another perl.
+    let make = super::config_make(&perl, |command| built.apply_env(command)).with_context(how)?;
+    super::register(cx, &perl, &to.name, Some(make), None, Vec::new()).with_context(how)?;
     Ok(())
 }
 
@@ -666,6 +775,104 @@ mod tests {
         assert_eq!(args.configure_options(false), expected);
         assert!(parse(&["5.42.0", "-D"]).is_err());
         assert!(parse(&["5.42.0", "--", "-Dusethreads"]).is_err());
+    }
+
+    #[test]
+    fn configure_cannot_install_anything_elsewhere() {
+        let prefix = Path::new("/opt/perl/x");
+        for good in [
+            "-Dusethreads",
+            "-Uuseshrplib",
+            "-Accflags=-O3",
+            "-Aprepend:libswanted=a:b=c",
+            "-Dcc=gcc -Dprefix=/x",
+            "-Dman1dir=none",
+            "-Dman3dir=",
+            "-Dvendorprefix=/opt/perl/x",
+            "-Dsitelib=/opt/perl/x/lib/site",
+            "-Uinstallusrbinperl",
+            "-Dotherlibdirs=/usr/share/x",
+            "-Dinc_version_list=none",
+            "-Dbincompat5005",
+        ] {
+            assert!(check_option(good, Some(prefix)).is_ok(), "{good}");
+            assert!(check_option(good, None).is_ok(), "{good}");
+        }
+        // Whatever the prefix is.
+        for bad in [
+            "-Dprefix=/opt/perl/x",
+            "-Dprefix",
+            "-Uprefix",
+            "-Dprefixexp=/y",
+            "-Aprefix=/y",
+            "-Aprepend:prefix=/y",
+            "-Dinstallprefix=/y",
+            "-Dinstallprefixexp=/y",
+            "-Dinstallbin=/y",
+            "-Dinstallprivlib=/y",
+            "-Dinstallusrbinperl",
+            "-Dinitialinstalllocation=/y",
+            "-Dinstallstyle=../y",
+            "-Dbinexp=/opt/perl/x/bin",
+            "-Dsitelibexp=/y",
+            "-Aprivlib=/../../y",
+            "-Uarchlib",
+            "-Aeval:foo=`prefix=/y`",
+            "-Aeval:scriptdir=/y",
+            "-Dfoo;prefix=/y",
+            "-D prefix=/y",
+            "-Dx=1\nprefix=/y",
+            "-D=x",
+        ] {
+            assert!(check_option(bad, None).is_err(), "{bad}");
+        }
+        for bad in [
+            "-Dbin=/usr/bin",
+            "-Dscriptdir=/usr/bin",
+            "-Dprivlib=/y",
+            "-Darchlib=/y",
+            "-Dsiteprefix=/usr",
+            "-Dsitelib=/y",
+            "-Dsitearch=/y",
+            "-Dsitebin=/y",
+            "-Dsitescript=/y",
+            "-Dvendorprefix=/usr",
+            "-Dvendorlib=/y",
+            "-Dman1dir=/y",
+            "-Dsiteman3dir=/y",
+            "-Dhtml1dir=/y",
+            "-Dvendorhtml3dir=/y",
+            "-Dsitelib_stem=/y",
+            // These only look like they are inside.
+            "-Dbin=/opt/perl/xy/bin",
+            "-Dbin=/opt/perl/x/../y",
+            "-Dbin=bin",
+            "-Dbin=~/bin",
+            "-Dbin=$prefix/bin",
+        ] {
+            let err = check_option(bad, Some(prefix)).unwrap_err().to_string();
+            assert!(err.contains("outside of /opt/perl/x"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_is_only_reserved_once() {
+        let base = std::env::temp_dir().join(format!("upt-perl-reserve-{}", std::process::id()));
+        let prefix = base.join("a/b");
+        let reserved = Reserved::new(&prefix).unwrap();
+        assert!(prefix.is_dir());
+        let err = Reserved::new(&prefix).err().unwrap().to_string();
+        assert!(err.contains("already exists (it is empty"), "{err}");
+        // It is not left if nothing was installed, and otherwise not removed.
+        drop(reserved);
+        assert!(!prefix.exists());
+        let reserved = Reserved::new(&prefix).unwrap();
+        fs::write(prefix.join("perl"), "").unwrap();
+        drop(reserved);
+        assert!(prefix.join("perl").exists());
+        let err = Reserved::new(&prefix).err().unwrap().to_string();
+        assert!(err.contains("already exists;"), "{err}");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

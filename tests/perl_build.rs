@@ -34,6 +34,8 @@ done
 [ "$UPT_IT_FAIL" = Configure ] && exit 1
 cat > Makefile <<END
 all:
+	@n=0; while [ -e "$UPT_IT/wait" ]; do echo x > "$UPT_IT/waiting"; sleep 0.05; \
+	    n=\$\$((n + 1)); [ \$\$n -lt 400 ] || exit 1; done
 	@echo "jobs \$(MAKEFLAGS)" >> "$UPT_IT/steps"
 	@test "\$\$UPT_IT_FAIL" != make
 test_harness:
@@ -125,7 +127,7 @@ impl Fixture {
         write(
             "perl.sh",
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *Config*) echo /its/make ;; *) echo {says} ;; esac\n"
+                "#!/bin/sh\n[ -z \"$PERL5LIB$PERL5OPT\" ] || exit 9\ncase \"$*\" in *Config*) echo /its/make ;; *) echo {says} ;; esac\n"
             ),
         );
         let tarball = self.path(file);
@@ -168,6 +170,8 @@ impl Fixture {
             .env_remove("UPT_IT_FAIL")
             .env_remove("MAKEFLAGS")
             .env_remove("PERL5_PATCHPERL_PLUGIN")
+            .env_remove("PERL5LIB")
+            .env_remove("PERL5OPT")
             .env("no_proxy", "127.0.0.1")
             .current_dir(&self.tmp.0);
         for name in ["http_proxy", "https_proxy", "all_proxy"] {
@@ -346,12 +350,129 @@ fn what_exists_is_found_before_anything_is_done() {
         ),
         (&["5.40.0", "--prefix", "a b"], "cannot be built for"),
         (&["5.40.0", "-Dprefix=/x"], "use --prefix instead"),
+        (&["5.40.0", "-Dprefixexp=/x"], "use --prefix instead"),
+        (
+            &["5.40.0", "-Dinstallprefix=/x"],
+            "changes where the perl is installed",
+        ),
+        (
+            &["5.40.0", "-Dinstallusrbinperl"],
+            "changes where the perl is installed",
+        ),
+        (
+            &["5.40.0", "-Dsitelib=/x"],
+            "would install something outside of ",
+        ),
+        (&["5.40.0", "-Aeval:x=y"], "is not supported"),
         (&["latest"], "is not a version"),
         (&["./none.tar.gz"], "none.tar.gz"),
     ] {
         fixture.build(args).failed(why);
         fixture.nothing_was_done();
     }
+}
+
+#[test]
+fn only_one_build_gets_a_prefix() {
+    let Some(fixture) = Fixture::new("concurrent") else {
+        return;
+    };
+    let source = fixture.stable();
+    let start = |args: &[&str]| {
+        let mut cmd = fixture.command(&[&["perl", "build", &source], args].concat());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.spawn().unwrap()
+    };
+    let finish = |child: std::process::Child| {
+        let out = child.wait_with_output().unwrap();
+        Ran {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    };
+    std::fs::write(fixture.path("wait"), "").unwrap();
+    let first = start(&[]);
+    let begun = std::time::Instant::now();
+    while !fixture.exists("waiting") {
+        assert!(begun.elapsed().as_secs() < 30, "it does not get to make");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // It has not installed anything yet.
+    let before = fixture.read("args");
+    let ran = finish(start(&["--perl", "other"]));
+    ran.failed("already exists (it is empty; another build can be using it");
+    assert_eq!(fixture.read("args"), before);
+    // The name is only taken once the first one is done.
+    let second = start(&["--prefix", "elsewhere"]);
+    std::fs::remove_file(fixture.path("wait")).unwrap();
+    let rans = [finish(first), finish(second)];
+    let failed: Vec<&Ran> = rans.iter().filter(|ran| ran.code != Some(0)).collect();
+    assert_eq!(failed.len(), 1, "{}\n{}", rans[0].show(), rans[1].show());
+    failed[0].failed("`[perl.5.42.0]` is already in ");
+    fixture.info("5.42.0");
+
+    // However close they are.
+    let all: Vec<_> = (0..6)
+        .map(|n| start(&["--perl", &format!("n{n}"), "--prefix", "same"]))
+        .collect();
+    let rans: Vec<Ran> = all.into_iter().map(finish).collect();
+    let ok = rans.iter().filter(|ran| ran.code == Some(0)).count();
+    assert_eq!(ok, 1);
+    for ran in rans.iter().filter(|ran| ran.code != Some(0)) {
+        ran.failed("same already exists");
+    }
+}
+
+#[test]
+fn registering_at_the_same_time_loses_nothing() {
+    let Some(fixture) = Fixture::new("registering") else {
+        return;
+    };
+    for is_new in [false, true] {
+        if is_new {
+            std::fs::remove_file(fixture.path("config.toml")).unwrap();
+        }
+        let names: Vec<String> = (0..24).map(|n| format!("p{n}")).collect();
+        let all: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let args = [
+                    "perl", "register", "/bin/sh", "--make", "make", "--perl", name,
+                ];
+                let mut cmd = fixture.command(&args);
+                cmd.stdout(std::process::Stdio::null()).spawn().unwrap()
+            })
+            .collect();
+        for mut child in all {
+            assert!(child.wait().unwrap().success());
+        }
+        let ran = fixture.run(&mut fixture.command(&["perl", "list"]));
+        ran.ok();
+        for name in &names {
+            assert!(
+                ran.stdout.lines().any(|line| line == name),
+                "{name}: {}",
+                ran.show()
+            );
+        }
+        let config = fixture.read("config.toml");
+        assert_eq!(config.starts_with(CONFIG), !is_new, "{config}");
+    }
+}
+
+/// What is set for another perl can keep this one from running.
+#[test]
+fn the_environment_of_another_perl_does_not_matter() {
+    let Some(fixture) = Fixture::new("environment") else {
+        return;
+    };
+    let source = fixture.stable();
+    let mut cmd = fixture.command(&["perl", "build", &source]);
+    cmd.env("PERL5LIB", "/other/lib").env("PERL5OPT", "-MOther");
+    fixture.run(&mut cmd).ok();
+    assert_eq!(fixture.info("5.42.0")["make"], "/its/make");
 }
 
 #[test]

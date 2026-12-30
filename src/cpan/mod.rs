@@ -2468,6 +2468,11 @@ impl Installer {
             .chain(optional.map(|dep| (dep, false)))
             .filter(|(dep, _)| dep.module != "perl")
             .collect();
+        // Those are being installed, or are not to be.
+        let to_come = |name: &str| {
+            self.building.lock().unwrap().contains(name)
+                || self.target.lock().unwrap().as_deref() == Some(name)
+        };
         let mut tried = HashSet::new();
         // Each one that is installed can bring others that are temporary, and can need others
         // than the one before.
@@ -2487,12 +2492,7 @@ impl Installer {
                 };
                 let decision = shadows.decide(&wanted, &tried, hidden.clone());
                 if is_last && matches!(decision, Decision::Hide(_)) {
-                    // Those are being installed, or are not to be.
-                    let to_come = |name: &str| {
-                        self.building.lock().unwrap().contains(name)
-                            || self.target.lock().unwrap().as_deref() == Some(name)
-                    };
-                    let broken = shadows.broken(&wanted, to_come);
+                    let broken = shadows.broken(label, &wanted, to_come);
                     if !broken.is_empty() {
                         bail!(
                             "{label} would not work with what is installed: {}",
@@ -2513,7 +2513,15 @@ impl Installer {
             tried.insert(distribution.clone());
             let module = dep.module.clone();
             match self.install_latest(client, dep, place).await {
-                Ok(_) => {}
+                Ok(_) => {
+                    // The module can be in several distributions, and what was installed, now or
+                    // before, is not always the one that is temporary. Then that is still found.
+                    let providers = ephemeral.providers();
+                    let first = providers.get(&module).and_then(|all| all.first());
+                    if first == Some(&distribution) && !to_come(&distribution) {
+                        hidden.insert(distribution);
+                    }
+                }
                 Err(err) if is_required => return Err(err),
                 Err(err) => {
                     eprintln!("{label}  configure  skipped optional {module}: {err:#}");
@@ -2711,16 +2719,26 @@ impl Installer {
         for dep in missing {
             self.install_dep(client, dep, build_place).await?;
         }
+        // Only the script is run before the rest is looked at. The metadata in a local directory
+        // only counts for this along with a cpanfile, like below.
+        let mut excluded = Vec::new();
+        if native.is_none() && !is_unused {
+            if local.is_none() || cpanfile.is_some() {
+                excluded = dist.dependencies().configure.conflicts;
+            }
+            let more = cpanfile.map_or(&[][..], |tree| &tree.configure.conflicts);
+            excluded.extend_from_slice(more);
+        }
         let build = BuildNeeds {
             requires: pre.iter().chain(more).collect(),
-            conflicts: Vec::new(),
+            conflicts: excluded.iter().collect(),
             later: self.resolved_requires(&later, true),
         };
         let mut hidden = self
             .settle(client, &label, place, &both, &build, false)
             .await?;
         let mut view = self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
-        self.check_hidden(&label, &hidden, &view, pre.iter().chain(more), [])?;
+        self.check_hidden(&label, &hidden, &view, pre.iter().chain(more), &excluded)?;
         if let Some(cpanfile) = cpanfile {
             // Before anything is run with the wrong version. What configuring leaves need
             // not have the conflicts that are in the metadata now.

@@ -234,11 +234,24 @@ impl<'a> Shadows<'a> {
     }
 
     /// What is wrong at runtime with what is there for good, as far as it is needed for what
-    /// is `wanted`, although it is not with what is temporary. This is not about what is still
+    /// is `wanted`, which is called `label`, although it is not with what is temporary. This is not about what is still
     /// `to_come`.
-    pub fn broken(&self, wanted: &Wanted, to_come: impl Fn(&str) -> bool) -> Vec<String> {
+    pub fn broken(
+        &self,
+        label: &str,
+        wanted: &Wanted,
+        to_come: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
         let roots = wanted.runtime.iter().map(|(dep, _)| *dep);
-        let (requires, conflicts) = self.closure(roots, None);
+        let (mut requires, conflicts) = self.closure(roots, None);
+        let direct = wanted
+            .runtime
+            .iter()
+            .filter(|(_, is_required)| *is_required);
+        requires.extend(direct.map(|(dep, _)| Transitive {
+            dep: (*dep).clone(),
+            by: label.to_string(),
+        }));
         let requires = requires.iter().filter(|n| self.only_temporary(&n.dep));
         let conflicts = conflicts.iter().filter(|n| self.only_permanent(&n.dep));
         let all = (requires.map(|n| (n, "needs"))).chain(conflicts.map(|n| (n, "conflicts with")));

@@ -542,23 +542,112 @@ fn verify_takes_archives_that_nothing_is_known_of() {
 }
 
 #[test]
-fn verify_tells_if_the_upstream_has_changed_too() {
+fn another_archive_is_only_accepted_if_the_checksums_have_it() {
     let fixture = Fixture::usual("changed");
     fixture.update().counts(3, 0, 0);
     let other = gz("another release by the same name");
     let upstream = fixture.upstream.join("authors/id").join(ONE);
     std::fs::write(&upstream, &other).unwrap();
-    fixture.checksums();
     // What is here is fine, so it stays.
     fixture.update_with(&["--verify"]).counts(0, 3, 0);
     assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), gz(ONE));
 
-    corrupt(&fixture.in_mirror(ONE));
-    let ran = fixture.update_with(&["--verify"]);
-    ran.counts(1, 2, 0);
-    let message = format!("warning: {ONE} is not what it was before upstream either");
+    // The upstream still has the checksum of the one before, or none at all. There is
+    // something new, and TWO is obsolete.
+    let bad = corrupt(&fixture.in_mirror(ONE));
+    let index = std::fs::read(fixture.mirror.join(INDEX)).unwrap();
+    let new = "C/CA/CAROL/New-1.00.tar.gz";
+    fixture.archive(new);
+    fixture.index(&[("One", ONE), ("Zip", ZIP), ("New", new)]);
+    let sums = fixture.upstream.join("authors/id/A/AC/ACME/CHECKSUMS");
+    let fresh = std::fs::read(&sums).unwrap();
+    std::fs::write(&upstream, gz(ONE)).unwrap();
+    fixture.checksums();
+    std::fs::write(&upstream, &other).unwrap();
+    for args in [&["--verify"][..], &[]] {
+        let ran = fixture.update_with(args);
+        ran.failed("does not have the checksum that the upstream has for it");
+        ran.failed("1 of 3 archives are missing or damaged");
+        assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), bad);
+        assert_eq!(std::fs::read(fixture.mirror.join(INDEX)).unwrap(), index);
+        assert!(fixture.in_mirror(TWO).exists());
+    }
+    std::fs::remove_file(&sums).unwrap();
+    fixture.update().failed("its checksum is not known");
+    assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), bad);
+
+    // An update that goes on with what was not repaired tells about it as well.
+    std::fs::write(&sums, fresh).unwrap();
+    let ran = fixture.update();
+    ran.counts(1, 2, 1);
+    let message = format!("warning: {ONE} is replaced with another file than it was before");
     assert!(ran.stderr.contains(&message), "{}", ran.show());
     assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), other);
+    fixture.has(&[ONE, ZIP, new]);
+    fixture.same_sums("A/AC/ACME");
+
+    // Nor is it only for one that was marked before.
+    corrupt(&fixture.in_mirror(ONE));
+    std::fs::write(&upstream, gz("yet another")).unwrap();
+    fixture.checksums();
+    let ran = fixture.update_with(&["--verify"]);
+    ran.counts(1, 2, 0);
+    assert!(ran.stderr.contains(&message), "{}", ran.show());
+}
+
+/// The new ones are complete by then, but not in place.
+#[test]
+fn checksums_that_were_not_replaced_are_not_trusted() {
+    const ACME: &str = "authors/id/A/AC/ACME/CHECKSUMS";
+    for how in ["download", "publish"] {
+        let fixture = Fixture::usual(&format!("unpublished-{how}"));
+        fixture.update().counts(3, 0, 0);
+        let sums = fixture.mirror.join(ZIP_SUMS);
+        let good = std::fs::read(&sums).unwrap();
+        let signature = String::from_utf8_lossy(&good).find("not really").unwrap();
+        let bad = corrupt_at(&sums, signature);
+
+        // The other one cannot be had, or cannot be replaced.
+        let acme = std::fs::read(fixture.upstream.join(ACME)).unwrap();
+        std::fs::remove_file(fixture.mirror.join(ACME)).unwrap();
+        if how == "download" {
+            std::fs::remove_file(fixture.upstream.join(ACME)).unwrap();
+        } else {
+            write(&fixture.mirror.join(ACME).join("x"), b"mine");
+        }
+        let ran = fixture.update_with(&["--verify"]);
+        ran.failed("CHECKSUMS");
+        assert!(
+            ran.stderr.contains("damaged: B/BO/BOB/sub/CHECKSUMS\n"),
+            "{}",
+            ran.show()
+        );
+        assert_eq!(std::fs::read(&sums).unwrap(), bad, "{how}");
+
+        // On some file systems, both could have the same time.
+        let state = std::fs::read(fixture.mirror.join(".upt-minicpan/state.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+        let known = &state["checksums"]["B/BO/BOB/sub/CHECKSUMS"]["modified"];
+        let known = std::time::Duration::from_nanos(known.as_u64().unwrap());
+        let open = std::fs::File::options().write(true).open(&sums).unwrap();
+        // If it is marked, not every file system can have a file from then. That is fine too.
+        let _ = open.set_modified(std::time::UNIX_EPOCH + known);
+        drop(open);
+
+        if how == "download" {
+            write(&fixture.upstream.join(ACME), &acme);
+        } else {
+            std::fs::remove_dir_all(fixture.mirror.join(ACME)).unwrap();
+        }
+        fixture.update().counts(0, 3, 0);
+        assert_eq!(std::fs::read(&sums).unwrap(), good, "{how}");
+        fixture.has(&[ONE, TWO, ZIP]);
+
+        // After that, what is known is about the new ones.
+        let bad = corrupt_at(&sums, signature);
+        fixture.update().counts(0, 3, 0);
+        assert_eq!(std::fs::read(&sums).unwrap(), bad, "{how}");
+    }
 }
 
 #[test]

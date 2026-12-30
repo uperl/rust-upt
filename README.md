@@ -561,8 +561,8 @@ as they are upstream. That is all those two need, also for `cpanm --verify`. (Th
 There are no other releases, and nothing else for other clients.
 
 `CHECKSUMS` are copied unchanged, whether signed or not, so they also list archives that
-the mirror does not have. `upt` itself neither verifies archives with them nor checks
-their signatures. If they do not have the right checksum of an archive in the index,
+the mirror does not have. `upt` itself does not check their signatures, and only compares
+an archive with them to [replace it with another](#verifying-a-mirror). If they do not have the right checksum of an archive in the index,
 there is a warning.
 
 The upstream is `cpan.mirror-base-url`, whatever `cpan.source` is, unless
@@ -588,6 +588,11 @@ interrupted right then, such as by a power failure, the mirror stays like that u
 `--prune-only` and `--prune-dry-run`, it does not.) So after an interrupted update, run it
 again before you rely on the mirror.
 
+A mirror that an earlier `upt` made without `CHECKSUMS` gets them the next time it is
+updated. That earlier `upt` cannot update it anymore.
+
+#### Verifying a mirror
+
 An update does not read what is there if its size and modification time are as they were,
 so it does not notice every damage, such as from a bad disk. `--verify` reads all archives
 that the new index refers to, and their `CHECKSUMS`:
@@ -599,19 +604,20 @@ upt minicpan --verify
 * Each is compared with the SHA-256 it had when it was accepted. For an archive without
   one, such as from another tool, it is checked whether it looks complete, as always, and
   its SHA-256 is saved.
-* One that is damaged is downloaded again, and listed on stderr as `damaged:`. There is a
-  warning if an archive is not the same as before upstream either.
+* One that is damaged is downloaded again, and listed on stderr as `damaged:`.
+* If the upstream has another archive by that name than what was accepted before, it is
+  only taken if the upstream's `CHECKSUMS` have its checksum, with a warning. This goes for
+  every update that has to replace an archive.
 * If one cannot be replaced, the command fails, and the index stays as it was, like for any
   update. The damaged file stays there until then. The next update reads it again, and
   everything else that was not verified yet, even without `--verify`.
 * This tells whether the files are still what they were, and **not whether they are what
-  their authors uploaded**: nothing is compared with `CHECKSUMS`, except for the warning
-  above. That is what `cpanm --verify` is for.
+  their authors uploaded**: no signature is verified. That is what `cpanm --verify` is
+  for.
 * It needs the upstream, so it cannot be used with `--prune-only`. The other options for
   what is removed work as always.
 
-A mirror that an earlier `upt` made without `CHECKSUMS` gets them the next time it is
-updated. That earlier `upt` cannot update it anymore.
+#### What is removed
 
 Only archives and `CHECKSUMS` that belong to the mirror are removed: those `upt minicpan`
 downloaded, or found there when an index referred to them. `CHECKSUMS` stay as long as

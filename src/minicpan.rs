@@ -524,13 +524,22 @@ async fn update(
     // --- 3. their checksums.
     let got = get_checksums(&update, &wanted, &mut state).await;
     state.save(&state_path)?;
-    let (checksums, mut files) = got?;
+    let (checksums, replacements) = got?;
+    let mut files = Vec::new();
+    let mut published = Vec::new();
+    for (path, known, staged) in replacements {
+        files.push((format!("{ARCHIVES}/{path}"), staged));
+        published.push((path, Some(known)));
+    }
 
     // --- 4. put the index in place, and the checksums that have to wait for it.
     if fs::read(directory.join(INDEX)).ok().as_ref() != Some(&index) {
         files.push((INDEX.to_string(), new_index));
     }
     publish::publish(directory, &files)?;
+    // Not before that, or the state would be about files that may never get there.
+    state.checksums.extend(published);
+    state.save(&state_path)?;
 
     // --- 5. remove what it does not refer to.
     let pruned = prune(directory, &wanted, &mut state, pruning);
@@ -694,12 +703,13 @@ async fn get_archives(
 }
 
 /// Make sure that there are `CHECKSUMS` for all archives that are `wanted`, which are
-/// there already. Also returns the ones to replace, for [`publish::publish`].
+/// there already. Also returns the ones to replace, with what is known of these and where
+/// they are. Until they are [published](publish::publish), the `state` is about the old ones.
 async fn get_checksums(
     update: &Arc<Update>,
     wanted: &Wanted,
     state: &mut State,
-) -> Result<(Got, Vec<(String, PathBuf)>)> {
+) -> Result<(Got, Vec<(String, Known, PathBuf)>)> {
     let mut archives: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for path in &wanted.archives {
         if let Some(Some(known)) = state.archives.get(path) {
@@ -723,9 +733,10 @@ async fn get_checksums(
     let got = get_all("checksums", items, get, |path, new: Checksums| {
         unlisted.extend(new.unlisted.iter().map(|name| (path.clone(), name.clone())));
         if let Some(staged) = new.staged {
-            replace.push((format!("{ARCHIVES}/{path}"), staged));
+            replace.push((path, new.known, staged));
+        } else {
+            state.checksums.insert(path, Some(new.known));
         }
-        state.checksums.insert(path, Some(new.known));
     })
     .await?;
     unlisted.sort();
@@ -758,18 +769,40 @@ impl Update {
         }
         let is_damaged = self.is_damaged(path, &file);
         let bytes = self.download(path, check_archive).await?;
-        let before = known.map(|known| known.sha256);
+        let is_other = known.is_some_and(|k| k.sha256 != hex::encode(Sha256::digest(&bytes)));
+        if is_other {
+            self.corroborate(path, &bytes).await?;
+            eprintln!(
+                "warning: {path} is replaced with another file than it was before, which is what \
+                 the upstream has now"
+            );
+        }
         let (staged, known) = self.stage(path, &bytes)?;
         create_dir_all(file.parent().unwrap())?;
         rename(&staged, &file)?;
         if is_damaged {
             self.repaired.fetch_add(1, Ordering::Relaxed);
-            if before.is_some_and(|before| before != known.sha256) {
-                eprintln!("warning: {path} is not what it was before upstream either");
-            }
         }
         let size = known.size;
         Ok((known, Some(size)))
+    }
+
+    /// Fail unless the upstream's `CHECKSUMS` have the checksum of `bytes`, which it has for
+    /// the archive at `path`, but which are not what was accepted as that before. One of the
+    /// two could be damaged there. This is not about who made them.
+    async fn corroborate(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        let checksums = self
+            .download(&checksums::path_for(path), checksums::check)
+            .await
+            .context("this is another file than before, and its checksum is not known")?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if checksums::digests(&checksums).get(name) != Some(&hex::encode(Sha256::digest(bytes))) {
+            bail!(
+                "this is another file than before, and does not have the checksum that the \
+                 upstream has for it"
+            );
+        }
+        Ok(())
     }
 
     /// Make sure that there is a `CHECKSUMS` file for these `archives`, by name and
@@ -870,7 +903,7 @@ impl Update {
 }
 
 impl Known {
-    /// No file is from then.
+    /// Whatever time a file has, it is not taken for this.
     const UNVERIFIED: u64 = u64::MAX;
 
     fn new(meta: &fs::Metadata, bytes: &[u8]) -> Self {
@@ -898,7 +931,7 @@ fn intact(file: &Path, known: Option<Known>, check: fn(&[u8]) -> Result<()>) -> 
         if known.size != meta.len() {
             return None;
         }
-        if known.modified == modified(&meta) {
+        if known.modified != Known::UNVERIFIED && known.modified == modified(&meta) {
             return Some(known.clone());
         }
     }

@@ -4027,8 +4027,14 @@ fn static_installs_work_with_ephemeral_build_deps() {
 // where that is.
 macro_rules! linked {
     ($name:literal, $more:literal) => {
+        linked!($name, $more, "Acme::UPT::Lib")
+    };
+    // With what loads that.
+    ($name:literal, $more:literal, $loads:literal) => {
         concat!(
-            "  do { require Acme::UPT::Lib; open my $f, '>', 'lib/Acme/UPT/Path.pm' or die;\n",
+            "  do { require ",
+            $loads,
+            "; open my $f, '>', 'lib/Acme/UPT/Path.pm' or die;\n",
             "    print $f \"package Acme::UPT::Path; our \\$VERSION = 1;\n",
             "    -f '$INC{'Acme/UPT/Lib.pm'}' or die 'gone';\n1;\n\"; close $f; () },\n",
             "  PM => { map { ($_ => '$(INST_LIB)/Acme/UPT/' . ($_ =~ m{Path} ? '",
@@ -4344,11 +4350,318 @@ fn what_is_kept_does_not_bring_a_conflict() {
     }
 
     let ran = install_over_old(&mirror, "Below");
-    assert_eq!(ran.code, Some(1), "{}", ran.show());
-    let message = "Acme-UPT-Below-1.00 conflicts with what is installed: Acme::UPT::Deep";
-    assert!(ran.stderr.contains(message), "{}", ran.show());
-    assert!(!ran.installed("Below"), "{}", ran.show());
-    assert_removed(&ran);
+    assert_only_runtime(&ran, &["Below", "Compat", "Deep", "Lib", "Tool"]);
+    for leaf in ["Lib", "Compat", "Deep"] {
+        assert!(is_old(&ran, leaf), "{leaf}: {}", ran.show());
+    }
+}
+
+/// `Acme-UPT-Wrap` and `Acme-UPT-Picky` are installed, and need `Acme-UPT-Lib`, which the
+/// first tells the place of. An older version of that is there than the one that the tests of
+/// `Acme-UPT-Tool` need.
+#[test]
+fn what_is_needed_in_turn_is_found_as_it_will_be_at_runtime() {
+    macro_rules! needs {
+        ($module:literal, $version:literal, $more:literal) => {
+            concat!(
+                r#"{"configure":{"requires":{"Acme::UPT::"#,
+                $module,
+                r#"":"0"}},"runtime":{"requires":{"Acme::UPT::"#,
+                $module,
+                r#"":""#,
+                $version,
+                r#""}}"#,
+                $more,
+                "}"
+            )
+        };
+    }
+    macro_rules! needs_not_old {
+        ($module:literal) => {
+            concat!(
+                r#"{"configure":{"requires":{"Acme::UPT::"#,
+                $module,
+                r#"":"0"},"conflicts":{"Acme::UPT::Lib":"< 1"}},"runtime":{"requires":{"Acme::UPT::"#,
+                $module,
+                r#"":"0"}}}"#
+            )
+        };
+    }
+    macro_rules! wraps {
+        ($name:literal) => {
+            &[(
+                concat!("lib/Acme/UPT/", $name, ".pm"),
+                concat!(
+                    "package Acme::UPT::",
+                    $name,
+                    ";\nour $VERSION = '1.00';\nrequire Acme::UPT::Lib;\n1;\n"
+                ),
+            )]
+        };
+    }
+    const OLD: &str = r#"{"runtime":{"requires":{"Acme::UPT::Lib":"0.5"}}}"#;
+    const ONLY_OLD: &str = r#"{"runtime":{"requires":{"Acme::UPT::Lib":">= 0.5, < 1"}}}"#;
+    const NEW: &str = r#"{"runtime":{"requires":{"Acme::UPT::Lib":"1.00"}}}"#;
+    const NOT_NEW: &str = r#"{"runtime":{"requires":{"Acme::UPT::Wrap":"0"},
+        "conflicts":{"Acme::UPT::Lib":">= 1"}}}"#;
+    const TOOL: &str = r#"{"test":{"requires":{"Acme::UPT::Lib":"1.00"}}}"#;
+    // The older one is only ruled out by this, and not by what it needs.
+    const MODERN: &str = r#"{"runtime":{"requires":{"Acme::UPT::Lib":"0.5"},
+        "conflicts":{"Acme::UPT::Lib":"< 1"}}}"#;
+    const LATE: &str = r#"{"configure":{"requires":{"Acme::UPT::Wrap":"0"}}}"#;
+    const COMPAT: &[(&str, &str)] = &[(
+        "lib/Acme/UPT/Compat.pm",
+        "package Acme::UPT::Compat;\nour $VERSION = '1.00';\n1;\n",
+    )];
+    let dists = [
+        MockDist::new("Acme-UPT-Lib", "", "{}", PASSING).with_files(COMPAT),
+        MockDist::new("Acme-UPT-Tool", "", TOOL, PASSING),
+        // These are installed before.
+        MockDist::new("Acme-UPT-Wrap", "", OLD, &[]).with_files(wraps!("Wrap")),
+        MockDist::new("Acme-UPT-Picky", "", ONLY_OLD, &[]).with_files(wraps!("Picky")),
+        MockDist::new("Acme-UPT-Averse", "", NOT_NEW, &[]).with_files(wraps!("Averse")),
+        MockDist::new("Acme-UPT-Broken", "", NEW, &[]).with_files(wraps!("Broken")),
+        MockDist::new(
+            "Acme-UPT-Outer",
+            "",
+            r#"{"runtime":{"requires":{"Acme::UPT::Wrap":"0"}}}"#,
+            &[],
+        ),
+        // This is only temporary.
+        MockDist::new("Acme-UPT-Helper", "", NEW, &[]),
+        MockDist::new(
+            "Acme-UPT-Plain",
+            linked!("Plain", "", "Acme::UPT::Wrap"),
+            needs!("Wrap", "0", ""),
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-Far",
+            linked!("Far", "", "Acme::UPT::Lib"),
+            needs!("Outer", "0", ""),
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-OnPicky",
+            linked!("OnPicky", "", "Acme::UPT::Picky"),
+            needs!("Picky", "0", ""),
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-OnAverse",
+            linked!("OnAverse", "", "Acme::UPT::Averse"),
+            needs!("Averse", "0", ""),
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-OnBroken",
+            linked!("OnBroken", "", "Acme::UPT::Broken"),
+            needs!("Broken", "0", ""),
+            &[],
+        ),
+        // That it needs the other at runtime is only known once it is configured.
+        MockDist::new(
+            "Acme-UPT-Late",
+            linked!(
+                "Late",
+                "  PREREQ_PM => { 'Acme::UPT::Wrap' => 0 },",
+                "Acme::UPT::Wrap"
+            ),
+            LATE,
+            &[],
+        )
+        .dynamic(),
+        // Their tests need the new one, or something that does.
+        MockDist::new(
+            "Acme-UPT-Tests",
+            linked!("Tests", "", "Acme::UPT::Wrap"),
+            needs!(
+                "Wrap",
+                "0",
+                r#","test":{"requires":{"Acme::UPT::Lib":"1.00"}}"#
+            ),
+            PASSING,
+        ),
+        MockDist::new(
+            "Acme-UPT-Helped",
+            linked!("Helped", "", "Acme::UPT::Wrap"),
+            needs!(
+                "Wrap",
+                "0",
+                r#","test":{"requires":{"Acme::UPT::Helper":"0"}}"#
+            ),
+            PASSING,
+        ),
+        MockDist::new(
+            "Acme-UPT-PickyTests",
+            linked!("PickyTests", "", "Acme::UPT::Picky"),
+            needs!(
+                "Picky",
+                "0",
+                r#","test":{"requires":{"Acme::UPT::Lib":"1.00"}}"#
+            ),
+            PASSING,
+        ),
+        MockDist::new(
+            "Acme-UPT-PickyHelped",
+            linked!("PickyHelped", "", "Acme::UPT::Picky"),
+            needs!(
+                "Picky",
+                "0",
+                r#","test":{"requires":{"Acme::UPT::Helper":"0"}}"#
+            ),
+            PASSING,
+        ),
+        MockDist::new("Acme-UPT-Modern", "", MODERN, &[]),
+        MockDist::new(
+            "Acme-UPT-Modernized",
+            linked!("Modernized", "", "Acme::UPT::Wrap"),
+            needs!(
+                "Wrap",
+                "0",
+                r#","test":{"requires":{"Acme::UPT::Modern":"0"}}"#
+            ),
+            PASSING,
+        ),
+        MockDist::new(
+            "Acme-UPT-PickyModernized",
+            linked!("PickyModernized", "", "Acme::UPT::Picky"),
+            needs!(
+                "Picky",
+                "0",
+                r#","test":{"requires":{"Acme::UPT::Modern":"0"}}"#
+            ),
+            PASSING,
+        ),
+        // It fails the first time already if it finds the wrong one, and it is only what it
+        // needs at runtime that rules that out.
+        MockDist::new(
+            "Acme-UPT-OuterPicky",
+            "",
+            r#"{"runtime":{"requires":{"Acme::UPT::Picky":"0"}}}"#,
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-Early",
+            linked!(
+                "Early",
+                "  do { die 'wrong one' if Acme::UPT::Lib->VERSION >= 1; () },",
+                "Acme::UPT::Picky"
+            ),
+            r#"{"configure":{"requires":{"Acme::UPT::Picky":"0"}},
+                "runtime":{"requires":{"Acme::UPT::OuterPicky":"0"}}}"#,
+            &[],
+        ),
+        // The same, but it is what it says about configuring it that rules out the older one.
+        MockDist::new(
+            "Acme-UPT-NotOld",
+            linked!(
+                "NotOld",
+                "  do { die 'wrong one' if Acme::UPT::Lib->VERSION < 1; () },",
+                "Acme::UPT::Wrap"
+            ),
+            needs_not_old!("Wrap"),
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-PickyNotOld",
+            "  do { die 'not to be configured' },",
+            needs_not_old!("Picky"),
+            &[],
+        ),
+        MockDist::new(
+            "Acme-UPT-RunsBroken",
+            "",
+            r#"{"runtime":{"requires":{"Acme::UPT::Broken":"0"}}}"#,
+            &[],
+        )
+        .with_files(&[(
+            "lib/Acme/UPT/RunsBrokenPath.pm",
+            "package Acme::UPT::RunsBrokenPath;\n1;\n",
+        )]),
+        // It would take either.
+        MockDist::new(
+            "Acme-UPT-Direct",
+            linked!("Direct", ""),
+            needs!("Lib", "0.5", ""),
+            &[],
+        ),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-in-turn", &dists) else {
+        return;
+    };
+    const MISSING: &str = "without these, Acme::UPT::Lib (1.00) would be missing";
+    const HELPER: &str =
+        "Acme::UPT::Lib (1.00), which Acme-UPT-Helper-1.00 needs, would be missing";
+    const NOT_OLD: &str = "Acme-UPT-PickyNotOld-1.00 cannot be built";
+    const CONFLICT: &str = "Acme-UPT-Modern-1.00 would conflict with Acme::UPT::Lib (< 1)";
+    const BROKEN: &str = "Acme-UPT-RunsBroken-1.00 would not work with what is installed: \
+        Acme-UPT-Broken-1.00 needs Acme::UPT::Lib (1.00), which is installed as 0.5 and cannot \
+        be replaced, because Acme-UPT-Picky-1.00 needs Acme::UPT::Lib (>= 0.5, < 1)";
+    // What is there before, whether the older one is kept, and what is wrong.
+    let cases = [
+        ("Plain", &["Wrap"][..], true, None),
+        ("Far", &["Outer", "Wrap"], true, None),
+        ("OnPicky", &["Picky"], true, None),
+        ("OnAverse", &["Wrap", "Averse"], true, None),
+        ("Late", &["Wrap"], true, None),
+        ("Tests", &["Wrap"], false, None),
+        ("Helped", &["Wrap"], false, None),
+        ("OnBroken", &["Broken"], false, None),
+        ("PickyTests", &["Picky"], true, Some(MISSING)),
+        ("PickyHelped", &["Picky"], true, Some(HELPER)),
+        ("Direct", &["Wrap"], false, None),
+        // Something else that is installed would not work anymore.
+        ("Direct", &["Picky"], true, None),
+        ("Direct", &["Wrap", "Averse"], true, None),
+        ("Tests", &["Wrap", "Picky"], true, Some(MISSING)),
+        ("Modernized", &["Wrap"], false, None),
+        ("PickyModernized", &["Picky"], true, Some(CONFLICT)),
+        ("Early", &["OuterPicky", "Picky"], true, None),
+        ("NotOld", &["Wrap"], false, None),
+        ("PickyNotOld", &["Picky"], true, Some(NOT_OLD)),
+        ("RunsBroken", &["Broken"], false, None),
+        ("RunsBroken", &["Broken", "Picky"], true, Some(BROKEN)),
+    ];
+    std::thread::scope(|scope| {
+        for (leaf, before, stays_old, problem) in cases {
+            let mirror = &mirror;
+            scope.spawn(move || {
+                let tag = format!("{leaf}-{}", before.join("-"));
+                let specs: Vec<String> = before.iter().map(|b| format!("Acme::UPT::{b}")).collect();
+                let mut args = vec!["install", "-n"];
+                args.extend(specs.iter().map(String::as_str));
+                let ran = mirror.run(&tag, &args, &[]);
+                assert_eq!(ran.code, Some(0), "{tag}: {}", ran.show());
+                for old in ["Lib", "Compat"] {
+                    let path = format!("lib/perl5/Acme/UPT/{old}.pm");
+                    let path = ran.install_base.join(path);
+                    // It is read-only.
+                    std::fs::remove_file(&path).unwrap();
+                    let text = format!("package Acme::UPT::{old};\nour $VERSION = '0.5';\n1;\n");
+                    std::fs::write(&path, text).unwrap();
+                }
+
+                let spec = format!("Acme::UPT::{leaf}");
+                let args = ["install", EPHEMERAL, "Acme::UPT::Tool", &spec];
+                let ran = mirror.run(&tag, &args, &[]);
+                assert_eq!(is_old(&ran, "Lib"), stays_old, "{tag}: {}", ran.show());
+                assert_eq!(is_old(&ran, "Compat"), stays_old, "{tag}");
+                if let Some(problem) = problem {
+                    assert_eq!(ran.code, Some(1), "{tag}: {}", ran.show());
+                    assert!(ran.stderr.contains(problem), "{tag}: {}", ran.show());
+                    assert!(!ran.installed(leaf), "{tag}: {}", ran.show());
+                    return assert_removed(&ran);
+                }
+                let path = format!("{leaf}Path");
+                let mut expected = vec!["Compat", "Lib", "Tool", leaf, &path];
+                expected.extend(before);
+                expected.sort();
+                // This loads the one that has the place of the other.
+                assert_only_runtime(&ran, &expected);
+            });
+        }
+    });
 }
 
 #[test]
@@ -4421,6 +4734,197 @@ fn prerequisites_are_checked_without_what_is_hidden() {
             });
         }
     });
+}
+
+/// Two distributions have the same module, in different directories, and both are temporary.
+/// Installing the one that it is from for good must not have the other one found.
+#[test]
+fn another_temporary_copy_of_what_is_kept_is_not_found() {
+    const BOTH: &str = r#"{"test":{"requires":{"Acme::UPT::Front":"1.00","Acme::UPT::Rear":"0"}}}"#;
+    const NEEDS: &str = r#"{"configure":{"requires":{"Acme::UPT::Front":"0"}},
+        "runtime":{"requires":{"Acme::UPT::Front":"0"}}}"#;
+    const WRAPPED: &str = r#"{"configure":{"requires":{"Acme::UPT::Wrap":"0"}},
+        "runtime":{"requires":{"Acme::UPT::Wrap":"0"}},
+        "test":{"requires":{"Acme::UPT::Front":"1.00"}}}"#;
+    macro_rules! remembers {
+        ($name:literal, $loads:literal) => {
+            concat!(
+                "  do { require ",
+                $loads,
+                "; open my $f, '>', 'lib/Acme/UPT/",
+                $name,
+                "Path.pm' or die;\n    print $f \"package Acme::UPT::",
+                $name,
+                "Path;\n-f '$INC{'Acme/UPT/Front.pm'}' or die 'gone';\n1;\n\"; close $f; () },"
+            )
+        };
+    }
+    let dists = [
+        MockDist::new(
+            "Acme-UPT-Front",
+            "  PM => { 'lib/Acme/UPT/Front.pm' => '$(INST_ARCHLIB)/Acme/UPT/Front.pm' },",
+            ONLY_EUMM,
+            PASSING,
+        ),
+        MockDist::new("Acme-UPT-Rear", "", ONLY_EUMM, PASSING).with_files(&[(
+            "lib/Acme/UPT/Front.pm",
+            "package Acme::UPT::Front;\nour $VERSION = '1.00';\n# from Rear\n1;\n",
+        )]),
+        MockDist::new("Acme-UPT-Tool", "", BOTH, PASSING),
+        MockDist::new(
+            "Acme-UPT-Wrap",
+            "",
+            r#"{"runtime":{"requires":{"Acme::UPT::Front":"0.5"}}}"#,
+            &[],
+        )
+        .with_files(&[(
+            "lib/Acme/UPT/Wrap.pm",
+            "package Acme::UPT::Wrap;\nour $VERSION = '1.00';\nrequire Acme::UPT::Front;\n1;\n",
+        )]),
+        MockDist::new(
+            "Acme-UPT-Direct",
+            remembers!("Direct", "Acme::UPT::Front"),
+            NEEDS,
+            PASSING,
+        ),
+        // This one needs the newer one for its tests.
+        MockDist::new(
+            "Acme-UPT-InTurn",
+            remembers!("InTurn", "Acme::UPT::Wrap"),
+            WRAPPED,
+            PASSING,
+        ),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-copies", &dists) else {
+        return;
+    };
+    for (leaf, before) in [("Direct", None), ("InTurn", Some("Acme::UPT::Wrap"))] {
+        let spec = format!("Acme::UPT::{leaf}");
+        let args = ["install", EPHEMERAL, "Acme::UPT::Tool", &spec];
+        let (_, install_base) = mirror.command(mirror.tmp.path(), leaf, &args, &[]);
+        let arch = Command::new("perl")
+            .args(["-MConfig", "-e", "print $Config{archname}"])
+            .output()
+            .unwrap();
+        let arch = String::from_utf8(arch.stdout).unwrap();
+        let front = install_base.join(format!("lib/perl5/{arch}/Acme/UPT/Front.pm"));
+        std::fs::create_dir_all(front.parent().unwrap()).unwrap();
+        let old = "package Acme::UPT::Front;\nour $VERSION = '0.5';\n1;\n";
+        std::fs::write(&front, old).unwrap();
+        if let Some(before) = before {
+            let ran = mirror.run(leaf, &["install", "-n", before], &[]);
+            assert_eq!(ran.code, Some(0), "{}", ran.show());
+        }
+        let ran = mirror.run(leaf, &args, &[]);
+        let path = format!("{leaf}Path");
+        let mut expected = vec!["Tool", leaf, &path];
+        expected.extend(before.map(|_| "Wrap"));
+        expected.sort();
+        assert_only_runtime(&ran, &expected);
+        let done = |line: &str| ran.stdout.matches(line).count();
+        for temporary in ["Front", "Rear"] {
+            let line = format!("Acme-UPT-{temporary}-1.00  install  ok (ephemeral)\n");
+            assert_eq!(done(&line), 1, "{}", ran.show());
+        }
+        // Only the one that the module is from is kept.
+        assert_eq!(done("Acme-UPT-Front-1.00  install  ok\n"), 1);
+        assert_eq!(done("Acme-UPT-Rear-1.00  install  ok\n"), 0);
+        let kept = std::fs::read_to_string(&front).unwrap();
+        assert!(kept.contains("'1.00'") && !kept.contains("Rear"), "{kept}");
+    }
+}
+
+#[test]
+fn configure_conflicts_in_a_cpanfile_count_for_what_is_kept() {
+    const TOOL: &str = r#"{"test":{"requires":{"Acme::UPT::Lib":"1.00"}}}"#;
+    let dists = [
+        MockDist::new("Acme-UPT-Lib", "", "{}", PASSING),
+        MockDist::new("Acme-UPT-Tool", "", TOOL, PASSING),
+        MockDist::new(
+            "Acme-UPT-Wrap",
+            "",
+            r#"{"runtime":{"requires":{"Acme::UPT::Lib":"0.5"}}}"#,
+            &[],
+        ),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-file-conflict", &dists) else {
+        return;
+    };
+    let app = MockDist::new(
+        "Acme-UPT-App",
+        "  do { require Acme::UPT::Lib; die 'wrong one' if Acme::UPT::Lib->VERSION < 1; () },",
+        ONLY_EUMM,
+        &[],
+    );
+    let dir = local_dist(&mirror.tmp.path().join("local"), &app);
+    let cpanfile = "requires 'Acme::UPT::Wrap';\n\
+        on configure => sub { requires 'Acme::UPT::Tool'; conflicts 'Acme::UPT::Lib', '< 1' };\n";
+    std::fs::write(dir.join("cpanfile"), cpanfile).unwrap();
+    let ran = mirror.run("app", &["install", "-n", "Acme::UPT::Wrap"], &[]);
+    let lib = ran.install_base.join("lib/perl5/Acme/UPT/Lib.pm");
+    std::fs::remove_file(&lib).unwrap();
+    let old = "package Acme::UPT::Lib;\nour $VERSION = '0.5';\n1;\n";
+    std::fs::write(&lib, old).unwrap();
+    let ran = mirror.run_in(&dir, "app", &["installdeps", EPHEMERAL, "."], &[]);
+    assert_only_runtime(&ran, &["Lib", "Wrap"]);
+    assert!(!is_old(&ran, "Lib"), "{}", ran.show());
+}
+
+#[test]
+fn what_is_kept_for_something_respects_what_that_needs() {
+    const TOOL: &str =
+        r#"{"test":{"requires":{"Acme::UPT::Lib":"1.00","Acme::UPT::Pair":"1.00"}}}"#;
+    // Either version of the other is good enough for it.
+    const PAIR: &str = r#"{"runtime":{"requires":{"Acme::UPT::Lib":"0.5"}}}"#;
+    const RANGE: &str =
+        r#"{"runtime":{"requires":{"Acme::UPT::Pair":"0.5","Acme::UPT::Lib":">= 0.5, < 1"}}}"#;
+    const CONFLICT: &str = r#"{"runtime":{"requires":{"Acme::UPT::Pair":"0.5"},
+        "conflicts":{"Acme::UPT::Lib":">= 1"}}}"#;
+    // It is not there yet, so it is installed for it as usual, and needs the other.
+    const FRESH: &str = r#"{"runtime":{"requires":{"Acme::UPT::New":"0"},
+        "conflicts":{"Acme::UPT::Lib":">= 1"}}}"#;
+    let dists = [
+        MockDist::new("Acme-UPT-Lib", "", "{}", PASSING),
+        MockDist::new("Acme-UPT-Pair", "", PAIR, PASSING),
+        MockDist::new("Acme-UPT-New", "", PAIR, PASSING),
+        MockDist::new("Acme-UPT-Tool", "", TOOL, PASSING),
+        MockDist::new("Acme-UPT-Range", "", RANGE, PASSING),
+        MockDist::new("Acme-UPT-Conflict", "", CONFLICT, PASSING),
+        MockDist::new("Acme-UPT-Fresh", "", FRESH, PASSING),
+        MockDist::new(
+            "Acme-UPT-Either",
+            "",
+            r#"{"runtime":{"requires":{"Acme::UPT::Pair":"0.5"}}}"#,
+            PASSING,
+        ),
+    ];
+    let Some(mirror) = TestMirror::new("ephemeral-enclosing", &dists) else {
+        return;
+    };
+    for (leaf, more, pair_is_old, lib_is_old) in [
+        ("Range", None, false, true),
+        ("Conflict", None, false, true),
+        ("Fresh", Some("New"), true, true),
+        // Nothing speaks against either.
+        ("Either", None, false, false),
+    ] {
+        let spec = format!("Acme::UPT::{leaf}");
+        let args = ["install", EPHEMERAL, "Acme::UPT::Tool", &spec];
+        let (_, install_base) = mirror.command(mirror.tmp.path(), leaf, &args, &[]);
+        let dir = install_base.join("lib/perl5/Acme/UPT");
+        std::fs::create_dir_all(&dir).unwrap();
+        for old in ["Lib", "Pair"] {
+            let text = format!("package Acme::UPT::{old};\nour $VERSION = '0.5';\n1;\n");
+            std::fs::write(dir.join(format!("{old}.pm")), text).unwrap();
+        }
+        let ran = mirror.run(leaf, &args, &[]);
+        let mut expected = vec!["Lib", "Pair", "Tool", leaf];
+        expected.extend(more);
+        expected.sort();
+        assert_only_runtime(&ran, &expected);
+        assert_eq!(is_old(&ran, "Pair"), pair_is_old, "{leaf}: {}", ran.show());
+        assert_eq!(is_old(&ran, "Lib"), lib_is_old, "{leaf}: {}", ran.show());
+    }
 }
 
 /// What the mock CPAN Testers does with a report.

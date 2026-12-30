@@ -23,16 +23,18 @@
 //!
 //! Any doubt means "not known to be installed".
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use cpan_distribution_build::Perl;
+use cpan_distribution_build::{Dependencies, Dependency, Perl};
 use serde::{Deserialize, Serialize};
 
-use super::Resolved;
+use super::{Resolved, metadata, split_release_name};
 use crate::dist::same_version;
 
 /// The parts of `install.json` used here. `cpanm` writes the same fields.
@@ -205,14 +207,34 @@ impl Library {
 fn records(dirs: &[PathBuf], distribution: &str) -> Vec<Found> {
     let prefix = format!("{distribution}-");
     let mut out = Vec::new();
+    // Only a shortcut, to not read every record: `dist` is what counts.
+    for (when, _, record) in read_records(dirs, |name| name.starts_with(&prefix)) {
+        // `Foo-Bar-1.0` is not a release of `Foo`.
+        let Some(version) = record.dist.strip_prefix(&prefix).filter(|version| {
+            let number = version.strip_prefix('v').unwrap_or(version);
+            number.starts_with(|c: char| c.is_ascii_digit())
+        }) else {
+            continue;
+        };
+        out.push((when, version.to_string(), record));
+    }
+    out
+}
+
+/// Every readable record in `dirs` in a directory with a name that is `wanted`, with when it
+/// was written, and that directory.
+fn read_records(
+    dirs: &[PathBuf],
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<(SystemTime, PathBuf, Record)> {
+    let mut out = Vec::new();
     for entry in dirs
         .iter()
         .filter_map(|dir| fs::read_dir(dir.join(".meta")).ok())
         .flatten()
         .flatten()
     {
-        // Only a shortcut, to not read every record: `dist` is what counts.
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if !wanted(&entry.file_name().to_string_lossy()) {
             continue;
         }
         let path = entry.path().join("install.json");
@@ -225,16 +247,120 @@ fn records(dirs: &[PathBuf], distribution: &str) -> Vec<Found> {
         else {
             continue;
         };
-        // `Foo-Bar-1.0` is not a release of `Foo`.
-        let Some(version) = record.dist.strip_prefix(&prefix).filter(|version| {
-            let number = version.strip_prefix('v').unwrap_or(version);
-            number.starts_with(|c: char| c.is_ascii_digit())
-        }) else {
-            continue;
-        };
-        out.push((when, version.to_string(), record));
+        out.push((when, entry.path(), record));
     }
     out
+}
+
+/// What something that is installed needs at runtime, as far as it says.
+pub(super) struct Needs {
+    /// `<dist>-<version>`.
+    pub label: String,
+    pub distribution: String,
+    pub requires: Vec<Dependency>,
+    pub conflicts: Vec<Dependency>,
+}
+
+/// What the records say about the modules that a perl finds.
+pub(super) struct Installed {
+    perl: Perl,
+    libraries: Vec<Library>,
+    /// The library that each is in, and when it was written.
+    records: Vec<(usize, SystemTime, PathBuf, Record)>,
+    /// Those that have each module.
+    modules: HashMap<String, Vec<usize>>,
+    /// What was read before.
+    needs: RefCell<HashMap<usize, Option<Rc<Needs>>>>,
+}
+
+impl Installed {
+    /// About everything that `perl` finds.
+    pub fn new(perl: &Perl) -> Self {
+        Self::in_libraries(perl, libraries(perl, &search_path(perl)))
+    }
+
+    /// Only about what is in the install base of `perl`.
+    pub fn in_install_base(perl: &Perl) -> Self {
+        let lib = perl.install_base.iter().map(|base| base.join("lib/perl5"));
+        let library = lib.flat_map(|lib| {
+            let arch = perl.archname().map(|arch| lib.join(arch));
+            [Some(lib), arch].into_iter().flatten()
+        });
+        Self::in_libraries(perl, vec![Library(library.collect())])
+    }
+
+    fn in_libraries(perl: &Perl, libraries: Vec<Library>) -> Self {
+        let mut records = Vec::new();
+        for (number, library) in libraries.iter().enumerate() {
+            let all = read_records(&library.0, |_| true).into_iter();
+            records.extend(all.map(|(when, dir, record)| (number, when, dir, record)));
+        }
+        let mut modules: HashMap<String, Vec<usize>> = HashMap::new();
+        for (number, (.., record)) in records.iter().enumerate() {
+            for (module, provided) in &record.provides {
+                if provided.is_main_package(module) {
+                    modules.entry(module.clone()).or_default().push(number);
+                }
+            }
+        }
+        Self {
+            perl: perl.clone(),
+            libraries,
+            records,
+            modules,
+            needs: RefCell::default(),
+        }
+    }
+
+    /// The last record of the `module` that is found, unless that is of another version.
+    fn record(&self, module: &str) -> Option<usize> {
+        let numbers = self.modules.get(module)?;
+        let found = self.perl.module(module)?;
+        let is_it = |number: &usize| {
+            let (library, _, _, record) = &self.records[*number];
+            let is_same = match (record.provides[module].version(), &found.version) {
+                (Some(recorded), Some(installed)) => same_version(&recorded, installed),
+                (None, None) => true,
+                _ => false,
+            };
+            is_same && self.libraries[*library].holds(module, &found.path)
+        };
+        let numbers = numbers.iter().copied().filter(is_it);
+        numbers.max_by_key(|number| self.records[*number].1)
+    }
+
+    /// What the distribution needs that `module` is found in, if there is a record of that
+    /// which says so.
+    pub fn needs(&self, module: &str) -> Option<Rc<Needs>> {
+        self.needs_of(self.record(module)?)
+    }
+
+    fn needs_of(&self, number: usize) -> Option<Rc<Needs>> {
+        let read = || {
+            let (_, _, dir, record) = &self.records[number];
+            // Without it, or if it is not valid, nothing is known.
+            let meta = metadata::read(dir, metadata::MYMETA).ok()??;
+            let runtime = Dependencies::from_meta(&meta).runtime;
+            let name = split_release_name(&record.dist).map(|(name, _)| name);
+            Some(Rc::new(Needs {
+                label: record.dist.clone(),
+                distribution: name.unwrap_or_else(|| record.dist.clone()),
+                requires: runtime.requires,
+                conflicts: runtime.conflicts,
+            }))
+        };
+        let mut known = self.needs.borrow_mut();
+        known.entry(number).or_insert_with(read).clone()
+    }
+
+    /// What each of the distributions needs that a module is found in.
+    pub fn all(&self) -> Vec<Rc<Needs>> {
+        let numbers: BTreeSet<usize> = (self.modules.keys())
+            .filter_map(|module| self.record(module))
+            .collect();
+        let all = numbers.into_iter();
+        all.filter_map(|number| self.needs_of(number)).collect()
+    }
 }
 
 /// The directories `perl` searches for modules, in order. An install base that is

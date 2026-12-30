@@ -118,7 +118,7 @@ use std::fs;
 use std::future::Future;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, is_separator};
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -773,7 +773,9 @@ fn download_release(cx: &crate::Cx, args: FetchArgs) -> Result<PathBuf> {
         releases.verbose = args.verbose;
         let (label, dir) = match &target {
             Target::Archive(archive) => {
-                let unpacked = releases.unpack_archive(&client, &run_dir, archive).await?;
+                let unpacked = releases
+                    .unpack_archive(&client, &run_dir, archive, false)
+                    .await?;
                 (unpacked.label, unpacked.dir)
             }
             _ => {
@@ -994,7 +996,7 @@ fn mirror_index_url(mirror_base_url: &str) -> String {
 async fn load_mirror_index(client: &Client, mirror_base_url: &str) -> Result<PackageDetails> {
     let url = mirror_index_url(mirror_base_url);
     let bytes = fetch(client.http(), &url).await?;
-    PackageDetails::load_bytes(&bytes).with_context(|| format!("parsing {url}"))
+    PackageDetails::load_bytes(&bytes).with_context(|| format!("parsing {}", url_redact(&url)))
 }
 
 /// Fetch `url`'s bytes. `http(s)://` goes through `http`; `file://` is read
@@ -1047,9 +1049,12 @@ pub(crate) fn file_url_path(url: &str) -> Result<Option<PathBuf>> {
     if !url.starts_with("file:") {
         return Ok(None);
     }
-    let parsed = Url::parse(url).with_context(|| format!("invalid file URL {url}"))?;
+    let parsed = Url::parse(url).context("invalid file URL")?;
     parsed.to_file_path().map(Some).map_err(|()| {
-        anyhow!("{url}: not a local path (use `file:///absolute/path`, not a remote host)")
+        anyhow!(
+            "{}: not a local path (use `file:///absolute/path`, not a remote host)",
+            url_redact(url)
+        )
     })
 }
 
@@ -1071,13 +1076,16 @@ fn parse_ftp_url(url: &str) -> Result<FtpUrl> {
         bail!("{shown}: not an ftp URL (ftps is not supported)");
     }
     // The server knows nothing of URLs.
-    let path = percent_decode_str(parsed.path())
-        .decode_utf8()
-        .with_context(|| format!("{shown}: the path is not UTF-8"))?;
-    // It would be the end of the command, and the start of another.
-    if path.contains(['\r', '\n', '\0']) {
-        bail!("{shown}: the path has a line break in it");
-    }
+    let decode = |what: &str, text: &str| -> Result<String> {
+        let text = percent_decode_str(text)
+            .decode_utf8()
+            .with_context(|| format!("{shown}: the {what} is not UTF-8"))?;
+        // It would be the end of the command, and the start of another.
+        if text.contains(['\r', '\n', '\0']) {
+            bail!("{shown}: the {what} has a line break or NUL in it");
+        }
+        Ok(text.into_owned())
+    };
     Ok(FtpUrl {
         host: parsed
             .host_str()
@@ -1087,10 +1095,10 @@ fn parse_ftp_url(url: &str) -> Result<FtpUrl> {
         port: parsed.port().unwrap_or(21),
         user: match parsed.username() {
             "" => "anonymous".to_string(),
-            name => name.to_string(),
+            name => decode("user name", name)?,
         },
-        pass: parsed.password().unwrap_or("anonymous@").to_string(),
-        path: path.into_owned(),
+        pass: decode("password", parsed.password().unwrap_or("anonymous@"))?,
+        path: decode("path", parsed.path())?,
     })
 }
 
@@ -1166,6 +1174,14 @@ fn ftp_cmd(
 /// Read one (possibly multi-line) FTP reply and require its class digit (the
 /// first of the three) is in `want`. Returns `(code, full reply text)`.
 fn ftp_expect(reader: &mut impl BufRead, want: &[u8], what: &str) -> Result<(u16, String)> {
+    // What the server says about a secret can have that in it.
+    if what.ends_with(FTP_HIDDEN) {
+        return match read_ftp_reply(reader) {
+            Ok((code, text)) if want.contains(&((code / 100) as u8)) => Ok((code, text)),
+            Ok((code, _)) => bail!("FTP `{what}` was rejected: {code}"),
+            Err(_) => bail!("there was no valid FTP reply to `{what}`"),
+        };
+    }
     let (code, text) =
         read_ftp_reply(reader).with_context(|| format!("reading the FTP reply to `{what}`"))?;
     if want.contains(&((code / 100) as u8)) {
@@ -1223,11 +1239,16 @@ fn writeln_crlf(writer: &mut impl Write, line: &str) -> std::io::Result<()> {
     writer.flush()
 }
 
-/// A command with its password starred out, for error messages.
+/// What [`ftp_redact`] has instead of a secret.
+const FTP_HIDDEN: &str = " ***";
+
+/// A command for error messages, without the password, or the user name, which can be a
+/// token.
 fn ftp_redact(command: &str) -> String {
-    match command.strip_prefix("PASS ") {
-        Some(_) => "PASS ***".to_string(),
-        None => command.to_string(),
+    match command.split_once(' ') {
+        Some(("USER", name)) if name != "anonymous" => format!("USER{FTP_HIDDEN}"),
+        Some(("PASS", _)) => format!("PASS{FTP_HIDDEN}"),
+        _ => command.to_string(),
     }
 }
 
@@ -1386,23 +1407,36 @@ impl Archive {
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
-        let is_url = rest.starts_with("//") || (scheme == "file" && rest.starts_with('/'));
-        if !is_scheme || !is_url {
+        let is_supported = ["http", "https", "ftp", "file"].contains(&scheme.as_str());
+        let has_slashes =
+            rest.starts_with("//") || (scheme == "file" && rest.starts_with(is_separator));
+        // A name has two colons. Something that is only almost a URL is not taken for a name
+        // or path, since the errors about these show all of it, which can have a secret.
+        let is_meant_as_url = match is_supported {
+            true => !rest.starts_with(':'),
+            false => has_slashes && scheme.len() > 1 && !scheme.contains(is_separator),
+        };
+        if !is_meant_as_url {
             return Ok(None);
         }
-        if !["http", "https", "ftp", "file"].contains(&scheme.as_str()) {
+        if !is_scheme {
+            bail!("a SPEC with `://` in it is not a valid URL");
+        }
+        if !is_supported {
             bail!("a SPEC is a `{scheme}` URL, but only http, https, ftp and file are supported");
         }
-        // Not all of it, which can have a secret.
+        if !has_slashes {
+            bail!("a SPEC that starts with `{scheme}:` is not a valid URL: there is no `//`");
+        }
         let url = Url::parse(spec)
             .with_context(|| format!("a SPEC that starts with `{scheme}:` is not a valid URL"))?;
         match file_url_path(url.as_str())? {
-            Some(path) => Self::from_file(spec, path).map(Some),
+            Some(path) => Self::from_file(&url_redact(url.as_str()), path).map(Some),
             None => Ok(Some(Archive::Url(url))),
         }
     }
 
-    /// The local file at the absolute `path`, which is what `spec` says.
+    /// The local file at the absolute `path`, which errors call `spec`.
     fn from_file(spec: &str, path: PathBuf) -> Result<Self> {
         let what = || format!("local archive {spec}");
         // Reading a pipe, for one, may never end.
@@ -1431,7 +1465,7 @@ struct Unpacked {
 
 /// Whether a SPEC is written as a path and not as a name.
 fn is_path(spec: &str) -> bool {
-    matches!(spec, "." | "..") || spec.contains(std::path::is_separator)
+    matches!(spec, "." | "..") || spec.contains(is_separator)
 }
 
 impl Target {
@@ -1719,12 +1753,14 @@ impl Releases {
     }
 
     /// Get `archive` and unpack it into `run_dir`. Only then is there something that tells
-    /// what it is: its metadata or, just for what to call it, the directory in it.
+    /// what it is: its metadata or, just for what to call it, the directory in it. Metadata
+    /// that is not valid is an error if it `needs_meta`, and otherwise a warning.
     async fn unpack_archive(
         &self,
         client: &Client,
         run_dir: &Path,
         archive: &Archive,
+        needs_meta: bool,
     ) -> Result<Unpacked> {
         // One for each, since they can all be called the same, or like something else.
         let archives = run_dir.join("archives");
@@ -1758,8 +1794,14 @@ impl Releases {
         };
         let unpacking = work.join("unpacking");
         let extracted = extract(&path, &unpacking)?;
-        let meta = metadata::read(&extracted, metadata::META)
-            .with_context(|| format!("in the archive {shown}"))?;
+        let meta = match metadata::read(&extracted, metadata::META) {
+            // It can be what somebody wants to look at.
+            Err(err) if !needs_meta => {
+                eprintln!("warning: the metadata in {shown} is not valid: {err:#}");
+                None
+            }
+            meta => meta.with_context(|| format!("in the archive {shown}"))?,
+        };
         let release = meta.as_ref().map(local_release);
         let label = match &release {
             Some(release) => release.label(),
@@ -1798,13 +1840,15 @@ fn move_dir(from: &Path, to: &Path) -> Result<()> {
     fs::rename(from, to).with_context(|| format!("renaming {} to {}", from.display(), to.display()))
 }
 
-/// What to save what is at `url` as. The end can matter, which is the extension.
+/// What to save what is at `url` as. The end can matter, which is the extension. The start
+/// keeps it from being the name of what is next to it, or of a device, such as `CON.zip` on
+/// Windows.
 fn url_file_name(url: &Url) -> String {
     let last = url.path().rsplit('/').next().unwrap_or_default();
     let name = file_name_part(&percent_decode_str(last).decode_utf8_lossy());
     // Only ASCII is left.
     let start = name.len().saturating_sub(100);
-    file_name_part(&name[start..])
+    format!("archive-{}", &name[start..])
 }
 
 impl Installer {
@@ -1919,7 +1963,7 @@ impl Installer {
         }
         let unpacked = self
             .releases
-            .unpack_archive(client, &self.run_dir, archive)
+            .unpack_archive(client, &self.run_dir, archive, true)
             .await?;
         let label = unpacked.label;
         match archive {
@@ -4287,28 +4331,40 @@ mod tests {
             ("git://example.org/x".to_string(), "only http, https, ftp"),
             ("https://".to_string(), "not a valid URL"),
             ("https://me:hush@h:port/x".to_string(), "not a valid URL"),
+            ("https:/me:hush@h/x".to_string(), "not a valid URL"),
+            ("ftp:me:hush@h/x".to_string(), "not a valid URL"),
+            (" https://me:hush@h/x".to_string(), "not a valid URL"),
+            ("ht_tp://me:hush@h/x".to_string(), "not a valid URL"),
+            (url(&text) + "?sig=hush", "neither a directory nor"),
+            (url(&dir) + "#hush", "is not a file"),
+            ("file:///no/x.zip?sig=hush".to_string(), "/no/x.zip"),
+            ("file://me:hush@h/x.zip?hush".to_string(), "file"),
         ] {
             let err = format!("{:#}", new(&bad).unwrap_err());
             assert!(err.contains(why) && !err.contains("hush"), "{bad}: {err}");
         }
-        assert_eq!(new("file::Foo").unwrap(), Target::Name("file::Foo".into()));
+        for name in ["file::Foo", "ftp::x"] {
+            assert_eq!(new(name).unwrap(), Target::Name(name.into()));
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn what_a_url_is_saved_as_is_safe() {
         for (url, name) in [
-            ("https://h/a/Foo-1.0.tar.gz?sig=x", "Foo-1.0.tar.gz"),
-            ("https://h/My%20Foo%2F..%2Fx.zip", "My-Foo-..-x.zip"),
-            ("https://h/%2e%2e%2f", "-"),
-            ("https://h/a/", "unknown"),
-            ("https://h", "unknown"),
+            ("https://h/a/Foo-1.0.tar.gz?sig=x", "archive-Foo-1.0.tar.gz"),
+            ("https://h/My%20Foo%2F..%2Fx.zip", "archive-My-Foo-..-x.zip"),
+            ("https://h/%2e%2e%2f", "archive--"),
+            ("https://h/unpacking", "archive-unpacking"),
+            ("https://h/CON.zip", "archive-CON.zip"),
+            ("https://h/a/", "archive-unknown"),
+            ("https://h", "archive-unknown"),
         ] {
             assert_eq!(url_file_name(&Url::parse(url).unwrap()), name, "{url}");
         }
         let long = format!("https://h/{}.tar.gz", "x".repeat(500));
         let name = url_file_name(&Url::parse(&long).unwrap());
-        assert!(name.len() == 100 && name.ends_with("x.tar.gz"), "{name}");
+        assert!(name.len() == 108 && name.ends_with("x.tar.gz"), "{name}");
     }
 
     #[test]
@@ -4708,8 +4764,18 @@ mod tests {
         );
 
         assert_eq!(parse_ftp_url("ftp://h/a%20b%25").unwrap().path, "/a b%");
-        // This would send a command of its own.
-        for bad in ["ftp://me:hush@h/a%0D%0ADELE%20b", "ftp://me:hush@h/%ff"] {
+        let t = parse_ftp_url("ftp://me%40home:p%40ss%3A%25@h/x").unwrap();
+        assert_eq!((t.user.as_str(), t.pass.as_str()), ("me@home", "p@ss:%"));
+        // These would send a command of their own.
+        for bad in [
+            "ftp://me:hush@h/a%0D%0ADELE%20b",
+            "ftp://me:hush@h/%ff",
+            "ftp://hush%0D%0ADELE%20b:x@h/a",
+            "ftp://hush%0Ab@h/a",
+            "ftp://me:hush%0Db@h/a",
+            "ftp://me:hush%00@h/a",
+            "ftp://me:hush%ff@h/a",
+        ] {
             let err = format!("{:#}", parse_ftp_url(bad).unwrap_err());
             assert!(!err.contains("hush"), "{err}");
         }

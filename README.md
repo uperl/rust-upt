@@ -158,7 +158,8 @@ upt cpan install ./Foo-Bar-1.23.tar.gz
   for prerequisites.
 * It can be anything that a release on CPAN can be: a `.tar`, also compressed with gzip,
   bzip2 or xz, or a `.zip`, with one directory in it. What it is called does not matter: what
-  it is comes from its `META.json` or `META.yml`, or else from configuring it.
+  it is comes from its `META.json` or `META.yml`, or else from configuring it. If that is
+  there but not valid, it is an error, except for `download` and `look`, which only warn.
 * It is unpacked into the run directory, and built there. A local file is only read.
 * There is nothing to check a download against, and a warning says so.
 * It is never skipped, even if its version is installed, and is not taken for the release on

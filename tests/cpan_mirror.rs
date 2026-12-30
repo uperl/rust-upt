@@ -5324,6 +5324,31 @@ fn serve_files(files: Vec<(&'static str, Vec<u8>)>) -> String {
     format!("127.0.0.1:{port}")
 }
 
+/// An FTP server that refuses the login, at the password or already at the user name, and
+/// tells what it got. With `is_malformed`, that is no valid reply.
+fn start_refusing_ftp_server(at: &'static str, is_malformed: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = stream.write_all(b"220 hello\r\n");
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let code = match (line.starts_with(at), is_malformed) {
+                    (false, _) => "331",
+                    (true, false) => "530",
+                    (true, true) => "what",
+                };
+                let _ = stream.write_all(format!("{code} {line}").as_bytes());
+                line.clear();
+            }
+        }
+    });
+    port
+}
+
 /// The archive of a changed `Acme-UPT-Top`, of the same version as the one in the mirror.
 fn changed_top(tmp: &Path) -> Vec<u8> {
     let parent = tmp.join("changed");
@@ -5345,7 +5370,11 @@ fn archives_go_through_the_steps_of_each_command() {
     std::fs::create_dir_all(tmp.join("my files")).unwrap();
     let file = tmp.join("my files/what is this");
     std::fs::write(&file, &bytes).unwrap();
-    let host = serve_files(vec![("/get/a%20b?sig=hush", bytes.clone())]);
+    let host = serve_files(vec![
+        ("/get/a%20b?sig=hush", bytes.clone()),
+        // This is what the directory next to it is called.
+        ("/unpacking", bytes.clone()),
+    ]);
     let ftp = HashMap::from([("/a b".to_string(), bytes.clone())]);
     let specs = [
         "./my files/what is this".to_string(),
@@ -5353,6 +5382,7 @@ fn archives_go_through_the_steps_of_each_command() {
         format!("file://{}", file.to_str().unwrap().replace(' ', "%20")),
         format!("http://me:hush@{host}/get/a%20b?sig=hush"),
         format!("http://{host}/moved"),
+        format!("http://{host}/unpacking"),
         format!("ftp://127.0.0.1:{}/a%20b", start_ftp_server(ftp)),
     ];
     std::thread::scope(|scope| {
@@ -5489,12 +5519,25 @@ fn archives_that_are_none() {
     let host = serve_files(vec![("/text", b"text".to_vec())]);
     let missing = format!("http://me:hush@{host}/none?sig=hush");
     let text = format!("http://{host}/text");
+    let ftp = |at, is_malformed| {
+        let port = start_refusing_ftp_server(at, is_malformed);
+        format!("ftp://hush:hush%40x@127.0.0.1:{port}/x.tar.gz")
+    };
+    let (ftp_user, ftp_pass) = (ftp("USER", false), ftp("PASS", false));
+    let ftp_malformed = ftp("PASS", true);
     for (spec, why) in [
         ("./none.tar.gz", "none.tar.gz"),
         ("./text", "neither a directory nor an archive"),
         ("./broken.tar.gz", "unpacking"),
         ("./flat.tar", "does not have a directory in it"),
-        ("file:///no/such.tar.gz", "/no/such.tar.gz"),
+        ("file:///no/such.tar.gz?token=hush", "/no/such.tar.gz"),
+        ("file://me:hush@elsewhere/x.tar.gz", "file"),
+        ("https:/me:hush@h/x.tar.gz", "not a valid URL"),
+        ("https://me:hush@h:x/x.tar.gz", "not a valid URL"),
+        (&ftp_user, "FTP `USER ***` was rejected: 530"),
+        (&ftp_pass, "FTP `PASS ***` was rejected: 530"),
+        (&ftp_malformed, "no valid FTP reply to `PASS ***`"),
+        ("ftp://hush%0D%0ADELE%20x@127.0.0.1:1/x", "has a line break"),
         ("rsync://h/x.tar.gz", "only http, https, ftp and file"),
         ("ftp://127.0.0.1:1/x.tar.gz", "ftp://127.0.0.1:1"),
         (&missing, "HTTP 404"),
@@ -5506,7 +5549,7 @@ fn archives_that_are_none() {
             let ran = mirror.run("bad", &[command, spec], &[]);
             assert_eq!(ran.code, Some(1), "{}", ran.show());
             assert!(ran.stderr.contains(why), "{why}: {}", ran.show());
-            assert!(!ran.stderr.contains("hush"), "{}", ran.show());
+            assert!(!ran.show().contains("hush"), "{}", ran.show());
         }
         let (code, stdout, stderr) =
             run_fetch(fetch_cmd(tmp, &mirror.base, &["download", spec]), "");
@@ -5549,6 +5592,50 @@ fn download_and_look_take_archives() {
                 stdout.contains("/Acme-UPT-Top-1.00\n"),
                 "{stdout}\n{stderr}"
             );
+        }
+    }
+}
+
+#[test]
+fn archives_with_invalid_metadata_can_be_looked_at() {
+    let Some(mirror) = TestMirror::new("archive-meta", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    for (file, without) in [("META.json", None), ("META.yml", Some("META.json"))] {
+        let parent = tmp.join(file);
+        let dist = &mock_dists()[4];
+        let dir = local_dist(&parent, dist);
+        if let Some(without) = without {
+            std::fs::remove_file(dir.join(without)).unwrap();
+        }
+        std::fs::write(dir.join(file), "{ not: [valid").unwrap();
+        let archive = tmp.join(format!("{file}.tgz"));
+        std::fs::write(&archive, dist.tarball(&parent)).unwrap();
+        let spec = archive.to_str().unwrap();
+
+        let (code, stdout, stderr) =
+            run_fetch(fetch_cmd(tmp, "file:///none", &["download", spec]), "");
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stdout.ends_with("/Acme-UPT-Runtime-1.00\n"), "{stdout}");
+        assert!(stderr.contains("warning: the metadata in"), "{stderr}");
+        assert!(stderr.contains(file), "{stderr}");
+        #[cfg(unix)]
+        {
+            let mut cmd = fetch_cmd(tmp, "file:///none", &["look", spec]);
+            cmd.env("SHELL", "/bin/sh");
+            let (code, stdout, stderr) = run_fetch(
+                cmd,
+                &format!("read -r line < {file}\necho \"$line\"\nexit 3\n"),
+            );
+            assert_eq!(code, Some(3), "{stderr}");
+            assert!(stdout.contains("{ not: [valid"), "{stdout}");
+        }
+        for command in ["install", "test", "installdeps"] {
+            let ran = mirror.run("meta", &[command, spec], &[]);
+            assert_eq!(ran.code, Some(1), "{}", ran.show());
+            assert!(ran.stderr.contains(file), "{}", ran.show());
+            assert!(ran.steps("Runtime").is_empty(), "{}", ran.show());
         }
     }
 }

@@ -5295,3 +5295,347 @@ fn only_tests_that_are_run_count_for_the_grade() {
         assert_eq!(ran.code, Some(i32::from(grade == "fail")), "{}", ran.show());
     }
 }
+
+/// Serve these on an HTTP server, by their path and query. `/moved` leads to the first.
+fn serve_files(files: Vec<(&'static str, Vec<u8>)>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut line) = (String::new(), String::new());
+            reader.read_line(&mut first).unwrap();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let path = first.split(' ').nth(1).unwrap_or_default();
+            let found = files.iter().find(|(name, _)| *name == path);
+            match found {
+                Some((_, bytes)) => respond(&mut stream, "200 OK", "x/y", bytes),
+                None if path == "/moved" => {
+                    let status = format!("302 Found\r\nLocation: {}", files[0].0);
+                    respond(&mut stream, &status, "x/y", b"");
+                }
+                None => respond(&mut stream, "404 Not Found", "x/y", b""),
+            }
+        }
+    });
+    format!("127.0.0.1:{port}")
+}
+
+/// An FTP server that refuses the login, at the password or already at the user name, and
+/// tells what it got. With `is_malformed`, that is no valid reply.
+fn start_refusing_ftp_server(at: &'static str, is_malformed: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = stream.write_all(b"220 hello\r\n");
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let code = match (line.starts_with(at), is_malformed) {
+                    (false, _) => "331",
+                    (true, false) => "530",
+                    (true, true) => "what",
+                };
+                let _ = stream.write_all(format!("{code} {line}").as_bytes());
+                line.clear();
+            }
+        }
+    });
+    port
+}
+
+/// The archive of a changed `Acme-UPT-Top`, of the same version as the one in the mirror.
+fn changed_top(tmp: &Path) -> Vec<u8> {
+    let parent = tmp.join("changed");
+    let top = &mock_dists()[0];
+    top.write_tree(&parent);
+    let source = "package Acme::UPT::Top;\nour $VERSION = '1.00';\n# changed\n1;\n";
+    let path = parent.join(top.dir_name()).join("lib/Acme/UPT/Top.pm");
+    std::fs::write(path, source).unwrap();
+    top.tarball(&parent)
+}
+
+#[test]
+fn archives_go_through_the_steps_of_each_command() {
+    let Some(mirror) = TestMirror::new("archive", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    let bytes = changed_top(tmp);
+    std::fs::create_dir_all(tmp.join("my files")).unwrap();
+    let file = tmp.join("my files/what is this");
+    std::fs::write(&file, &bytes).unwrap();
+    let host = serve_files(vec![
+        ("/get/a%20b?sig=hush", bytes.clone()),
+        // This is what the directory next to it is called.
+        ("/unpacking", bytes.clone()),
+    ]);
+    let ftp = HashMap::from([("/a b".to_string(), bytes.clone())]);
+    let specs = [
+        "./my files/what is this".to_string(),
+        file.to_str().unwrap().to_string(),
+        format!("file://{}", file.to_str().unwrap().replace(' ', "%20")),
+        format!("http://me:hush@{host}/get/a%20b?sig=hush"),
+        format!("http://{host}/moved"),
+        format!("http://{host}/unpacking"),
+        format!("ftp://127.0.0.1:{}/a%20b", start_ftp_server(ftp)),
+    ];
+    std::thread::scope(|scope| {
+        for (n, spec) in specs.iter().enumerate() {
+            let (mirror, bytes, file) = (&mirror, &bytes, &file);
+            scope.spawn(move || {
+                let is_local = n < 3;
+                for (command, flags, steps) in [
+                    ("install", &[][..], &["build", "test", "install"][..]),
+                    ("install", &["-n"], &["build", "install"]),
+                    ("test", &["-n"], &["build", "test"]),
+                    ("installdeps", &["-n"], &[]),
+                ] {
+                    let tag = format!("{n}-{command}{}", flags.len());
+                    let args = [&[command, spec], flags].concat();
+                    let ran = mirror.run(&tag, &args, &[]);
+                    let case = format!("{args:?}: {}", ran.show());
+                    assert_eq!(ran.code, Some(0), "{case}");
+                    let mut expected = vec!["pre-configure"];
+                    if !is_local {
+                        expected.insert(0, "fetch");
+                    }
+                    if command != "installdeps" {
+                        expected.push("configure");
+                    }
+                    expected.extend(steps);
+                    assert_eq!(ran.steps("Top"), expected, "{case}");
+                    assert_eq!(ran.installed("Top"), command == "install", "{case}");
+                    assert!(ran.installed("Runtime"), "{case}");
+                    // Its own tests are run by `test`, whatever it says about others.
+                    let needs_test = flags.is_empty() || command == "test";
+                    assert_eq!(ran.installed("Test"), needs_test, "{case}");
+                    let warns = ran.stderr.contains("no SHA-256 for http")
+                        || ran.stderr.contains("no SHA-256 for ftp");
+                    assert_eq!(warns, !is_local, "{case}");
+                    let log = std::fs::read_to_string(ran.run_dir.join("install.log")).unwrap();
+                    assert!(!case.replace(spec, "").contains("hush"), "{case}");
+                    assert!(!log.contains("hush"), "{log}");
+                    assert_eq!(ran.run_dir.join("archives").exists(), !is_local, "{case}");
+                }
+                // The original is as it was.
+                assert_eq!(&std::fs::read(file).unwrap(), bytes);
+            });
+        }
+    });
+    assert_eq!(names_in(&tmp.join("my files")), ["what is this"]);
+}
+
+#[test]
+fn archives_are_not_taken_for_the_release_of_the_same_version() {
+    let Some(mirror) = TestMirror::new("archive-same", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    std::fs::write(tmp.join("top.tgz"), changed_top(tmp)).unwrap();
+    let is_changed = |ran: &Ran| {
+        let path = ran.install_base.join("lib/perl5/Acme/UPT/Top.pm");
+        std::fs::read_to_string(path).unwrap().contains("# changed")
+    };
+    let testers = Testers::new();
+    let config = testers.config("");
+    let release = ["install", "--dist", "Acme-UPT-Top"];
+    let archive = ["install", "--report", "./top.tgz"];
+
+    assert!(!is_changed(&mirror.run("same", &release, &[])));
+    for _ in 0..2 {
+        let ran = mirror.run_with("same", &config, &archive, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
+        assert!(ran.steps("Top").contains(&"install"), "{}", ran.show());
+        assert!(is_changed(&ran), "{}", ran.show());
+        assert!(saved_reports(&ran).is_empty(), "{}", ran.show());
+    }
+    // It is not known to be the release.
+    let ran = mirror.run("same", &release, &[]);
+    assert!(!is_changed(&ran), "{}", ran.show());
+    assert!(testers.grades().is_empty());
+
+    // All kinds in one run, in their order, and the same one only once.
+    let dir = local_dist(&tmp.join("local"), &here_dist());
+    let args = [
+        "install",
+        "Acme::UPT::Top",
+        "./top.tgz",
+        dir.to_str().unwrap(),
+        "./top.tgz",
+        "Acme::UPT::Build",
+    ];
+    let ran = mirror.run("mixed", &args, &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(is_changed(&ran), "{}", ran.show());
+    let steps = ran.steps("Top");
+    assert_eq!(steps.iter().filter(|step| **step == "install").count(), 2);
+    assert!(ran.installed("Here") && ran.installed("Build"));
+}
+
+#[test]
+fn archives_without_metadata() {
+    let bare = MockDist::new("Acme-UPT-Bare", "", ONLY_EUMM, PASSING).without_meta();
+    let Some(mirror) = TestMirror::new("archive-bare", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    let parent = tmp.join("bare");
+    let dir = local_dist(&parent, &bare);
+    // Nothing is called like it.
+    std::fs::rename(&dir, parent.join("main")).unwrap();
+    let out = Command::new("tar")
+        .args(["-cf", "../x", "main"])
+        .current_dir(&parent)
+        .status();
+    assert!(out.unwrap().success());
+    let ran = mirror.run("bare", &["install", "./x"], &[]);
+    assert_eq!(ran.code, Some(0), "{}", ran.show());
+    assert!(ran.stdout.contains("main  install  ok"), "{}", ran.show());
+    assert!(ran.installed("Bare"), "{}", ran.show());
+    let records = find_dir(&ran.install_base, ".meta").unwrap();
+    assert!(records.join("Acme-UPT-Bare-1.00").is_dir());
+}
+
+#[test]
+fn archives_that_are_none() {
+    let Some(mirror) = TestMirror::new("archive-bad", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    std::fs::write(tmp.join("text"), "text").unwrap();
+    std::fs::write(tmp.join("broken.tar.gz"), "text").unwrap();
+    std::fs::write(tmp.join("Top.tar.gz"), changed_top(tmp)).unwrap();
+    let flat = Command::new("tar")
+        .args(["-cf", "flat.tar", "text"])
+        .current_dir(tmp)
+        .status();
+    assert!(flat.unwrap().success());
+    let host = serve_files(vec![("/text", b"text".to_vec())]);
+    let missing = format!("http://me:hush@{host}/none?sig=hush");
+    let text = format!("http://{host}/text");
+    let ftp = |at, is_malformed| {
+        let port = start_refusing_ftp_server(at, is_malformed);
+        format!("ftp://hush:hush%40x@127.0.0.1:{port}/x.tar.gz")
+    };
+    let (ftp_user, ftp_pass) = (ftp("USER", false), ftp("PASS", false));
+    let ftp_malformed = ftp("PASS", true);
+    for (spec, why) in [
+        ("./none.tar.gz", "none.tar.gz"),
+        ("./text", "neither a directory nor an archive"),
+        ("./broken.tar.gz", "unpacking"),
+        ("./flat.tar", "does not have a directory in it"),
+        ("file:///no/such.tar.gz?token=hush", "/no/such.tar.gz"),
+        ("file://me:hush@elsewhere/x.tar.gz", "file"),
+        ("https:/me:hush@h/x.tar.gz", "not a valid URL"),
+        ("https://me:hush@h:x/x.tar.gz", "not a valid URL"),
+        (&ftp_user, "FTP `USER ***` was rejected: 530"),
+        (&ftp_pass, "FTP `PASS ***` was rejected: 530"),
+        (&ftp_malformed, "no valid FTP reply to `PASS ***`"),
+        ("ftp://hush%0D%0ADELE%20x@127.0.0.1:1/x", "has a line break"),
+        ("rsync://h/x.tar.gz", "only http, https, ftp and file"),
+        ("ftp://127.0.0.1:1/x.tar.gz", "ftp://127.0.0.1:1"),
+        (&missing, "HTTP 404"),
+        (&text, "unpacking"),
+        // It is a name, but there is a file.
+        ("Top.tar.gz", "for the file, use `./Top.tar.gz`"),
+    ] {
+        for command in ["install", "test", "installdeps"] {
+            let ran = mirror.run("bad", &[command, spec], &[]);
+            assert_eq!(ran.code, Some(1), "{}", ran.show());
+            assert!(ran.stderr.contains(why), "{why}: {}", ran.show());
+            assert!(!ran.show().contains("hush"), "{}", ran.show());
+        }
+        let (code, stdout, stderr) =
+            run_fetch(fetch_cmd(tmp, &mirror.base, &["download", spec]), "");
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+        assert!(stderr.contains(why), "{why}: {stderr}");
+        assert!(!stderr.contains("hush"), "{stderr}");
+    }
+}
+
+#[test]
+fn download_and_look_take_archives() {
+    let Some(mirror) = TestMirror::new("archive-fetch", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    let bytes = changed_top(tmp);
+    std::fs::write(tmp.join("top"), &bytes).unwrap();
+    let host = serve_files(vec![("/install.log?sig=hush", bytes)]);
+    let url = format!("http://{host}/install.log?sig=hush");
+    for (spec, more) in [("./top", &[][..]), (&url, &["archives"])] {
+        // There is no mirror, and no need for one.
+        let cmd = fetch_cmd(tmp, "file:///none", &["download", "-v", spec]);
+        let (code, stdout, stderr) = run_fetch(cmd, "");
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(!stderr.contains("hush"), "{stderr}");
+        let dir = PathBuf::from(stdout.strip_suffix('\n').unwrap());
+        let source = std::fs::read_to_string(dir.join("lib/Acme/UPT/Top.pm")).unwrap();
+        assert!(source.contains("# changed"));
+        assert!(!dir.join("Makefile").exists());
+        let expected = [&["Acme-UPT-Top-1.00"], more].concat();
+        assert_eq!(names_in(dir.parent().unwrap()), expected);
+
+        #[cfg(unix)]
+        {
+            let mut cmd = fetch_cmd(tmp, "file:///none", &["look", spec]);
+            cmd.env("SHELL", "/bin/sh");
+            let (code, stdout, stderr) = run_fetch(cmd, "echo \"in $PWD\"; exit 3\n");
+            assert_eq!(code, Some(3), "{stderr}");
+            assert!(
+                stdout.contains("/Acme-UPT-Top-1.00\n"),
+                "{stdout}\n{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn archives_with_invalid_metadata_can_be_looked_at() {
+    let Some(mirror) = TestMirror::new("archive-meta", &mock_dists()) else {
+        return;
+    };
+    let tmp = mirror.tmp.path();
+    for (file, without) in [("META.json", None), ("META.yml", Some("META.json"))] {
+        let parent = tmp.join(file);
+        let dist = &mock_dists()[4];
+        let dir = local_dist(&parent, dist);
+        if let Some(without) = without {
+            std::fs::remove_file(dir.join(without)).unwrap();
+        }
+        std::fs::write(dir.join(file), "{ not: [valid").unwrap();
+        let archive = tmp.join(format!("{file}.tgz"));
+        std::fs::write(&archive, dist.tarball(&parent)).unwrap();
+        let spec = archive.to_str().unwrap();
+
+        let (code, stdout, stderr) =
+            run_fetch(fetch_cmd(tmp, "file:///none", &["download", spec]), "");
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stdout.ends_with("/Acme-UPT-Runtime-1.00\n"), "{stdout}");
+        assert!(stderr.contains("warning: the metadata in"), "{stderr}");
+        assert!(stderr.contains(file), "{stderr}");
+        #[cfg(unix)]
+        {
+            let mut cmd = fetch_cmd(tmp, "file:///none", &["look", spec]);
+            cmd.env("SHELL", "/bin/sh");
+            let (code, stdout, stderr) = run_fetch(
+                cmd,
+                &format!("read -r line < {file}\necho \"$line\"\nexit 3\n"),
+            );
+            assert_eq!(code, Some(3), "{stderr}");
+            assert!(stdout.contains("{ not: [valid"), "{stdout}");
+        }
+        for command in ["install", "test", "installdeps"] {
+            let ran = mirror.run("meta", &[command, spec], &[]);
+            assert_eq!(ran.code, Some(1), "{}", ran.show());
+            assert!(ran.stderr.contains(file), "{}", ran.show());
+            assert!(ran.steps("Runtime").is_empty(), "{}", ran.show());
+        }
+    }
+}

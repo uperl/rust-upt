@@ -881,15 +881,26 @@ pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 /// segment is one component); otherwise it is a decimal version whose fractional
 /// digits are grouped in threes, the final group right-padded with zeros
 /// (`5.010` -> `[5, 10]`, `1.302210` -> `[1, 302, 210]`). `_` (alpha releases)
-/// is stripped. `None` if the string isn't a version.
+/// is stripped, if it is where Perl allows one. `.9` is `0.9`. `None` if the string isn't a
+/// version.
 fn parse_perl_version(raw: &str) -> Option<Vec<u64>> {
     let trimmed = raw.trim();
     let dotted = trimmed.starts_with(['v', 'V']);
-    let body: String = trimmed
-        .trim_start_matches(['v', 'V'])
-        .chars()
-        .filter(|c| *c != '_')
-        .collect();
+    let mut body = trimmed.trim_start_matches(['v', 'V']).to_string();
+    if let Some((before, after)) = body.split_once('_') {
+        // There can be only one, between digits, in the last part, which is not the first.
+        let is_allowed = before.contains('.')
+            && before.ends_with(|c: char| c.is_ascii_digit())
+            && !after.is_empty()
+            && after.chars().all(|c| c.is_ascii_digit());
+        if !is_allowed {
+            return None;
+        }
+        body = format!("{before}{after}");
+    }
+    if !dotted && starts_with_point(&body) {
+        body.insert(0, '0');
+    }
     if body.is_empty() {
         return None;
     }
@@ -910,6 +921,19 @@ fn parse_perl_version(raw: &str) -> Option<Vec<u64>> {
         }
     }
     Some(parts)
+}
+
+/// Whether `text` starts like a version without the `0` before the point, such as `.9`.
+fn starts_with_point(text: &str) -> bool {
+    let rest = text.strip_prefix('.');
+    rest.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether `text`, from the name of a release, starts like a version: with a digit, maybe
+/// after a `v`, or with a point and a digit.
+pub(crate) fn starts_like_version(text: &str) -> bool {
+    let number = text.strip_prefix('v').unwrap_or(text);
+    number.starts_with(|c: char| c.is_ascii_digit()) || starts_with_point(text)
 }
 
 /// Compare two version-component vectors element-wise, missing trailing
@@ -1204,6 +1228,52 @@ mod tests {
         assert_eq!(parse_perl_version(""), None);
         assert_eq!(parse_perl_version("undef"), None);
         assert_eq!(parse_perl_version("1.x"), None);
+    }
+
+    #[test]
+    fn versions_are_what_perl_takes_for_one() {
+        // This is what version.pm 0.9933 says, and its `normal`.
+        for (version, normal) in [
+            ("1.2_3", "v1.230.0"),
+            ("1.02_03", "v1.20.300"),
+            ("v1.2_3", "v1.23.0"),
+            ("1.2.3_4", "v1.2.34"),
+            ("1.2.3.4_5", "v1.2.3.45"),
+            (".9", "v0.900.0"),
+            (".1_2", "v0.120.0"),
+            (".1.2", "v0.1.2"),
+            (".1.2_3", "v0.1.23"),
+            ("00.9", "v0.900.0"),
+            ("0.000009", "v0.0.9"),
+            ("1.2345678", "v1.234.567.800"),
+            ("1.", "v1.0.0"),
+        ] {
+            assert!(super::same_version(version, normal), "{version}");
+            assert!(parse_perl_version(version).is_some(), "{version}");
+        }
+        for bad in [
+            "9_9",
+            "1.2_3_4",
+            "1.2.3_4_5",
+            "v1.2_3.4",
+            "1.2_3.4",
+            "v1_2",
+            "1_2.3",
+            "1._2",
+            "1.2_",
+            "_1.2",
+            "1__2",
+            "1.2__3",
+            "._1",
+            "v.1.2",
+            "1..2",
+            "1.2.",
+            "v",
+            "1.0a",
+            "-1",
+        ] {
+            assert_eq!(parse_perl_version(bad), None, "{bad}");
+        }
     }
 
     #[test]

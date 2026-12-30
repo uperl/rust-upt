@@ -6510,21 +6510,42 @@ fn what_perl_finds_counts_and_not_what_was_installed_last() {
             &[("NeedsDog", "1.00", true)],
             r#"{"runtime":{"requires":{"Acme::UPT::Dog":"2.00"}}}"#,
         ),
+        one(
+            "NeedsCat-1.00",
+            &[("NeedsCat", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Cat":"0"}}}"#,
+        ),
+        // There is no such version.
+        one(
+            "NeedsMore-1.00",
+            &[("NeedsMore", "1.00", true)],
+            r#"{"runtime":{"requires":{"Acme::UPT::Dog":"3.00"}}}"#,
+        ),
     ];
     let Some(mirror) = releases_mirror("releases-arch", &releases) else {
         return;
     };
-    for (n, specs) in [["Cat", "Dog"], ["Dog", "Cat"], ["NeedsDog", "Cat"]]
-        .into_iter()
-        .enumerate()
+    // What is there before, and then what is installed.
+    for (n, (before, command, specs)) in [
+        (None, "install", ["Cat", "Dog"]),
+        (None, "install", ["Dog", "Cat"]),
+        (None, "install", ["NeedsDog", "Cat"]),
+        // This is never satisfied, not even by the time that it is installed.
+        (None, "install", ["Cat", "NeedsDog"]),
+        (None, "installdeps", ["NeedsCat", "NeedsDog"]),
+        (Some("Dog"), "install", ["Cat", "NeedsDog"]),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let specs = specs.map(|leaf| format!("Acme::UPT::{leaf}"));
-        let ran = mirror.run(
-            &format!("arch-{n}"),
-            &["install", &specs[0], &specs[1]],
-            &[],
-        );
-        assert_eq!(ran.code, Some(1), "{}", ran.show());
+        let tag = format!("arch-{n}");
+        let spec = |leaf: &str| format!("Acme::UPT::{leaf}");
+        if let Some(before) = before {
+            let ran = mirror.run(&tag, &["install", &spec(before)], &[]);
+            assert_eq!(ran.code, Some(0), "{}", ran.show());
+        }
+        let ran = mirror.run(&tag, &[command, &spec(specs[0]), &spec(specs[1])], &[]);
+        assert_eq!(ran.code, Some(1), "{specs:?}: {}", ran.show());
         let message = "not all of this can be installed together: ";
         assert!(ran.stderr.contains(message), "{}", ran.show());
         assert!(
@@ -6532,6 +6553,18 @@ fn what_perl_finds_counts_and_not_what_was_installed_last() {
             "{}",
             ran.show()
         );
+        if specs[1] == "NeedsDog" {
+            let message = "Acme-UPT-NeedsDog-1.00 needs Acme::UPT::Dog (2.00), which is not found";
+            assert!(ran.stderr.contains(message), "{}", ran.show());
+        }
+    }
+    // Nothing that this run does is in the way of a version that there is not.
+    for specs in [&["NeedsMore"][..], &["Cat", "NeedsMore"]] {
+        let modules: Vec<String> = specs.iter().map(|s| format!("Acme::UPT::{s}")).collect();
+        let mut args = vec!["install"];
+        args.extend(modules.iter().map(String::as_str));
+        let ran = mirror.run(&specs.join("-"), &args, &[]);
+        assert_eq!(ran.code, Some(0), "{}", ran.show());
     }
     // Alone, each is fine.
     for leaf in ["Cat", "Dog", "NeedsDog"] {

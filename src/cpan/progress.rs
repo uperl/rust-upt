@@ -23,7 +23,7 @@ use cpan_distribution_build::{Dependency, Perl};
 use super::ephemeral::Place;
 use super::installed;
 use super::{Goal, Resolved, format_missing, satisfied};
-use crate::dist::{compare_versions, same_version};
+use crate::dist::{compare_versions, same_version, version_satisfies};
 
 /// How often a release is built for the same purpose, at most.
 const MAX_BUILDS: usize = 4;
@@ -73,10 +73,12 @@ struct Expected {
     modules: Modules,
 }
 
-/// What something that was installed needs, and had by then.
+/// What something that was installed needs.
 struct Need {
     label: String,
     dep: Dependency,
+    /// Whether perl found that by then.
+    was_met: bool,
     /// How much was installed by then.
     after: usize,
 }
@@ -211,7 +213,8 @@ impl Progress {
         });
     }
 
-    /// At the end, what `label` needs has to be there, if it is now.
+    /// At the end, what `label` needs has to be there, if it is now, or if it is only this run
+    /// that is in the way.
     pub fn need<'a>(
         &self,
         label: &str,
@@ -220,13 +223,11 @@ impl Progress {
     ) {
         let perl = installed::as_searched(perl);
         let after = self.provisions.lock().unwrap().len();
-        for dep in deps {
-            if dep.module == "perl" || !satisfied(&perl, dep) {
-                continue;
-            }
+        for dep in deps.into_iter().filter(|dep| dep.module != "perl") {
             self.needs.lock().unwrap().push(Need {
                 label: label.to_string(),
                 dep: dep.clone(),
+                was_met: satisfied(&perl, dep),
                 after,
             });
         }
@@ -236,6 +237,7 @@ impl Progress {
     /// anymore. This is only about modules that this run has installed from something else as
     /// well: if perl does not find what is installed for another reason, that is not new.
     pub fn problems(&self, perl: &Perl) -> Vec<Problem> {
+        let as_configured = perl;
         let perl = installed::as_searched(perl);
         let mut problems = Vec::new();
         let expected = self.expected.lock().unwrap();
@@ -296,8 +298,24 @@ impl Progress {
         }
         for need in self.needs.lock().unwrap().iter() {
             let module = &need.dep.module;
-            let is_newly_installed = last_provider(&all[need.after..], module, Place::Permanent);
-            if is_newly_installed.is_none() || satisfied(&perl, &need.dep) {
+            if satisfied(&perl, &need.dep) {
+                continue;
+            }
+            let is_caused_here = if need.was_met {
+                last_provider(&all[need.after..], module, Place::Permanent).is_some()
+            } else {
+                // There is a good one, but what this run has installed is found first. If there
+                // is none at all, that is for what needs it to complain about.
+                let its = all.iter().filter(|p| p.place == Place::Permanent);
+                let versions: Vec<_> = its.filter_map(|p| p.modules.get(module)).collect();
+                let found = perl.module(module).map(|found| found.version);
+                let is_good = |version: &&Option<String>| {
+                    version_satisfies(&need.dep.version, version.as_deref().unwrap_or_default())
+                };
+                found.is_some_and(|found| versions.iter().any(|v| is_same(v, &found)))
+                    && (satisfied(as_configured, &need.dep) || versions.iter().any(is_good))
+            };
+            if !is_caused_here {
                 continue;
             }
             problems.push(Problem {

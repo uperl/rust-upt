@@ -119,29 +119,38 @@ impl Ephemeral {
         Ok((perl, dir.join("bin")))
     }
 
-    /// The modules in here, which are found before any other, and the distribution that each
-    /// is from.
-    pub fn providers(&self) -> HashMap<String, String> {
+    /// The modules in here, which are found before any other, and the distributions that have
+    /// each. The first of these is the one that it is found in.
+    pub fn providers(&self) -> HashMap<String, Vec<String>> {
         let current = self.current.lock().unwrap();
-        let lib = Path::new("lib/perl5");
-        let arch = current.perl.archname().map(|arch| lib.join(arch));
+        // The directory comes first that is searched first. One can be in another.
         let module = |file: &Path| {
-            let arch = arch.as_ref().and_then(|arch| file.strip_prefix(arch).ok());
-            let file = arch.or_else(|| file.strip_prefix(lib).ok())?;
+            let path = current.dir.join(file);
+            let mut dirs = current.perl.lib.iter().enumerate();
+            let (rank, file) =
+                dirs.find_map(|(rank, dir)| Some((rank, path.strip_prefix(dir).ok()?)))?;
             if file.extension()? != "pm" {
                 return None;
             }
             let file = file.with_extension("");
             let parts: Option<Vec<&str>> = file.iter().map(|part| part.to_str()).collect();
-            Some(parts?.join("::"))
+            Some((parts?.join("::"), rank))
         };
-        let mut found = HashMap::new();
+        let mut found: HashMap<String, Vec<(usize, &String)>> = HashMap::new();
         for (name, files) in &current.installed {
-            for module in files.iter().filter_map(|file| module(file)) {
-                found.insert(module, name.clone());
+            for (module, rank) in files.iter().filter_map(|file| module(file)) {
+                found.entry(module).or_default().push((rank, name));
             }
         }
-        found
+        let sorted = found.into_iter().map(|(module, mut all)| {
+            all.sort();
+            all.dedup_by(|a, b| a.1 == b.1);
+            (
+                module,
+                all.into_iter().map(|(_, name)| name.clone()).collect(),
+            )
+        });
+        sorted.collect()
     }
 
     /// Whether nothing was installed in here, or nothing that is still only here.
@@ -298,9 +307,10 @@ mod tests {
         install("Foo/Two.pm");
         ephemeral.add("Foo-Two").unwrap();
         let before = is_found("Foo::One").unwrap();
-        let providers = |modules: &[(&str, &str)]| -> HashMap<String, String> {
+        let providers = |modules: &[(&str, &str)]| -> HashMap<String, Vec<String>> {
             let all = modules.iter();
-            all.map(|(m, d)| (m.to_string(), d.to_string())).collect()
+            all.map(|(m, d)| (m.to_string(), vec![d.to_string()]))
+                .collect()
         };
         let both = providers(&[("Foo::One", "Foo-One"), ("Foo::Two", "Foo-Two")]);
         assert_eq!(ephemeral.providers(), both);
@@ -327,6 +337,34 @@ mod tests {
         ephemeral.keep("Foo-Two").unwrap();
         assert_eq!(is_found("Foo::Two"), None);
         assert!(is_found("Foo::Three").is_some());
+        drop(ephemeral);
+        fs::remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn a_module_is_from_where_it_is_found_first() {
+        let base = std::env::temp_dir().join(format!("upt-ephemeral-inc-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let ephemeral = Ephemeral::create(&base, &Perl::with_perl("perl")).unwrap();
+        let perl = ephemeral.perl(Place::Ephemeral);
+        let Some(arch) = perl.archname() else { return };
+        let lib = perl.install_base.as_ref().unwrap().join("lib/perl5");
+        // Each has one of them in the directory that is searched first.
+        for (name, first, last) in [("Foo-A", "One", "Two"), ("Foo-B", "Two", "One")] {
+            for (dir, module) in [(lib.join(arch), first), (lib.clone(), last)] {
+                fs::create_dir_all(dir.join("Foo")).unwrap();
+                fs::write(dir.join(format!("Foo/{module}.pm")), format!("# {name}")).unwrap();
+            }
+            ephemeral.add(name).unwrap();
+        }
+        let found = ephemeral.providers();
+        assert_eq!(found["Foo::One"], ["Foo-A", "Foo-B"]);
+        assert_eq!(found["Foo::Two"], ["Foo-B", "Foo-A"]);
+        for (module, name) in [("Foo::One", "Foo-A"), ("Foo::Two", "Foo-B")] {
+            let path = perl.module(module).unwrap().path;
+            assert_eq!(fs::read_to_string(path).unwrap(), format!("# {name}"));
+        }
+        assert_eq!(found.len(), 2);
         drop(ephemeral);
         fs::remove_dir(&base).unwrap();
     }

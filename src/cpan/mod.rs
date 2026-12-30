@@ -139,7 +139,7 @@ use sha2::{Digest, Sha256};
 use self::cpanfile::Cpanfile;
 use self::ephemeral::{Ephemeral, Place};
 use self::report::Reports;
-use self::shadows::{Decision, Shadows, Wanted};
+use self::shadows::{Constraints, Decision, Shadows, Wanted};
 use crate::config::{CpanSource, ReportMode};
 
 mod cpanfile;
@@ -710,6 +710,7 @@ fn build(
             started: Mutex::new(HashSet::new()),
             building: Mutex::new(HashSet::new()),
             target: Mutex::new(None),
+            enclosing: Mutex::new(Vec::new()),
         };
 
         for target in targets {
@@ -1350,6 +1351,40 @@ struct Installer {
     building: Mutex<HashSet<String>>,
     /// The distribution that is being handled right now, and is not to be installed.
     target: Mutex<Option<String>>,
+    /// What each of those needs at runtime that something is being installed for right now:
+    /// see [`Enclosing`].
+    enclosing: Mutex<Vec<Constraints>>,
+}
+
+/// Has what something needs at runtime respected by all that is installed for it, as long as
+/// this is there.
+struct Enclosing<'a>(&'a Mutex<Vec<Constraints>>);
+
+impl<'a> Enclosing<'a> {
+    fn new(all: &'a Mutex<Vec<Constraints>>, constraints: Constraints) -> Self {
+        all.lock().unwrap().push(constraints);
+        Self(all)
+    }
+
+    /// Now it is known better. Nothing is being installed for it right now.
+    fn update(&self, constraints: Constraints) {
+        *self.0.lock().unwrap().last_mut().expect("it is there") = constraints;
+    }
+}
+
+impl Drop for Enclosing<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().pop();
+    }
+}
+
+/// What the build of something needs that is not needed at runtime, or not yet.
+#[derive(Default)]
+struct BuildNeeds<'a> {
+    requires: Vec<&'a Dependency>,
+    conflicts: Vec<&'a Dependency>,
+    /// What it will need at runtime that is not to be installed before it is configured.
+    later: Vec<&'a Dependency>,
 }
 
 /// What became of a prerequisite.
@@ -2030,6 +2065,7 @@ impl Installer {
         );
         self.report(&label, "cpanfile", true, 0, &missing);
         *self.target.lock().unwrap() = release.map(|release| release.distribution);
+        let _enclosing = Enclosing::new(&self.enclosing, self.constraints(&label, &tree));
         let result = self
             .install_tree(client, &label, "cpanfile", place, &tree, self.no_test)
             .await;
@@ -2213,6 +2249,18 @@ impl Installer {
         )
     }
 
+    /// What the `tree` of something says that it needs at runtime.
+    fn constraints(&self, label: &str, tree: &Dependencies) -> Constraints {
+        let mut runtime = Dependencies::default();
+        runtime.runtime = tree.runtime.clone();
+        let requires = self.resolved_requires(&runtime, true).into_iter();
+        Constraints {
+            label: label.to_string(),
+            requires: requires.cloned().collect(),
+            conflicts: runtime.runtime.conflicts,
+        }
+    }
+
     /// Fail if what is needed to build something, `deps` without `conflicts`, and what these
     /// need in turn, is only there
     /// for a build that finds the `hidden` distributions, and not in its `view`.
@@ -2231,7 +2279,13 @@ impl Installer {
         let mut problems = BTreeSet::new();
         let deps: Vec<&Dependency> = deps.into_iter().collect();
         let shadows = Shadows::new(ephemeral, &self.perl);
-        let (transitive, _) = shadows.closure(deps.iter().copied(), Some(hidden));
+        let (transitive, excluded) = shadows.closure(deps.iter().copied(), Some(hidden));
+        for found in excluded {
+            if satisfied(view, &found.dep) && !satisfied(&all, &found.dep) {
+                let dep = format_missing(std::slice::from_ref(&found.dep));
+                problems.insert(format!("{} would conflict with {dep}", found.by));
+            }
+        }
         for needed in transitive {
             if !satisfied(view, &needed.dep) && satisfied(&all, &needed.dep) {
                 let dep = format_missing(std::slice::from_ref(&needed.dep));
@@ -2385,13 +2439,17 @@ impl Installer {
     /// So a version that `tree` asks for is installed for good, too, unless something does
     /// not allow it. Others are only if the build takes them, for which it needs the
     /// prerequisites `build`. Returns the distributions to hide from the build instead.
+    ///
+    /// If this `is_last`, nothing else is going to be installed for it, so it is an error if
+    /// something is still wrong then that only a temporary version would solve.
     async fn settle(
         &self,
         client: &Client,
         label: &str,
         place: Place,
         tree: &Dependencies,
-        build: &[&Dependency],
+        build: &BuildNeeds<'_>,
+        is_last: bool,
     ) -> Result<BTreeSet<String>> {
         let mut hidden = BTreeSet::new();
         let Some(ephemeral) = &self.ephemeral else {
@@ -2410,11 +2468,6 @@ impl Installer {
             .chain(optional.map(|dep| (dep, false)))
             .filter(|(dep, _)| dep.module != "perl")
             .collect();
-        let wanted = Wanted {
-            runtime: &needed,
-            conflicts: &runtime.runtime.conflicts,
-            build,
-        };
         let mut tried = HashSet::new();
         // Each one that is installed can bring others that are temporary, and can need others
         // than the one before.
@@ -2423,15 +2476,40 @@ impl Installer {
                 return Ok(hidden);
             }
             let shadows = Shadows::new(ephemeral, &self.perl);
-            let (distribution, dep, is_required) =
-                match shadows.decide(&wanted, &tried, hidden.clone()) {
-                    Decision::Hide(all) => return Ok(all),
-                    Decision::Keep {
-                        distribution,
-                        dep,
-                        is_required,
-                    } => (distribution, dep, is_required),
+            let decision = {
+                let wanted = Wanted {
+                    runtime: &needed,
+                    conflicts: &runtime.runtime.conflicts,
+                    later: &build.later,
+                    build: &build.requires,
+                    build_conflicts: &build.conflicts,
+                    enclosing: &self.enclosing.lock().unwrap(),
                 };
+                let decision = shadows.decide(&wanted, &tried, hidden.clone());
+                if is_last && matches!(decision, Decision::Hide(_)) {
+                    // Those are being installed, or are not to be.
+                    let to_come = |name: &str| {
+                        self.building.lock().unwrap().contains(name)
+                            || self.target.lock().unwrap().as_deref() == Some(name)
+                    };
+                    let broken = shadows.broken(&wanted, to_come);
+                    if !broken.is_empty() {
+                        bail!(
+                            "{label} would not work with what is installed: {}",
+                            broken.join("; ")
+                        );
+                    }
+                }
+                decision
+            };
+            let (distribution, dep, is_required) = match decision {
+                Decision::Hide(all) => return Ok(all),
+                Decision::Keep {
+                    distribution,
+                    dep,
+                    is_required,
+                } => (distribution, dep, is_required),
+            };
             tried.insert(distribution.clone());
             let module = dep.module.clone();
             match self.install_latest(client, dep, place).await {
@@ -2599,6 +2677,8 @@ impl Installer {
         self.report(&label, "pre-configure", true, 0, &missing);
         // What is needed at runtime as well, as far as that is known.
         let mut both = Dependencies::default();
+        let mut later = Dependencies::default();
+        let enclosing = Enclosing::new(&self.enclosing, Constraints::default());
         if build_place != place {
             // What is needed at runtime as well is installed for good right away, even if it is
             // there: this can write down where it is. The metadata in a local directory can be
@@ -2618,6 +2698,8 @@ impl Installer {
                 runtime.runtime = cpanfile.runtime.clone();
                 cpanfile::merge(&mut both, &runtime);
             }
+            enclosing.update(self.constraints(&label, &both));
+            later.runtime = both.runtime.clone();
             let is_both = |dep: &Dependency| configure.contains(dep.module.as_str());
             both.runtime.requires.retain(is_both);
             both.runtime.recommends.clear();
@@ -2629,8 +2711,14 @@ impl Installer {
         for dep in missing {
             self.install_dep(client, dep, build_place).await?;
         }
-        let build: Vec<&Dependency> = pre.iter().chain(more).collect();
-        let mut hidden = self.settle(client, &label, place, &both, &build).await?;
+        let build = BuildNeeds {
+            requires: pre.iter().chain(more).collect(),
+            conflicts: Vec::new(),
+            later: self.resolved_requires(&later, true),
+        };
+        let mut hidden = self
+            .settle(client, &label, place, &both, &build, false)
+            .await?;
         let mut view = self.refresh(place, &hidden, &mut dist, &mut native, &mut logs)?;
         self.check_hidden(&label, &hidden, &view, pre.iter().chain(more), [])?;
         if let Some(cpanfile) = cpanfile {
@@ -2738,6 +2826,9 @@ impl Installer {
                 // Configuring may have added one.
                 self.check_perl(&label, version, &tree, self.no_test)?;
             }
+            if place == Place::Permanent {
+                enclosing.update(self.constraints(&label, &tree));
+            }
             let mut left_out = HashSet::new();
             for (place, tree) in &parts {
                 let more = self
@@ -2754,9 +2845,13 @@ impl Installer {
                 true => BTreeSet::new(),
                 false => {
                     let rest = parts[1..].iter();
-                    let build = rest.flat_map(|(_, tree)| self.resolved_requires(tree, no_test));
-                    let build: Vec<&Dependency> = build.collect();
-                    self.settle(client, &label, place, &tree, &build).await?
+                    let mut build = BuildNeeds::default();
+                    for (_, tree) in rest {
+                        build.requires.extend(self.resolved_requires(tree, no_test));
+                        build.conflicts.extend(applicable_conflicts(tree, no_test));
+                    }
+                    self.settle(client, &label, place, &tree, &build, true)
+                        .await?
                 }
             };
             let is_same = self.kept() == kept && hides == hidden;

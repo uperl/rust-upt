@@ -268,7 +268,8 @@ after an error.
   something newer than what is installed was installed temporarily there, the build does not
   find that. Only if the build itself takes the newer version, or what is installed is not
   enough, is it installed to be kept. Nothing is replaced if something that is installed
-  does not allow the new version; if the build needs that anyway, it is an error.
+  does not allow the new version, or something that it is being installed for. If the build
+  needs that anyway, or something in the chain does at runtime, it is an error.
 * What is installed needs what its `MYMETA.json` says, which `upt` and `cpanm` keep in
   `.meta/` next to the modules. `upt` does not know what others need, such as those from the
   packages of an operating system, and only looks at `requires` and `conflicts` there.

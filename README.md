@@ -606,8 +606,9 @@ upt minicpan --verify
   its SHA-256 is saved.
 * One that is damaged is downloaded again, and listed on stderr as `damaged:`.
 * If the upstream has another archive by that name than what was accepted before, it is
-  only taken if the upstream's `CHECKSUMS` have its checksum, with a warning. This goes for
-  every update that has to replace an archive.
+  only taken if the upstream's `CHECKSUMS` have its checksum, with a warning. It is put in
+  place together with these `CHECKSUMS` and the index. This goes for every update that has
+  to replace an archive.
 * If one cannot be replaced, the command fails, and the index stays as it was, like for any
   update. The damaged file stays there until then. The next update reads it again, and
   everything else that was not verified yet, even without `--verify`.

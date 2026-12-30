@@ -580,7 +580,7 @@ fn another_archive_is_only_accepted_if_the_checksums_have_it() {
     std::fs::write(&sums, fresh).unwrap();
     let ran = fixture.update();
     ran.counts(1, 2, 1);
-    let message = format!("warning: {ONE} is replaced with another file than it was before");
+    let message = format!("warning: {ONE} was replaced with another file than it was before");
     assert!(ran.stderr.contains(&message), "{}", ran.show());
     assert_eq!(std::fs::read(fixture.in_mirror(ONE)).unwrap(), other);
     fixture.has(&[ONE, ZIP, new]);
@@ -593,6 +593,121 @@ fn another_archive_is_only_accepted_if_the_checksums_have_it() {
     let ran = fixture.update_with(&["--verify"]);
     ran.counts(1, 2, 0);
     assert!(ran.stderr.contains(&message), "{}", ran.show());
+}
+
+/// Serve the files in `dir` like [`serve`] does, but for the first requests of `path` these
+/// `bodies`, one after the other. Also returns how many requests of it there were.
+fn serve_in_turn(
+    dir: PathBuf,
+    path: &'static str,
+    bodies: Vec<Vec<u8>>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&count);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut start = [0; 512];
+            let length = stream.peek(&mut start).unwrap();
+            let start = String::from_utf8_lossy(&start[..length]).into_owned();
+            let is_it = start.split(' ').nth(1).is_some_and(|p| p.ends_with(path));
+            let n = is_it.then(|| counted.fetch_add(1, Ordering::SeqCst));
+            let Some(body) = n.and_then(|n| bodies.get(n)) else {
+                let dir = dir.clone();
+                std::thread::spawn(move || answer(stream, &dir, None));
+                continue;
+            };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            let length = body.len();
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    (base, count)
+}
+
+#[test]
+fn other_archives_are_published_with_the_checksums_they_were_compared_with() {
+    use std::sync::atomic::Ordering;
+    const SUMS: &str = "authors/id/A/AC/ACME/CHECKSUMS";
+    let fixture = Fixture::usual("snapshot");
+    fixture.update().counts(3, 0, 0);
+    let index = std::fs::read(fixture.mirror.join(INDEX)).unwrap();
+    let old_sums = std::fs::read(fixture.mirror.join(SUMS)).unwrap();
+    let state = || {
+        let state = std::fs::read(fixture.mirror.join(".upt-minicpan/state.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+        [ONE, TWO].map(|path| state["archives"][path]["sha256"].clone())
+    };
+    let known = state();
+
+    // Both are damaged here, and others upstream.
+    let bad = [ONE, TWO].map(|path| corrupt(&fixture.in_mirror(path)));
+    let upstream = |path: &str| fixture.upstream.join("authors/id").join(path);
+    let others = [gz("another One"), gz("another Two")];
+    let sums_with = |one: &[u8], two: &[u8]| {
+        std::fs::write(upstream(ONE), one).unwrap();
+        std::fs::write(upstream(TWO), two).unwrap();
+        fixture.checksums();
+        std::fs::read(fixture.upstream.join(SUMS)).unwrap()
+    };
+    let only_one = sums_with(&others[0], &gz(TWO));
+    let only_two = sums_with(&gz(ONE), &others[1]);
+    let neither = sums_with(&gz(ONE), &gz(TWO));
+    let both = sums_with(&others[0], &others[1]);
+    // Something is new, too, and nothing of that is published if this fails.
+    let new = "C/CA/CAROL/New-1.00.tar.gz";
+    fixture.archive(new);
+    fixture.index(&[("One", ONE), ("Two", TWO), ("New", new)]);
+    let unchanged = || {
+        for (path, bad) in [ONE, TWO].iter().zip(&bad) {
+            assert_eq!(&std::fs::read(fixture.in_mirror(path)).unwrap(), bad);
+        }
+        assert_eq!(std::fs::read(fixture.mirror.join(INDEX)).unwrap(), index);
+        assert_eq!(std::fs::read(fixture.mirror.join(SUMS)).unwrap(), old_sums);
+        assert!(fixture.in_mirror(ZIP).exists());
+        assert_eq!(state(), known);
+    };
+
+    // No copy has both, though each of them is in one.
+    let bodies = vec![only_one.clone(), only_two, only_one];
+    let (base, _) = serve_in_turn(fixture.upstream.clone(), SUMS, bodies);
+    let ran = fixture.minicpan(&["--verify", "--mirror-base-url", &base]);
+    ran.failed("does not have the checksum that the upstream has for it");
+    unchanged();
+
+    // Both are fine, but something else cannot be had.
+    let carol = fixture.upstream.join("authors/id/C/CA/CAROL/CHECKSUMS");
+    let carols = std::fs::read(&carol).unwrap();
+    std::fs::remove_file(&carol).unwrap();
+    let ran = fixture.update();
+    ran.failed("1 of 2 checksums are missing or damaged");
+    assert!(!ran.stderr.contains("was replaced"), "{}", ran.show());
+    unchanged();
+    std::fs::write(&carol, carols).unwrap();
+
+    // The first copy is the only one that has them.
+    let bodies = vec![both.clone(), neither.clone(), neither];
+    let (base, count) = serve_in_turn(fixture.upstream.clone(), SUMS, bodies);
+    let ran = fixture.minicpan(&["--verify", "--mirror-base-url", &base]);
+    ran.counts(2, 1, 1);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    for (path, other) in [ONE, TWO].iter().zip(&others) {
+        assert_eq!(&std::fs::read(fixture.in_mirror(path)).unwrap(), other);
+        let message = format!("warning: {path} was replaced");
+        assert!(ran.stderr.contains(&message), "{}", ran.show());
+    }
+    assert!(!ran.stderr.contains("right checksum"), "{}", ran.show());
+    assert_eq!(std::fs::read(fixture.mirror.join(SUMS)).unwrap(), both);
+    assert_ne!(state(), known);
+    fixture.has(&[ONE, TWO, new]);
+    fixture.update().counts(0, 3, 0);
 }
 
 /// The new ones are complete by then, but not in place.

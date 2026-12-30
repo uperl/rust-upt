@@ -199,7 +199,7 @@ terminal itself can still ask.) If something needs an answer:
 
 The output still goes through `upt`, so a program that wants to write to a terminal may
 not ask, or may show its questions late. Neither mode sets `AUTOMATED_TESTING` or anything
-else that is about which tests to run.
+else that is about which tests to run. [`--smoke`](#smoking) does.
 
 A distribution can say in its metadata that it can be installed without running its
 `Makefile.PL` or `Build.PL`: `x_static_install`. `upt` then does that itself, following
@@ -249,7 +249,8 @@ after an error.
 * If `upt` is interrupted, the temporary directory is left there.
 
 `--report` and `--save-report` make [reports for CPAN
-Testers](#reports-for-cpan-testers) about what is tested.
+Testers](#reports-for-cpan-testers) about what is tested, and [`--smoke`](#smoking) is for
+smokers.
 
 stdout stays terse — one line per step per distribution, plus the missing
 prerequisites listed at `pre-configure` and `configure`. Everything else goes
@@ -340,6 +341,35 @@ would tell the world about them.
 
 A report that cannot be saved or sent is a warning, and does not change how the command
 ends.
+
+#### Smoking
+
+`--smoke` is for those who run `upt cpan test` or `upt cpan install` to test for CPAN
+Testers, rather than to use what they install:
+
+```sh
+upt cpan test --smoke FFI::Platypus
+```
+
+It implies `--report` and `--non-interactive`, and all steps of all distributions,
+prerequisites too, run with `AUTOMATED_TESTING=1`, whatever that was. `AUTHOR_TESTING`,
+`RELEASE_TESTING` and `EXTENDED_TESTING` are left as they are. Neither `--report` nor
+`--non-interactive` implies `--smoke`. Nothing else changes: `-n` skips the same tests, and
+makes no reports about them, and `install` skips what is already current unless there is
+`--reinstall`.
+
+`smoke = true` in the `[cpan]` section of the config makes that the default for these two
+commands, and `--no-smoke` overrides it. What decides, first to last:
+
+1. The options. `--save-report` with `--smoke` only saves the reports. `--smoke` with
+   `--no-report`, `--interactive` or `--no-smoke` is an error. If only the config asks for
+   smoking, `--no-report` and `--interactive` turn off that part of it, and
+   `AUTOMATED_TESTING=1` is still set.
+2. `--smoke`, which goes before `interactive` and `report` in the config, even
+   `report = "save"`.
+3. `smoke = true` in the config, which goes before `interactive = true` and
+   `report = "off"`, but only saves the reports with `report = "save"`.
+4. `interactive` and `report` in the config.
 
 ### `upt cpan installdeps <SPEC>...`
 
@@ -739,6 +769,9 @@ metacpan-base-url = "https://fastapi.metacpan.org/v1/"  # used when source = "me
 # Whether what `upt cpan install`, `test` and `installdeps` build can ask for input;
 # `--interactive` and `--non-interactive` override it
 interactive = false
+# Whether `upt cpan install` and `test` are for smoking, which sends public reports to
+# CPAN Testers; `--smoke` and `--no-smoke` override it
+smoke = false
 
 [cpantesters]
 # What `upt cpan install` and `upt cpan test` do about the results of tests:

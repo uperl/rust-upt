@@ -139,6 +139,8 @@ const OPTIONS: &[&str] = &[
     "report",
     "save-report",
     "no-report",
+    "smoke",
+    "no-smoke",
     "module",
     "dist",
     "directory",

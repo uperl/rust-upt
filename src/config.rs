@@ -54,6 +54,12 @@ metacpan-base-url = "https://fastapi.metacpan.org/v1/"
 # Whether `upt cpan install`, `test` and `installdeps` let what they build ask
 # for input. `--interactive` and `--non-interactive` override this.
 interactive = false
+# Whether `upt cpan install` and `test` are for smoking: they set AUTOMATED_TESTING=1
+# for what they build, do not let it ask for input, and send reports to CPAN Testers,
+# where they are public, or only save them with report = "save" below. This goes before
+# interactive = true above and report = "off" below. `--smoke` and `--no-smoke` override
+# this.
+smoke = false
 
 # The [cpantesters] section configures reports to CPAN Testers.
 [cpantesters]
@@ -171,6 +177,9 @@ pub struct Cpan {
     /// Whether what `upt cpan install`, `test` and `installdeps` build can ask for input.
     #[serde(default)]
     pub interactive: bool,
+    /// Whether `upt cpan install` and `test` are for CPAN Testers smoking.
+    #[serde(default)]
+    pub smoke: bool,
 }
 
 impl Default for Cpan {
@@ -180,6 +189,7 @@ impl Default for Cpan {
             mirror_base_url: default_mirror_base_url(),
             metacpan_base_url: default_metacpan_base_url(),
             interactive: false,
+            smoke: false,
         }
     }
 }
@@ -354,6 +364,7 @@ mod tests {
         assert_eq!(cfg.cpan.mirror_base_url, DEFAULT_MIRROR_BASE_URL);
         assert_eq!(cfg.cpan.metacpan_base_url, DEFAULT_METACPAN_BASE_URL);
         assert!(!cfg.cpan.interactive);
+        assert!(!cfg.cpan.smoke);
         assert_eq!(cfg.cpantesters.report, ReportMode::Off);
         assert_eq!(cfg.cpantesters.email, None);
         assert_eq!(cfg.cpantesters.api_base_url, DEFAULT_CPANTESTERS_BASE_URL);
@@ -385,6 +396,15 @@ mod tests {
         assert!(!interactive("[cpan]\nsource = \"mirror\"\n").unwrap());
         assert!(interactive("[cpan]\ninteractive = true\n").unwrap());
         assert!(interactive("[cpan]\ninteractive = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn reads_cpan_smoke() {
+        let smoke = |text| toml::from_str::<Config>(text).map(|c| c.cpan.smoke);
+        assert!(!smoke("").unwrap());
+        assert!(!smoke("[cpan]\ninteractive = false\n").unwrap());
+        assert!(smoke("[cpan]\nsmoke = true\n").unwrap());
+        assert!(smoke("[cpan]\nsmoke = \"yes\"\n").is_err());
     }
 
     #[test]

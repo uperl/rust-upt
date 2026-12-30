@@ -25,6 +25,8 @@ pub(super) struct Mode {
     verbose: bool,
     /// Let the steps ask for input.
     interactive: bool,
+    /// Tell the steps that this is for CPAN Testers smoking.
+    smoke: bool,
 }
 
 /// What `ExtUtils::MakeMaker`, `Module::Build` and others look at to not ask anything, and
@@ -37,17 +39,26 @@ impl Mode {
         Mode {
             verbose: verbose || interactive,
             interactive,
+            smoke: false,
         }
     }
 
-    /// Have `command` ask for input, or not. In the first case, its environment is left
-    /// alone, whatever that has.
+    /// The same, but for smoking or not. That does not change whether the steps can ask.
+    pub fn with_smoke(self, smoke: bool) -> Self {
+        Mode { smoke, ..self }
+    }
+
+    /// Have `command` ask for input, or not, and tell it if this is for smoking. What
+    /// neither is about is left alone in its environment, whatever that has.
     fn apply(self, command: &mut Command) {
         if self.interactive {
             command.stdin(Stdio::inherit());
         } else {
             command.stdin(Stdio::null());
             command.envs(NONINTERACTIVE.map(|name| (name, "1")));
+        }
+        if self.smoke {
+            command.env("AUTOMATED_TESTING", "1");
         }
     }
 

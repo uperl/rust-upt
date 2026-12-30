@@ -26,6 +26,7 @@
 //!   `--verbose` shows the output of the build steps on standard error while
 //!   they run; the logs have it either way. The steps cannot ask for input, and are
 //!   told to use their defaults, unless there is `--interactive`: see [`step::Mode`].
+//!   `--smoke` is for CPAN Testers smokers, and implies `--report`: see [`SmokeArgs`].
 //!   A distribution whose metadata says that it can be is installed without running its
 //!   `Makefile.PL` or `Build.PL`, unless there is `--no-static-install`: see
 //!   [`static_install`].
@@ -171,30 +172,43 @@ pub fn run(cx: &crate::Cx, args: &[String]) -> Result<i32> {
 
     let Cli { command } = cli;
     match command {
-        Command::Install(args) => build(
-            cx,
-            args.build,
-            Goal::Install,
-            args.reinstall,
-            args.ephemeral,
-            args.report.mode(cx.cpantesters.report),
-        ),
-        Command::Test(args) => build(
-            cx,
-            args.build,
-            Goal::Test,
-            false,
-            EphemeralArgs::default(),
-            args.report.mode(cx.cpantesters.report),
-        ),
-        Command::Installdeps(args) => build(
-            cx,
-            args.build,
-            Goal::InstallDeps,
-            false,
-            args.ephemeral,
-            ReportMode::Off,
-        ),
+        Command::Install(args) => {
+            let modes = args.smoke.modes(cx, &args.build, &args.report);
+            build(
+                cx,
+                args.build,
+                Goal::Install,
+                args.reinstall,
+                args.ephemeral,
+                modes,
+            )
+        }
+        Command::Test(args) => {
+            let modes = args.smoke.modes(cx, &args.build, &args.report);
+            build(
+                cx,
+                args.build,
+                Goal::Test,
+                false,
+                EphemeralArgs::default(),
+                modes,
+            )
+        }
+        Command::Installdeps(args) => {
+            // It tests nothing that it was asked for, so `cpan.smoke` is not about it.
+            let modes = Modes {
+                step: args.build.mode(cx.cpan.interactive),
+                report: ReportMode::Off,
+            };
+            build(
+                cx,
+                args.build,
+                Goal::InstallDeps,
+                false,
+                args.ephemeral,
+                modes,
+            )
+        }
         Command::Upload(args) => upload(cx, args),
         Command::Download(args) => download(cx, args),
         Command::Look(args) => look(cx, args),
@@ -331,6 +345,9 @@ struct InstallArgs {
     #[command(flatten)]
     report: ReportArgs,
 
+    #[command(flatten)]
+    smoke: SmokeArgs,
+
     /// Install each SPEC even when it is already current.
     /// Prerequisites that are already satisfied are still left alone.
     #[arg(long)]
@@ -345,6 +362,9 @@ struct TestArgs {
 
     #[command(flatten)]
     report: ReportArgs,
+
+    #[command(flatten)]
+    smoke: SmokeArgs,
 }
 
 /// What to do about CPAN Testers, overriding `cpantesters.report`.
@@ -378,6 +398,63 @@ impl ReportArgs {
             ReportMode::Off
         } else {
             configured
+        }
+    }
+}
+
+/// Whether this is for CPAN Testers smoking, overriding `cpan.smoke`.
+#[derive(Debug, Args)]
+struct SmokeArgs {
+    /// Smoke for CPAN Testers: imply --report and --non-interactive, and run the steps
+    /// with `AUTOMATED_TESTING=1`, also those of prerequisites. With --save-report, the
+    /// reports are only saved.
+    #[arg(long, conflicts_with_all = ["no_smoke", "no_report", "interactive"])]
+    smoke: bool,
+
+    /// Do not do that, even if `cpan.smoke` is true.
+    #[arg(long)]
+    no_smoke: bool,
+}
+
+/// What the options and the config come to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Modes {
+    step: step::Mode,
+    report: ReportMode,
+}
+
+impl SmokeArgs {
+    /// How to run the steps, and what to report. Smoking changes what is the default for
+    /// the options in `build` and `report`, so that any of these still decides.
+    fn modes(&self, cx: &crate::Cx, build: &BuildArgs, report: &ReportArgs) -> Modes {
+        self.modes_with(
+            cx.cpan.smoke,
+            cx.cpan.interactive,
+            cx.cpantesters.report,
+            build,
+            report,
+        )
+    }
+
+    fn modes_with(
+        &self,
+        smoke: bool,
+        interactive: bool,
+        configured: ReportMode,
+        build: &BuildArgs,
+        report: &ReportArgs,
+    ) -> Modes {
+        let smoke = self.smoke || (smoke && !self.no_smoke);
+        let configured = match configured {
+            // `--smoke` is as good as `--report`, but a config that has both `smoke` and
+            // this wants both.
+            ReportMode::Save if !self.smoke => ReportMode::Save,
+            _ if smoke => ReportMode::Submit,
+            other => other,
+        };
+        Modes {
+            step: build.mode(interactive && !smoke).with_smoke(smoke),
+            report: report.mode(configured),
         }
     }
 }
@@ -560,7 +637,7 @@ fn build(
     goal: Goal,
     reinstall: bool,
     ephemeral: EphemeralArgs,
-    report: ReportMode,
+    modes: Modes,
 ) -> Result<i32> {
     let resolved = args.common.resolve(cx);
     // Before anything is done for one of them.
@@ -604,9 +681,9 @@ fn build(
             ephemeral,
             tested: Mutex::new(HashSet::new()),
             retest,
-            reports: Reports::new(report, &cx.cpantesters),
+            reports: Reports::new(modes.report, &cx.cpantesters),
             prefer,
-            mode: args.mode(cx.cpan.interactive),
+            mode: modes.step,
             no_test: args.no_test,
             recommend: args.recommend,
             suggest: args.suggest,
@@ -3425,6 +3502,86 @@ mod tests {
     }
 
     #[test]
+    fn smoking_changes_the_defaults_of_other_options() {
+        use ReportMode::{Off, Save, Submit};
+        let quiet = step::Mode::new(false, false);
+        let asks = step::Mode::new(false, true);
+        for command in ["install", "test"] {
+            let modes = |flags: &[&str], smoke, interactive, report| {
+                let argv = [&[command, "Moo"], flags].concat();
+                let (args, build, reports) = match parse(&argv).command {
+                    Command::Install(args) => (args.smoke, args.build, args.report),
+                    Command::Test(args) => (args.smoke, args.build, args.report),
+                    other => panic!("{other:?}"),
+                };
+                let modes = args.modes_with(smoke, interactive, report, &build, &reports);
+                (modes.step, modes.report)
+            };
+            let smokes = quiet.with_smoke(true);
+            // The option goes before all of the config.
+            for configured in [Off, Submit, Save] {
+                for (smoke, interactive) in [(false, false), (false, true), (true, true)] {
+                    let found = modes(&["--smoke"], smoke, interactive, configured);
+                    assert_eq!(found, (smokes, Submit));
+                }
+                // Without it, or with the other, there is nothing new.
+                let found = modes(&[], false, true, configured);
+                assert_eq!(found, (asks, configured));
+                let found = modes(&["--no-smoke"], true, true, configured);
+                assert_eq!(found, (asks, configured));
+            }
+            for (flags, smoke, configured, expected) in [
+                (
+                    &["--smoke", "--save-report"][..],
+                    false,
+                    Off,
+                    (smokes, Save),
+                ),
+                (&["--smoke", "--report"], false, Off, (smokes, Submit)),
+                (
+                    &["--smoke", "--non-interactive"],
+                    false,
+                    Off,
+                    (smokes, Submit),
+                ),
+                // The config has it.
+                (&[], true, Off, (smokes, Submit)),
+                (&[], true, Submit, (smokes, Submit)),
+                (&[], true, Save, (smokes, Save)),
+                (&["--report"], true, Save, (smokes, Submit)),
+                (&["--save-report"], true, Off, (smokes, Save)),
+                (&["--no-report"], true, Submit, (smokes, Off)),
+                (
+                    &["--interactive"],
+                    true,
+                    Off,
+                    (asks.with_smoke(true), Submit),
+                ),
+                // One does not imply another.
+                (&["--report"], false, Off, (quiet, Submit)),
+                (&["--non-interactive"], false, Off, (quiet, Off)),
+            ] {
+                assert_eq!(
+                    modes(flags, smoke, false, configured),
+                    expected,
+                    "{flags:?}"
+                );
+            }
+            for other in ["--no-smoke", "--no-report", "--interactive"] {
+                for both in [["--smoke", other], [other, "--smoke"]] {
+                    let argv = ["upt cpan", command, both[0], both[1], "Moo"];
+                    let err = Cli::try_parse_from(argv).unwrap_err();
+                    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+                }
+            }
+        }
+        for command in ["installdeps", "download", "look", "upload"] {
+            let err = Cli::try_parse_from(["upt cpan", command, "--smoke", "Moo"]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
+    }
+
+    #[test]
     fn the_others_accept_what_install_does_with_few_exceptions() {
         let cli = command();
         let options = |name: &str| -> Vec<String> {
@@ -3440,13 +3597,13 @@ mod tests {
         assert_eq!(install.len(), count - 1);
         // Nobody asked for the target of `installdeps` to be tested.
         let is_report = |arg: &String| {
-            let all = ["report", "save_report", "no_report"];
+            let all = ["report", "save_report", "no_report", "smoke", "no_smoke"];
             all.iter().any(|id| arg.contains(&format!("id: \"{id}\"")))
         };
         let without = |all: &[String]| -> Vec<String> {
             all.iter().filter(|arg| !is_report(arg)).cloned().collect()
         };
-        assert_eq!(without(&install).len(), count - 4);
+        assert_eq!(without(&install).len(), count - 6);
         assert_eq!(without(&install), options("installdeps"));
         // This leaves nothing behind that would not need all of it.
         for option in ["\"ephemeral_build_deps\"", "\"retest_on_promotion\""] {

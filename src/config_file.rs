@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
@@ -88,18 +89,27 @@ fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Make a new file next to `path` that nothing else is called like, whatever else is there.
+fn create_beside(path: &Path) -> std::io::Result<(File, PathBuf)> {
+    let mut attempt = 0;
+    loop {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.unwrap_or_default().as_nanos();
+        let new = beside(path, &format!(".upt-{}-{now}.tmp", std::process::id()));
+        match File::create_new(&new) {
+            Ok(file) => return Ok((file, new)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Have a file with this `text` at `path`, instead of the one that is there, if any. Who reads
 /// that finds either all of the old one or all of the new one. This takes the [lock].
 fn replace(path: &Path, text: &str) -> Result<()> {
     let writing = || format!("writing {}", path.display());
-    // Only who has the lock uses this, so what is there was left by one that was interrupted.
-    let new = beside(path, ".new");
+    let (mut file, new) = create_beside(path).with_context(writing)?;
     let write = || -> std::io::Result<()> {
-        match fs::remove_file(&new) {
-            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-            _ => {}
-        }
-        let mut file = File::create_new(&new)?;
         match fs::metadata(path) {
             Ok(old) => file.set_permissions(old.permissions())?,
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -112,6 +122,7 @@ fn replace(path: &Path, text: &str) -> Result<()> {
     };
     write()
         .inspect_err(|_| {
+            // It is the one that was made above.
             let _ = fs::remove_file(&new);
         })
         .with_context(writing)
@@ -189,6 +200,40 @@ mod tests {
         assert_eq!(names, ["config.toml", "config.toml.lock"]);
     }
 
+    /// Whatever they are called, they can be of the user or of another program.
+    #[test]
+    fn other_files_next_to_it_are_left_alone() {
+        let tmp = TempDir::new("others");
+        let path = tmp.0.join("config.toml");
+        let others = ["new", "lock", "tmp", "bak", "upt-1-1.tmp"];
+        let others = others.map(|end| tmp.0.join(format!("config.toml.{end}")));
+        for other in &others {
+            fs::write(other, format!("mine: {}", other.display())).unwrap();
+        }
+        let unchanged = |expected: usize| {
+            for other in &others {
+                let text = fs::read_to_string(other).unwrap();
+                assert_eq!(text, format!("mine: {}", other.display()));
+            }
+            // Nor is anything of ours left.
+            assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), expected);
+        };
+        edit(&path, |_| bail!("no")).unwrap_err();
+        unchanged(others.len());
+        create_default(&path).unwrap();
+        unchanged(others.len() + 1);
+        edit(&path, |_| Ok("a = 1\n".to_string())).unwrap();
+        unchanged(others.len() + 1);
+        edit(&path, |_| bail!("no")).unwrap_err();
+        unchanged(others.len() + 1);
+        // This one only fails at the end.
+        let dir = tmp.0.join("dir");
+        fs::create_dir_all(dir.join("x")).unwrap();
+        replace(&dir, "text").unwrap_err();
+        unchanged(others.len() + 2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = 1\n");
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_and_permissions_stay_as_they_are() {
@@ -205,8 +250,6 @@ mod tests {
         create_default(&other).unwrap();
         assert_eq!(fs::read_to_string(&real).unwrap(), DEFAULT_FILE);
         fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
-        // What an interrupted one left is not in the way.
-        fs::write(tmp.0.join("dotfiles/upt.toml.new"), "half").unwrap();
         edit(&link, |text| Ok(format!("{text}# mine\n"))).unwrap();
         assert!(fs::read_to_string(&real).unwrap().ends_with("# mine\n"));
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
